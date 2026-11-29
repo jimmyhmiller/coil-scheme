@@ -1,0 +1,70 @@
+;;; The `.casing` language: case mappings longer than one character, one per
+;;; line as `CODE KIND MAPPING…` in hex, KIND upper, lower or fold, `#`
+;;; starting a comment. It makes tables and `lookup`, which gives where a code
+;;; point's mapping of a kind starts in DATA (COUNTS long), or -1.
+(module slang.casing)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [subslice])
+(import "lang.text" :as t)
+
+(defn hex [(s (slice u8)) (path (slice u8)) (line i64)] (-> i64)
+  (let [(mut v) 0]
+    (for c s
+      (let [d (t/hex-value c)]
+        (when (< d 0) (t/fail-at path line 1 "not a hex number"))
+        (set! v (+ (* v 16) d))))
+    v))
+
+(defn words [(line (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut i) 0
+        n (len line)]
+    (while (< i n)
+      (while (and (< i n) (or (= (get line i) #\space) (= (get line i) #\tab))) (set! i (+ i 1)))
+      (let [start i]
+        (while (and (< i n) (!= (get line i) #\space) (!= (get line i) #\tab)) (set! i (+ i 1)))
+        (when (> i start) (push! (mut out) (subslice line start i)))))
+    out))
+
+(defn module-text [(src (slice u8)) (path (slice u8))] (-> (slice u8))
+  (let [(mut keys) (t/out-new)
+        (mut kinds) (t/out-new)
+        (mut starts) (t/out-new)
+        (mut counts) (t/out-new)
+        (mut data) (t/out-new)
+        (mut total) 0
+        (mut entries) 0
+        (mut line-no) 0
+        (mut i) 0
+        n (len src)]
+    (while (< i n)
+      (let [start i]
+        (while (and (< i n) (!= (get src i) #\newline)) (set! i (+ i 1)))
+        (set! line-no (+ line-no 1))
+        (let [line (subslice src start i)
+              ws (words line)]
+          (when (and (> (len ws) 0) (!= (get (get ws 0) 0) #\#))
+            (when (< (len ws) 3) (t/fail-at path line-no 1 "a line is CODE KIND MAPPING…"))
+            (let [kind (get ws 1)
+                  k (cond (= kind "upper") 0 (= kind "lower") 1 (= kind "fold") 2
+                          :else (t/fail-at path line-no 1 "a kind is upper, lower or fold"))]
+              (t/emit! (mut keys) (t/cat2 (t/int-text (hex (get ws 0) path line-no)) " "))
+              (t/emit! (mut kinds) (t/cat2 (t/int-text k) " "))
+              (t/emit! (mut starts) (t/cat2 (t/int-text total) " "))
+              (t/emit! (mut counts) (t/cat2 (t/int-text (- (len ws) 2)) " "))
+              (for j (range 2 (len ws))
+                (t/emit! (mut data) (t/cat2 (t/int-text (hex (get ws j) path line-no)) " ")))
+              (set! total (+ total (- (len ws) 2)))
+              (set! entries (+ entries 1))))))
+      (set! i (+ i 1)))
+    (let [(mut o) (t/out-new)]
+      (t/line! (mut o) (t/cat3 "(const ENTRIES " (t/int-text entries) ")"))
+      (t/line! (mut o) (t/cat3 "(def KEYS [" (t/text-of (mut keys)) "])"))
+      (t/line! (mut o) (t/cat3 "(def KINDS [" (t/text-of (mut kinds)) "])"))
+      (t/line! (mut o) (t/cat3 "(def STARTS [" (t/text-of (mut starts)) "])"))
+      (t/line! (mut o) (t/cat3 "(def COUNTS [" (t/text-of (mut counts)) "])"))
+      (t/line! (mut o) (t/cat3 "(def DATA [" (t/text-of (mut data)) "])"))
+      (t/line! (mut o) "(defn lookup [(kind i64) (cp i64)] (-> i64)")
+      (t/line! (mut o) "  (block :found (for i (range 0 ENTRIES) (when (and (= (get KEYS i) cp) (= (get KINDS i) kind)) (return-from :found i))) -1))")
+      (t/text-of (mut o)))))

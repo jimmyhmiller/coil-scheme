@@ -22,6 +22,7 @@
 (import "coil.arraylist" :use [ArrayList])
 (import "scheme.num" :as num)
 (import "scheme.big" :as big)
+(import "scheme.casing" :as casing)
 
 (defn bool [(b bool)] (-> u64) (if b o/TRUE o/FALSE))
 
@@ -99,9 +100,14 @@
 
 (defn signed [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64) (want i64)] (-> u64)
   (let [s (ar/sign ctx who x)]
-    (if (= s 2) (wrong ctx who "not a number" x) (bool (= s want)))))
+    (cond (= s 2) (wrong ctx who "not a number" x)
+          (= s 3) (wrong ctx who "not a real number" x)
+          :else (bool (= s want)))))
 
-(defn rt-zero? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (signed ctx "zero?" x 0))
+(defn rt-zero? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (o/compnum? x)
+      (bool (and (= (ar/sign ctx "zero?" (o/compnum-real x)) 0) (= (ar/sign ctx "zero?" (o/compnum-imag x)) 0)))
+      (signed ctx "zero?" x 0)))
 (defn rt-positive? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (signed ctx "positive?" x 1))
 (defn rt-negative? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (signed ctx "negative?" x -1))
 
@@ -388,13 +394,27 @@
   (if (ar/number? x) (bool (o/flonum? x)) (wrong ctx "inexact?" "not a number" x)))
 (defn rt-integer? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (bool (ar/integer? x)))
 (defn rt-rational? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
-  (bool (or (ar/exact? x) (and (o/flonum? x) (ar/finite? (d/flonum-value x))))))
+  (bool (and (ar/real? x) (or (ar/exact? x) (ar/finite? (d/flonum-value x))))))
+
+(defn rt-real? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (bool (ar/real? x)))
+
+(defn infinite-real? [(x u64)] (-> bool)
+  (and (o/flonum? x) (let [v (d/flonum-value x)] (or (= v (/ 1.0 0.0)) (= v (/ -1.0 0.0))))))
 (defn rt-nan? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
   (if (ar/number? x) (bool (ar/nan? x)) (wrong ctx "nan?" "not a number" x)))
 (defn rt-infinite? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
   (if (ar/number? x)
-      (bool (and (o/flonum? x) (let [v (d/flonum-value x)] (or (= v (/ 1.0 0.0)) (= v (/ -1.0 0.0))))))
+      (bool (if (o/compnum? x)
+                (and (not (ar/nan? x)) (or (infinite-real? (o/compnum-real x)) (infinite-real? (o/compnum-imag x))))
+                (infinite-real? x)))
       (wrong ctx "infinite?" "not a number" x)))
+
+(defn rt-make-complex :cc (cc/C) [(ctx (ptr h/Ctx)) (re u64) (im u64)] (-> u64)
+  (if (and (ar/real? re) (ar/real? im)) (ar/complex! ctx re im) (wrong ctx "make-rectangular" "not a real number" (if (ar/real? re) im re))))
+(defn rt-real-part :cc (cc/C) [(ctx (ptr h/Ctx)) (z u64)] (-> u64)
+  (if (ar/number? z) (ar/real-part z) (wrong ctx "real-part" "not a number" z)))
+(defn rt-imag-part :cc (cc/C) [(ctx (ptr h/Ctx)) (z u64)] (-> u64)
+  (if (ar/number? z) (ar/imag-part z) (wrong ctx "imag-part" "not a number" z)))
 
 (defn rt-exact :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
   (if (ar/number? x) (ar/exact! ctx x) (wrong ctx "exact" "not a number" x)))
@@ -470,9 +490,7 @@
 
 (defn rt-number-to-string :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (radix u64)] (-> u64)
   (cond (not (ar/number? x)) (wrong ctx "number->string" "not a number" x)
-        (o/flonum? x) (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
-                        (num/write-flonum! (mut sb) (d/flonum-value x))
-                        (d/string-from-utf8! ctx false (finish! (mut sb))))
+        (or (o/flonum? x) (o/compnum? x)) (d/string-from-utf8! ctx false (w/text-of x w/MODE-DISPLAY))
         :else (d/string-from-utf8! ctx false (ar/to-text x (o/fixnum-value radix)))))
 
 (defn rt-string-to-number :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (radix u64)] (-> u64)
@@ -548,20 +566,23 @@
 
 (defn fold-code [(cp i64)] (-> i64) (cast i64 (.value (u/case-fold (rune cp)))))
 
-;;; 0 upcase, 1 downcase, 2 foldcase of a string.
+;;; 0 upcase, 1 downcase, 2 foldcase of a string: full mappings, so a
+;;; character may become several (ß upcased is SS).
 (defn rt-string-case :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (which u64)] (-> u64)
   (if (o/string? s)
-      (let [mark (h/root-mark ctx)
-            r (h/protect! ctx s)
-            n (o/string-length s)
-            out (h/object! ctx o/KIND-STRING n 0)
-            src (h/protected ctx r)
+      (let [(mut out) (ArrayList::new [u32] (malloc-allocator))
             k (o/fixnum-value which)]
-        (for i (range 0 n)
-          (let [c (rune (cast i64 (o/string-ref src i)))]
-            (o/string-set! out i (.value (cond (= k 0) (u/to-upper c) (= k 1) (u/to-lower c) :else (u/case-fold c))))))
-        (h/release! ctx mark)
-        out)
+        (for i (range 0 (o/string-length s))
+          (let [cp (cast i64 (o/string-ref s i))
+                special (casing/lookup k cp)]
+            (if (>= special 0)
+                (let [start (get casing/STARTS special)]
+                  (for j (range 0 (get casing/COUNTS special)) (push! (mut out) (cast u32 (get casing/DATA (+ start j))))))
+                (let [c (rune cp)]
+                  (push! (mut out) (.value (cond (= k 0) (u/to-upper c) (= k 1) (u/to-lower c) :else (u/case-fold c))))))))
+        (let [r (d/string-of-codes! ctx false (slice out))]
+          (free! (mut out))
+          r))
       (wrong ctx "string case" "not a string" s)))
 
 (defn rt-string-copy :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64)] (-> u64)

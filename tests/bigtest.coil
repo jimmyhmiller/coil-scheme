@@ -1,0 +1,14 @@
+(module scheme.tests.big)
+(import "scheme.big" :as big)
+(import "coil.arraylist" :use [ArrayList])
+(defn show [(m (ArrayList u64))] (-> void)
+  (print "[") (for x m (print " {}" x)) (println " ]"))
+(defn main [] (-> i64)
+  (let [a (big/from-digits "1393796574908163946345982392040522594123776" 10 false)
+        b (big/from-digits "1180591620717411303424" 10 false)]
+    (show (big/shift-left (.mag a) 57))
+    (show (big/shift-left (.mag b) 57))
+    (let [(mut r) (big/mag-new)
+          q (big/mag-divmod (.mag a) (.mag b) (mut r))]
+      (show q) (show r)))
+  0)

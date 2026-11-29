@@ -5,12 +5,14 @@
 (module scheme.syntax-rules)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :as str)
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
 (import "scheme.write" :as wr)
+(import "scheme.escape" :as esc)
 (import "coil.var" :as var :use [var-static])
 
 ;;; What the expander lends: whether two names mean the same in their frames.
@@ -28,7 +30,9 @@
    (resolver Resolver)])
 
 (defn fail [(what (slice u8)) (form u64)] (-> never)
-  (panic "scheme: syntax error: {}: {}" what (wr/text-of form wr/MODE-WRITE)))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (str/format! (mut sb) "syntax error: {}: {}" what (wr/text-of form wr/MODE-WRITE))
+    (esc/fail! (finish! (mut sb)))))
 
 (defn identifier? [(v u64)] (-> bool) (or (o/symbol? v) (o/alias? v)))
 
@@ -61,7 +65,8 @@
     m))
 
 (defn ellipsis? [(m (ptr Macro)) (v u64)] (-> bool)
-  (and (identifier? v)
+  ; An ellipsis listed among the literals is a literal.
+  (and (identifier? v) (not (literal? m v))
        (if (!= (.ellipsis m) 0)
            (= v (.ellipsis m))
            (call-ptr (.is-ellipsis m) (.env (.resolver m)) v (.env m)))))

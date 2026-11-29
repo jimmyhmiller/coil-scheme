@@ -15,6 +15,7 @@
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
 (import "scheme.write" :as wr)
+(import "scheme.escape" :as esc)
 (import "scheme.ast" :as a)
 (import "scheme.prims" :as prims)
 (import "scheme.syntax-rules" :as sr)
@@ -102,7 +103,7 @@
 (defn show [(v u64)] (-> (slice u8)) (wr/text-of v wr/MODE-WRITE))
 
 (defn fail [(what (slice u8)) (form u64)] (-> never)
-  (panic "scheme: syntax error: {}: {}" what (show form)))
+  (esc/fail! (cat2 "syntax error: " (cat2 what (cat2 ": " (show form))))))
 
 ;;; ---- data ----
 

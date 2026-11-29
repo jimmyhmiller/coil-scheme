@@ -10,6 +10,10 @@
 
 (defstruct Big [(neg bool) (mag (ArrayList u64))])
 
+;;; The low 64 bits of a u128. (Not written as a hex literal: Coil sign-extends
+;;; a 64-bit hex literal ascribed u128 — see the coil-bugs pad.)
+(const LIMB-MASK (cast u128 (: 0xFFFFFFFFFFFFFFFF u64)))
+
 (defn mag-new [] (-> (ArrayList u64)) (ArrayList::new [u64] (malloc-allocator)))
 
 (defn trim! [(m (mut (ArrayList u64)))] (-> void)
@@ -68,7 +72,7 @@
       (let [x (if (< i (len a)) (get a i) 0)
             y (if (< i (len b)) (get b i) 0)
             s (+ (cast u128 x) (+ (cast u128 y) (cast u128 carry)))]
-        (push! (mut out) (cast u64 (& s (: 0xFFFFFFFFFFFFFFFF u128))))
+        (push! (mut out) (cast u64 (& s LIMB-MASK)))
         (set! carry (cast u64 (>> s 64)))))
     (when (!= carry 0) (push! (mut out) carry))
     out))
@@ -98,12 +102,12 @@
               x (cast u128 (get a i))]
           (for j (range 0 (len b))
             (let [t (+ (+ (* x (cast u128 (get b j))) (cast u128 (get out (+ i j)))) carry)]
-              (set! (mut out) (+ i j) (cast u64 (& t (: 0xFFFFFFFFFFFFFFFF u128))))
+              (set! (mut out) (+ i j) (cast u64 (& t LIMB-MASK)))
               (set! carry (>> t 64))))
           (let [(mut k) (+ i (len b))]
             (while (!= carry 0)
               (let [t (+ (cast u128 (get out k)) carry)]
-                (set! (mut out) k (cast u64 (& t (: 0xFFFFFFFFFFFFFFFF u128))))
+                (set! (mut out) k (cast u64 (& t LIMB-MASK)))
                 (set! carry (>> t 64))
                 (set! k (+ k 1)))))))
       (trim! (mut out)))
@@ -191,19 +195,19 @@
                 (let [(mut borrow) (: 0 i128) (mut carry) (: 0 u128)]
                   (for i (range 0 n)
                     (let [p (+ (* qhat (cast u128 (get v i))) carry)
-                          sub (- (- (cast i128 (get u (+ i j))) (cast i128 (& p (: 0xFFFFFFFFFFFFFFFF u128)))) borrow)]
+                          sub (- (- (cast i128 (get u (+ i j))) (cast i128 (& p LIMB-MASK))) borrow)]
                       (set! carry (>> p 64))
-                      (set! (mut u) (+ i j) (cast u64 (& (cast u128 sub) (: 0xFFFFFFFFFFFFFFFF u128))))
+                      (set! (mut u) (+ i j) (cast u64 (& (cast u128 sub) LIMB-MASK)))
                       (set! borrow (if (< sub 0) 1 0))))
                   (let [sub (- (- (cast i128 (get u (+ j n))) (cast i128 carry)) borrow)]
-                    (set! (mut u) (+ j n) (cast u64 (& (cast u128 sub) (: 0xFFFFFFFFFFFFFFFF u128))))
+                    (set! (mut u) (+ j n) (cast u64 (& (cast u128 sub) LIMB-MASK)))
                     (if (< sub 0)
                         ; Too much was taken: add v back once.
                         (let [(mut c) (: 0 u128)]
                           (set! qhat (- qhat 1))
                           (for i (range 0 n)
                             (let [t (+ (+ (cast u128 (get u (+ i j))) (cast u128 (get v i))) c)]
-                              (set! (mut u) (+ i j) (cast u64 (& t (: 0xFFFFFFFFFFFFFFFF u128))))
+                              (set! (mut u) (+ i j) (cast u64 (& t LIMB-MASK)))
                               (set! c (>> t 64))))
                           (set! (mut u) (+ j n) (primitive/iadd (get u (+ j n)) (cast u64 c))))
                         (do))))
@@ -290,7 +294,7 @@
             (mut carry) (cast u128 v)]
         (for i (range 0 (len m))
           (let [t (+ (* (cast u128 (get m i)) (cast u128 radix)) carry)]
-            (set! (mut m) i (cast u64 (& t (: 0xFFFFFFFFFFFFFFFF u128))))
+            (set! (mut m) i (cast u64 (& t LIMB-MASK)))
             (set! carry (>> t 64))))
         (when (!= carry 0) (push! (mut m) (cast u64 carry)))))
     (trim! (mut m))

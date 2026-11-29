@@ -23,10 +23,14 @@
 (const DIV 3)
 
 (defn number? [(v u64)] (-> bool)
+  (or (o/fixnum? v) (o/flonum? v) (o/bignum? v) (o/ratnum? v) (o/compnum? v)))
+
+(defn real? [(v u64)] (-> bool)
   (or (o/fixnum? v) (o/flonum? v) (o/bignum? v) (o/ratnum? v)))
 
 (defn exact-integer? [(v u64)] (-> bool) (or (o/fixnum? v) (o/bignum? v)))
-(defn exact? [(v u64)] (-> bool) (or (o/fixnum? v) (o/bignum? v) (o/ratnum? v)))
+(defn exact? [(v u64)] (-> bool)
+  (or (o/fixnum? v) (o/bignum? v) (o/ratnum? v) (and (o/compnum? v) (exact? (o/compnum-real v)))))
 
 ;;; ---- between the heap and Bigs ----
 
@@ -120,11 +124,75 @@
               (= op SUB) (integer-result ctx (- x y) false)
               (primitive/imul-overflow? x y) (exact-binary ctx op a b)
               :else (integer-result ctx (* x y) false)))
+    (or (o/compnum? a) (o/compnum? b)) (complex-binary ctx op a b)
     (and (= op DIV) (exact? b) (exact-zero? b) (exact? a)) (err/raise! ctx (err/message ctx "/: division by zero"))
     (and (exact? a) (exact? b)) (exact-binary ctx op a b)
     :else
       (let [x (to-double a) y (to-double b)]
         (flo ctx (cond (= op ADD) (+ x y) (= op SUB) (- x y) (= op MUL) (* x y) :else (/ x y))))))
+
+;;; ---- complex numbers ----
+
+(defn real-part [(v u64)] (-> u64) (if (o/compnum? v) (o/compnum-real v) v))
+(defn imag-part [(v u64)] (-> u64) (if (o/compnum? v) (o/compnum-imag v) (if (o/flonum? v) (o/fixnum 0) (o/fixnum 0))))
+
+;;; re + im i, real if im is exactly zero, both parts inexact if either is.
+(defn complex! [(ctx (ptr h/Ctx)) (re u64) (im u64)] (-> u64)
+  (if (exact-zero? im)
+      re
+      (let [mark (h/root-mark ctx)
+            rr (h/protect! ctx re)
+            ri (h/protect! ctx im)]
+        (when (and (exact? re) (not (exact? im))) (h/set-protected! ctx rr (inexact! ctx (h/protected ctx rr))))
+        (when (and (exact? im) (not (exact? re))) (h/set-protected! ctx ri (inexact! ctx (h/protected ctx ri))))
+        (let [z (h/object! ctx o/KIND-COMPNUM 0 0)]
+          (o/set-compnum-real! z (h/protected ctx rr))
+          (o/set-compnum-imag! z (h/protected ctx ri))
+          (h/release! ctx mark)
+          z))))
+
+(defn re-at [(ctx (ptr h/Ctx)) (at i64)] (-> u64) (real-part (h/protected ctx at)))
+(defn im-at [(ctx (ptr h/Ctx)) (at i64)] (-> u64) (imag-part (h/protected ctx at)))
+
+;;; An operation on real numbers whose result is kept as a root.
+(defn op! [(ctx (ptr h/Ctx)) (op i64) (a u64) (b u64)] (-> i64)
+  (h/protect! ctx (binary ctx op "complex arithmetic" a b)))
+
+(defn complex-binary [(ctx (ptr h/Ctx)) (op i64) (a u64) (b u64)] (-> u64)
+  (let [mark (h/root-mark ctx)
+        ra (h/protect! ctx a)
+        rb (h/protect! ctx b)]
+    (let [result
+          (cond
+            (or (= op ADD) (= op SUB))
+              (let [x (op! ctx op (re-at ctx ra) (re-at ctx rb))
+                    y (op! ctx op (im-at ctx ra) (im-at ctx rb))]
+                (complex! ctx (h/protected ctx x) (h/protected ctx y)))
+            (= op MUL)
+              ; (a + bi)(c + di) = (ac - bd) + (ad + bc)i
+              (let [ac (op! ctx MUL (re-at ctx ra) (re-at ctx rb))
+                    bd (op! ctx MUL (im-at ctx ra) (im-at ctx rb))
+                    ad (op! ctx MUL (re-at ctx ra) (im-at ctx rb))
+                    bc (op! ctx MUL (im-at ctx ra) (re-at ctx rb))
+                    x (op! ctx SUB (h/protected ctx ac) (h/protected ctx bd))
+                    y (op! ctx ADD (h/protected ctx ad) (h/protected ctx bc))]
+                (complex! ctx (h/protected ctx x) (h/protected ctx y)))
+            :else
+              ; (a + bi)/(c + di) = ((ac + bd) + (bc - ad)i) / (c² + d²)
+              (let [cc (op! ctx MUL (re-at ctx rb) (re-at ctx rb))
+                    dd (op! ctx MUL (im-at ctx rb) (im-at ctx rb))
+                    den (op! ctx ADD (h/protected ctx cc) (h/protected ctx dd))
+                    ac (op! ctx MUL (re-at ctx ra) (re-at ctx rb))
+                    bd (op! ctx MUL (im-at ctx ra) (im-at ctx rb))
+                    bc (op! ctx MUL (im-at ctx ra) (re-at ctx rb))
+                    ad (op! ctx MUL (re-at ctx ra) (im-at ctx rb))
+                    xn (op! ctx ADD (h/protected ctx ac) (h/protected ctx bd))
+                    yn (op! ctx SUB (h/protected ctx bc) (h/protected ctx ad))
+                    x (op! ctx DIV (h/protected ctx xn) (h/protected ctx den))
+                    y (op! ctx DIV (h/protected ctx yn) (h/protected ctx den))]
+                (complex! ctx (h/protected ctx x) (h/protected ctx y))))]
+      (h/release! ctx mark)
+      result)))
 
 ;;; ---- comparison ----
 
@@ -135,7 +203,10 @@
       (big/cmp (big/mul (to-big (numerator-of a)) (to-big (denominator-of b)))
                (big/mul (to-big (numerator-of b)) (to-big (denominator-of a))))))
 
-(defn nan? [(v u64)] (-> bool) (and (o/flonum? v) (let [x (d/flonum-value v)] (!= x x))))
+(defn nan? [(v u64)] (-> bool)
+  (if (o/compnum? v)
+      (or (nan? (o/compnum-real v)) (nan? (o/compnum-imag v)))
+      (and (o/flonum? v) (let [x (d/flonum-value v)] (!= x x)))))
 
 ;;; -1, 0 or 1, numbers compared exactly (a flonum by its exact value); 2 if either is a NaN.
 (defn compare-values [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> i64)
@@ -162,8 +233,14 @@
 
 ;;; A comparison: 0 <, 1 <=, 2 >, 3 >=, 4 =.
 (defn compares [(ctx (ptr h/Ctx)) (which i64) (who (slice u8)) (a u64) (b u64)] (-> u64)
-  (if (not (and (number? a) (number? b)))
-      (not-number ctx who a b)
+  (cond
+    (not (and (number? a) (number? b))) (not-number ctx who a b)
+    (or (o/compnum? a) (o/compnum? b))
+      (if (= which 4)
+          (if (and (= (compare-values ctx (real-part a) (real-part b)) 0) (= (compare-values ctx (imag-part a) (imag-part b)) 0))
+              o/TRUE o/FALSE)
+          (err/raise! ctx (err/message-irritant ctx who "not a real number" (if (o/compnum? a) a b))))
+    :else
       (let [c (compare-values ctx a b)]
         (if (= c 2)
             o/FALSE
@@ -208,11 +285,16 @@
         (o/flonum? v) (let [x (d/flonum-value v)] (cond (< x 0.0) -1 (> x 0.0) 1 :else 0))
         (o/bignum? v) (if (o/flag? v o/FLAG-NEGATIVE) -1 1)
         (o/ratnum? v) (sign ctx who (o/ratnum-numerator v))
+        (o/compnum? v) 3
         :else 2))
 
 ;;; eqv? on numbers: the same exactness and the same value.
 (defn eqv-numbers? [(a u64) (b u64)] (-> bool)
-  (cond (and (o/flonum? a) (o/flonum? b)) (= (o/flonum-bits a) (o/flonum-bits b))
+  (cond (and (o/compnum? a) (o/compnum? b))
+          (and (eqv-numbers? (o/compnum-real a) (o/compnum-real b)) (eqv-numbers? (o/compnum-imag a) (o/compnum-imag b)))
+        (or (o/compnum? a) (o/compnum? b)) false
+        (and (o/fixnum? a) (o/fixnum? b)) (= a b)
+        (and (o/flonum? a) (o/flonum? b)) (= (o/flonum-bits a) (o/flonum-bits b))
         (and (exact? a) (exact? b) (not (and (o/fixnum? a) (o/fixnum? b)))) (= (exact-compare a b) 0)
         :else false))
 
@@ -253,13 +335,29 @@
 ;;; ---- exactness ----
 
 (defn exact! [(ctx (ptr h/Ctx)) (v u64)] (-> u64)
+  (if (o/compnum? v)
+      (componentwise ctx v true)
   (if (o/flonum? v)
       (let [x (d/flonum-value v)]
         (if (finite? x) (exact-of-flonum ctx x) (err/raise! ctx (err/message-irritant ctx "exact" "has no exact value" v))))
-      v))
+      v)))
+
+;;; A complex number with both parts made exact (or inexact).
+(defn componentwise [(ctx (ptr h/Ctx)) (v u64) (to-exact bool)] (-> u64)
+  (let [mark (h/root-mark ctx)
+        rv (h/protect! ctx v)
+        re (h/protect! ctx (if to-exact (exact! ctx (o/compnum-real v)) (inexact! ctx (o/compnum-real v))))]
+    (if (o/header? (h/protected ctx re))
+        (let [e (h/protected ctx re)] (h/release! ctx mark) e)
+        (let [im (h/protect! ctx (let [x (o/compnum-imag (h/protected ctx rv))] (if to-exact (exact! ctx x) (inexact! ctx x))))]
+          (if (o/header? (h/protected ctx im))
+              (let [e (h/protected ctx im)] (h/release! ctx mark) e)
+              (let [z (complex! ctx (h/protected ctx re) (h/protected ctx im))] (h/release! ctx mark) z))))))
 
 (defn inexact! [(ctx (ptr h/Ctx)) (v u64)] (-> u64)
-  (if (o/flonum? v) v (flo ctx (to-double v))))
+  (cond (o/flonum? v) v
+        (o/compnum? v) (if (exact? v) (componentwise ctx v false) v)
+        :else (flo ctx (to-double v))))
 
 ;;; ---- powers and roots ----
 

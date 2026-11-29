@@ -1,0 +1,48 @@
+;;; Getting out of the expander or the compiler when a form is wrong: the
+;;; caller marks where to come back to (`try`), and `fail!` jumps there with a
+;;; message, or stops the program if nothing marked a place.
+(module scheme.escape)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [var-static])
+
+(extern setjmp :cc (cc/C) [(ptr u8)] (-> i32))
+(extern longjmp :cc (cc/C) [(ptr u8) i32] (-> void))
+
+;;; Enough room for any platform's jmp_buf.
+(const BUFFER 512)
+(const DEEPEST 256)
+
+(defstruct Escapes [(buffers (ptr u8)) (depth i64) (message (slice u8))])
+
+(def STATE (var-static u64 0))
+
+(defn state [] (-> (ptr Escapes))
+  (when (= (get STATE) 0)
+    (let [buffers (primitive/cast (ptr u8) (alloc/box! (malloc-allocator) (array u8 131072) (zeroed (array u8 131072))))]
+      (set STATE (primitive/cast u64 (alloc/box! (malloc-allocator) Escapes (Escapes :buffers buffers :depth 0 :message ""))))))
+  (primitive/cast (ptr Escapes) (get STATE)))
+
+;;; The buffer the next `try` saves into; push! makes it the innermost.
+(defn push! [] (-> (ptr u8))
+  (let [s (state)]
+    (when (>= (.depth s) DEEPEST) (panic "scheme: escapes nest too deep"))
+    (let [b (primitive/index (.buffers s) (* (.depth s) BUFFER))]
+      (set! (.depth s) (+ (.depth s) 1))
+      b)))
+
+(defn pop! [] (-> void)
+  (let [s (state)] (set! (.depth s) (- (.depth s) 1))))
+
+(defn message [] (-> (slice u8)) (.message (state)))
+
+;;; Out to the innermost `try` with `text`.
+(defn fail! [(text (slice u8))] (-> never)
+  (let [s (state)]
+    (if (= (.depth s) 0)
+        (panic "scheme: {}" text)
+        (do (set! (.message s) text)
+            (longjmp (primitive/index (.buffers s) (* (- (.depth s) 1) BUFFER)) 1)
+            (panic "scheme: longjmp returned")))))

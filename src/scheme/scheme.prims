@@ -219,3 +219,10 @@ prim "numerator" (x) slow rt-numerator
   case fixnum?(x) => x
 prim "denominator" (x) slow rt-denominator
   case fixnum?(x) => 2
+prim "%real?" (x) slow rt-real?
+  case fixnum?(x) => TRUE
+prim "%make-complex" (re im) slow rt-make-complex
+prim "real-part" (z) slow rt-real-part
+  case fixnum?(z) => z
+prim "imag-part" (z) slow rt-imag-part
+  case fixnum?(z) => 0

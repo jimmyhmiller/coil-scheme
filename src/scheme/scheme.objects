@@ -33,6 +33,8 @@ kind forward { to: raw }
 kind flonum { bits: raw }
 kind bignum [u64]
 kind ratnum { numerator denominator }
+# A complex number with a non-zero imaginary part (exactly zero makes it real); both parts exact or both not.
+kind compnum { real imag }
 kind string [u32]
 kind symbol { name hash: raw }
 kind vector [value]

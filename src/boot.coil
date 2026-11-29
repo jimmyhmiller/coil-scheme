@@ -19,6 +19,10 @@
 (import "scheme.runtime" :as rt)
 (import "scheme.prelude" :as prelude)
 (import "scheme.code" :as code)
+(import "scheme.escape" :as esc)
+(import "coil.io" :as io)
+(import "scheme.write" :as wr)
+(import "coil.slice" :use [subslice])
 (import "scheme.chibi-test" :as chibi-test)
 
 (defstruct Vm
@@ -78,8 +82,23 @@
     (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))]
       (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 base) closure 0 0))))
 
-;;; Compiles and runs a top-level form in the environment `globals`.
+(defn clip [(s (slice u8))] (-> (slice u8)) (if (> (len s) 300) (subslice s 0 300) s))
+
+;;; Compiles and runs a top-level form in the environment `globals`; a
+;;; syntax error is reported and the form skipped.
 (defn run-top! [(vm (ptr Vm)) (datum u64) (globals i64)] (-> u64)
+  (let [buffer (esc/push!)
+        mark (h/root-mark (.ctx vm))]
+    (if (= (esc/setjmp buffer) 0)
+        (let [v (run-top-unguarded! vm datum globals)]
+          (esc/pop!)
+          v)
+        (do (esc/pop!)
+            (h/release! (.ctx vm) mark)
+            (fmt (io/stderr) "{}\n  in: {}\n" (esc/message) (clip (wr/text-of datum wr/MODE-WRITE)))
+            o/UNSPECIFIED))))
+
+(defn run-top-unguarded! [(vm (ptr Vm)) (datum u64) (globals i64)] (-> u64)
   (let [w (.w vm)
         top (a/lam! w -1 (d/intern! (.ctx vm) "top"))
         clause (a/clause! w top [] -1 -1)

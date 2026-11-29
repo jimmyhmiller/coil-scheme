@@ -14,6 +14,7 @@
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
 (import "scheme.num" :as num)
+(import "scheme.escape" :as esc)
 
 (const D-LIST 0)        ; kids first..first+count, then tail (or -1 for a proper list)
 (const D-VECTOR 1)
@@ -52,7 +53,9 @@
 
 ;;; A syntax error: what `read` raises, or what stops a program being loaded.
 (defn fail [(r (ptr Reader)) (what (slice u8))] (-> never)
-  (panic "{}:{}: read error: {}" (.path r) (.line r) what))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (str/format! (mut sb) "{}:{}: read error: {}" (.path r) (.line r) what)
+    (esc/fail! (finish! (mut sb)))))
 
 (defn peek [(r (ptr Reader))] (-> i64)
   (if (< (.at r) (len (.src r))) (.cp (d/decode (.src r) (.at r))) -1))
