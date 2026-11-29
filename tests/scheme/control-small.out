@@ -1,0 +1,9 @@
+3000
+30000
+done
+done
+done
+(a b c eof)
+(in body out in body out)
+3000
+(outer sym)

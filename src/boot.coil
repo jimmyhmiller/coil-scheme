@@ -82,8 +82,10 @@
     (store! (index base 2) closure)
     (set! (.top ctx) (index base 3))
     (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))
+          offset (- (primitive/cast i64 base) (primitive/cast i64 (.stack-base ctx)))
           v (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 base) closure 0 0)]
-      (set! (.top ctx) base)
+      ; The stack may have grown, and moved, meanwhile.
+      (set! (.top ctx) (primitive/cast (ptr u64) (+ (primitive/cast i64 (.stack-base ctx)) offset)))
       v)))
 
 (defn clip [(s (slice u8))] (-> (slice u8)) (if (> (len s) 300) (subslice s 0 300) s))

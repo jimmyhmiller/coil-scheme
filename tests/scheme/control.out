@@ -1,0 +1,9 @@
+1000000
+10000000
+done
+done
+done
+(a b c eof)
+(in body out in body out)
+100000
+(outer sym)
