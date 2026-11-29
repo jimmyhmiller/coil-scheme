@@ -13,6 +13,8 @@
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
+(import "scheme.big" :as big)
+(import "scheme.arith" :as ar)
 
 (extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
 
@@ -29,24 +31,9 @@
 (defn no [] (-> Parsed) (Parsed :ok false :value o/FALSE))
 (defn yes [(v u64)] (-> Parsed) (Parsed :ok true :value v))
 
-(defn bignums-missing [(text (slice u8))] (-> never)
-  (panic "scheme: the number {} needs a bignum, and bignums are not implemented yet" text))
-
-(defn rationals-missing [(text (slice u8))] (-> never)
-  (panic "scheme: the number {} is a ratio, and rationals are not implemented yet" text))
-
 ;;; An exact integer from digits in `radix`, with its sign.
-(defn integer-value [(ctx (ptr h/Ctx)) (digits (slice u8)) (radix i64) (negative bool) (whole (slice u8))] (-> Parsed)
-  (let [(mut n) (: 0 i64)
-        (mut big) false]
-    (for c digits
-      (let [v (digit-value c radix)]
-        (when (or (primitive/imul-overflow? n radix) (primitive/iadd-overflow? (* n radix) v)) (set! big true))
-        (unless big (set! n (+ (* n radix) v)))))
-    (let [signed (if negative (- 0 n) n)]
-      (if (or big (not (o/fits-fixnum? signed)))
-          (bignums-missing whole)
-          (yes (o/fixnum signed))))))
+(defn integer-value [(ctx (ptr h/Ctx)) (digits (slice u8)) (radix i64) (negative bool) (immortal bool)] (-> u64)
+  (ar/integer! ctx (big/from-digits digits radix negative) immortal))
 
 (defn all-digits? [(s (slice u8)) (radix i64)] (-> bool)
   (and (> (len s) 0) (block :done (for c s (when (< (digit-value c radix) 0) (return-from :done false))) true)))
@@ -110,16 +97,43 @@
             (cond
               (all-digits? digits radix)
                 (if (= exactness #\i)
-                    (inexact-number ctx immortal (float-of body))
-                    (integer-value ctx digits radix negative text))
+                    (inexact-number ctx immortal (ar/to-double (integer-value ctx digits radix negative false)))
+                    (yes (integer-value ctx digits radix negative immortal)))
               (and (>= slash 0) (all-digits? (subslice digits 0 slash) radix)
                    (all-digits? (subslice digits (+ slash 1) (len digits)) radix))
-                (rationals-missing text)
+                (let [n (big/from-digits (subslice digits 0 slash) radix negative)
+                      dd (big/from-digits (subslice digits (+ slash 1) (len digits)) radix false)]
+                  (cond (big/zero? dd) (if (= exactness #\i) (inexact-number ctx immortal (if (big/zero? n) (/ 0.0 0.0) (if negative (/ -1.0 0.0) (/ 1.0 0.0)))) (no))
+                        (= exactness #\i) (inexact-number ctx immortal (big/ratio-to-f64 n dd))
+                        :else (yes (ar/ratio! ctx n dd immortal))))
               (and (= radix 10) (decimal? digits))
                 (if (= exactness #\e)
-                    (panic "scheme: the exact decimal {} needs rationals, which are not implemented yet" text)
+                    (yes (exact-decimal ctx digits negative immortal))
                     (inexact-number ctx immortal (float-of body)))
               :else (no)))))))
+
+;;; A decimal with exponent as an exact number: its digits over a power of ten.
+(defn exact-decimal [(ctx (ptr h/Ctx)) (text (slice u8)) (negative bool) (immortal bool)] (-> u64)
+  (let [(mut digits) (ArrayList::new [u8] (malloc-allocator))
+        (mut scale) 0
+        (mut seen-point) false
+        (mut i) 0
+        n (len text)]
+    (while (and (< i n) (!= (get text i) #\e) (!= (get text i) #\E))
+      (let [c (get text i)]
+        (if (= c #\.) (set! seen-point true) (do (push! (mut digits) c) (when seen-point (set! scale (+ scale 1))))))
+      (set! i (+ i 1)))
+    (when (< i n)
+      (let [(mut j) (+ i 1) (mut eneg) false (mut ev) 0]
+        (when (or (= (get text j) #\+) (= (get text j) #\-)) (set! eneg (= (get text j) #\-)) (set! j (+ j 1)))
+        (while (< j n) (set! ev (+ (* ev 10) (cast i64 (- (get text j) #\0)))) (set! j (+ j 1)))
+        (set! scale (- scale (if eneg (- 0 ev) ev)))))
+    (let [m (big/from-digits (slice digits) 10 negative)
+          (mut p) (big/from-i64 1)]
+      (for _ (range 0 (if (< scale 0) (- 0 scale) scale)) (set! p (big/mul p (big/from-i64 10))))
+      (if (>= scale 0)
+          (ar/ratio! ctx m p immortal)
+          (ar/integer! ctx (big/mul m p) immortal)))))
 
 ;;; ---- writing ----
 

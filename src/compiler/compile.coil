@@ -564,3 +564,59 @@
         (set! l (- l 1))))
     (code/end-batch! (.arena c))
     (get (.code-of c) top)))
+
+;;; ---- procedures written straight in CIR ----
+
+(const STUB-APPLY 0)
+(const STUB-CALLCC 1)
+(const STUB-REINSTATE 2)
+
+;;; One of the procedures that move frames about: `apply`, `call/cc`, and
+;;; the code of every continuation. Each calls a runtime routine that does
+;;; the moving and then tail-calls where the routine says.
+(defn stub! [(c (ptr Compiler)) (which i64)] (-> u64)
+  (let [fp (.func c)
+        (mut gen) (e/gen-new (.ctx c) fp (.raise-cell c))
+        gg (primitive/cast (ptr e/Gen) (mut gen))]
+    (cir/reset! fp "stub")
+    (let [b0 (cir/new-block! fp)
+          raise (cir/new-block! fp)]
+      (cir/set-block! fp b0)
+      (set! (.ctxv gen) (cir/arg! fp cop/T-I64 false))
+      (set! (.fpv gen) (cir/arg! fp cop/T-I64 false))
+      (set! (.xv gen) (cir/arg! fp cop/T-I64 false))
+      (set! (.nv gen) (cir/arg! fp cop/T-I64 false))
+      (set! (.kv gen) (cir/arg! fp cop/T-I64 false))
+      (set! (.frame-bytes gen) (cir/const! fp cop/T-I64 32 0))
+      (set! (.frame gen) (e/var! gg))
+      (set! (.raise-block gen) raise)
+      (e/def! gg (.frame gen) (.fpv gen))
+      (cond
+        (= which STUB-APPLY)
+          (let [n (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-spread)) [(e/frame gg) (.nv gen)])]
+            (e/raise-if-error! gg n)
+            (let [fr (e/ld gg (.ctxv gen) h/CTX-AUX)
+                  f (e/ld gg fr 16)]
+              (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gen) fr f n (e/k gg 0)] true)))
+        (= which STUB-CALLCC)
+          (let [k (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-capture)) [(e/frame gg)])]
+            (e/raise-if-error! gg k)
+            (let [fr (e/frame gg)
+                  f (e/ld gg fr 24)]
+              (e/st! gg fr 16 f)
+              (e/st! gg fr 24 k)
+              (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gen) fr f (e/k gg 1) (e/k gg 0)] true)))
+        :else
+          (let [v (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-reinstate)) [(e/frame gg) (.nv gen)])]
+            (e/raise-if-error! gg v)
+            (let [fr (e/ld gg (.ctxv gen) h/CTX-AUX)]
+              (e/c-call! gg (e/ld gg fr 0) [(.ctxv gen) fr v (e/k gg 1) (e/ld gg fr 8)] true))))
+      (e/at! gg raise)
+      (let [fr (e/frame gg)
+            handler (e/ld gg (e/ku gg (.raise-cell c)) o/CELL-VALUE)]
+        (e/st! gg fr 16 handler)
+        (e/st! gg fr 24 (e/ld gg (.ctxv gen) h/CTX-PENDING))
+        (e/c-call! gg (e/ld gg handler o/CLOSURE-CODE) [(.ctxv gen) fr handler (e/k gg 1) (e/k gg 0)] true))
+      (cir/finish! fp))
+    (e/gen-free! gg)
+    (backend! c)))

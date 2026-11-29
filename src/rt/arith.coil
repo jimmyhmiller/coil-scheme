@@ -1,15 +1,21 @@
 ;;; Arithmetic on any numbers: what the primitives' slow paths do. A result
 ;;; is a number, or ERROR with the condition in `(.pending ctx)`.
 ;;;
-;;; Numbers are fixnums and flonums. Bignums and rationals come in the
-;;; numeric tower's phase; until then an integer that outgrows a fixnum stops
-;;; the program with a message saying so.
+;;; The tower: exact integers (fixnums, and bignums for the rest), exact
+;;; ratios of them (ratnums, always in lowest terms with a denominator above
+;;; one), and flonums. An exact integer that fits a fixnum is always one.
+;;; Exact work is done on scheme.big's Bigs, in Coil's memory, and only the
+;;; result is put on the heap.
 (module scheme.arith)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
 (import "coil.primitive" :as primitive)
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
 (import "scheme.errors" :as err)
+(import "scheme.big" :as big)
+(import "scheme.numtext" :as nt)
 
 (const ADD 0)
 (const SUB 1)
@@ -19,88 +25,273 @@
 (defn number? [(v u64)] (-> bool)
   (or (o/fixnum? v) (o/flonum? v) (o/bignum? v) (o/ratnum? v)))
 
-(defn real-value [(v u64)] (-> f64)
-  (if (o/fixnum? v) (cast f64 (o/fixnum-value v)) (d/flonum-value v)))
+(defn exact-integer? [(v u64)] (-> bool) (or (o/fixnum? v) (o/bignum? v)))
+(defn exact? [(v u64)] (-> bool) (or (o/fixnum? v) (o/bignum? v) (o/ratnum? v)))
 
-(defn bignums-missing [(what (slice u8))] (-> never)
-  (panic "scheme: {} needs a bignum, and bignums are not implemented yet" what))
+;;; ---- between the heap and Bigs ----
 
-(defn integer-result [(ctx (ptr h/Ctx)) (n i64) (overflowed bool)] (-> u64)
-  (if (or overflowed (not (o/fits-fixnum? n))) (bignums-missing "an integer result") (o/fixnum n)))
+(defn to-big [(v u64)] (-> big/Big) (nt/to-big v))
+
+;;; An exact integer on the heap (a fixnum if it fits), the Big freed.
+(defn integer! [(ctx (ptr h/Ctx)) (b big/Big) (immortal bool)] (-> u64)
+  (let [(mut x) b]
+    (if (and (big/fits-i64? x) (o/fits-fixnum? (big/to-i64 x)))
+        (let [n (big/to-i64 x)] (big/big-free! (mut x)) (o/fixnum n))
+        (let [n (len (.mag x))
+              v (d/object! ctx immortal o/KIND-BIGNUM n)]
+          (for i (range 0 n) (o/bignum-set! v i (get (.mag x) i)))
+          (when (.neg x) (o/set-flag! v o/FLAG-NEGATIVE))
+          (big/big-free! (mut x))
+          v))))
+
+(defn numerator-of [(v u64)] (-> u64) (if (o/ratnum? v) (o/ratnum-numerator v) v))
+(defn denominator-of [(v u64)] (-> u64) (if (o/ratnum? v) (o/ratnum-denominator v) (o/fixnum 1)))
+
+;;; n/d in lowest terms (d not zero), on the heap: an integer if d divides n.
+(defn ratio! [(ctx (ptr h/Ctx)) (n big/Big) (d big/Big) (immortal bool)] (-> u64)
+  (let [g (big/gcd n d)
+        (mut r1) (big/from-i64 0)
+        (mut r2) (big/from-i64 0)
+        nn (big/quotient n g (mut r1))
+        dd (big/quotient d g (mut r2))
+        ; The sign goes on the numerator.
+        num (if (.neg dd) (big/negate nn) nn)
+        den (if (.neg dd) (big/negate dd) dd)]
+    (if (and (= (len (.mag den)) 1) (= (get (.mag den) 0) 1))
+        (integer! ctx num immortal)
+        (let [mark (h/root-mark ctx)
+              rn (h/protect! ctx (integer! ctx num immortal))
+              rd (h/protect! ctx (integer! ctx den immortal))
+              v (d/object! ctx immortal o/KIND-RATNUM 0)]
+          (o/set-ratnum-numerator! v (h/protected ctx rn))
+          (o/set-ratnum-denominator! v (h/protected ctx rd))
+          (h/release! ctx mark)
+          v))))
+
+(defn to-double [(v u64)] (-> f64)
+  (cond (o/fixnum? v) (cast f64 (o/fixnum-value v))
+        (o/flonum? v) (d/flonum-value v)
+        (o/bignum? v) (big/to-f64 (to-big v))
+        :else (big/ratio-to-f64 (to-big (o/ratnum-numerator v)) (to-big (o/ratnum-denominator v)))))
+
+(defn real-value [(v u64)] (-> f64) (to-double v))
+
+(defn flo [(ctx (ptr h/Ctx)) (x f64)] (-> u64) (d/flonum! ctx false x))
+
+;;; The exact value of a finite flonum.
+(defn exact-of-flonum [(ctx (ptr h/Ctx)) (x f64)] (-> u64)
+  (let [dc (big/decompose x)]
+    (if (>= (.e dc) 0)
+        (integer! ctx (big/Big :neg (.neg (.m dc)) :mag (big/shift-left (.mag (.m dc)) (.e dc))) false)
+        (ratio! ctx (.m dc) (big/Big :neg false :mag (big/shift-left (.mag (big/from-i64 1)) (- 0 (.e dc)))) false))))
+
+(defn finite? [(x f64)] (-> bool) (and (= x x) (!= x (/ 1.0 0.0)) (!= x (/ -1.0 0.0))))
+
+;;; ---- errors ----
 
 (defn not-number [(ctx (ptr h/Ctx)) (who (slice u8)) (a u64) (b u64)] (-> u64)
-  (err/raise! ctx (if (number? a) (err/message-irritant ctx who "is not a number" b)
-                      (err/message-irritant ctx who "is not a number" a))))
+  (err/raise! ctx (err/message-irritant ctx who "not a number" (if (number? a) b a))))
+
+(defn integer-result [(ctx (ptr h/Ctx)) (n i64) (overflowed bool)] (-> u64)
+  (if (o/fits-fixnum? n) (o/fixnum n) (integer! ctx (big/from-i64 n) false)))
+
+;;; ---- the four operations ----
+
+(defn exact-binary [(ctx (ptr h/Ctx)) (op i64) (a u64) (b u64)] (-> u64)
+  (if (and (exact-integer? a) (exact-integer? b) (!= op DIV))
+      (let [x (to-big a) y (to-big b)]
+        (integer! ctx (cond (= op ADD) (big/add x y) (= op SUB) (big/sub x y) :else (big/mul x y)) false))
+      ; n1/d1 op n2/d2
+      (let [n1 (to-big (numerator-of a)) d1 (to-big (denominator-of a))
+            n2 (to-big (numerator-of b)) d2 (to-big (denominator-of b))]
+        (cond (= op ADD) (ratio! ctx (big/add (big/mul n1 d2) (big/mul n2 d1)) (big/mul d1 d2) false)
+              (= op SUB) (ratio! ctx (big/sub (big/mul n1 d2) (big/mul n2 d1)) (big/mul d1 d2) false)
+              (= op MUL) (ratio! ctx (big/mul n1 n2) (big/mul d1 d2) false)
+              :else (ratio! ctx (big/mul n1 d2) (big/mul d1 n2) false)))))
+
+(defn exact-zero? [(v u64)] (-> bool) (and (o/fixnum? v) (= (o/fixnum-value v) 0)))
 
 (defn binary [(ctx (ptr h/Ctx)) (op i64) (who (slice u8)) (a u64) (b u64)] (-> u64)
   (cond
     (not (and (number? a) (number? b))) (not-number ctx who a b)
-    (and (o/fixnum? a) (o/fixnum? b))
+    (and (o/fixnum? a) (o/fixnum? b) (!= op DIV))
       (let [x (o/fixnum-value a) y (o/fixnum-value b)]
-        (cond (= op ADD) (integer-result ctx (primitive/iadd x y) false)
-              (= op SUB) (integer-result ctx (primitive/isub x y) false)
-              (= op MUL) (integer-result ctx (primitive/imul x y) (primitive/imul-overflow? x y))
-              :else (if (= y 0)
-                        (err/raise! ctx (err/message ctx "/: division by zero"))
-                        (if (= (% x y) 0)
-                            (integer-result ctx (/ x y) false)
-                            (panic "scheme: / of {} by {} needs a rational, and rationals are not implemented yet" x y)))))
-    (or (o/bignum? a) (o/bignum? b) (o/ratnum? a) (o/ratnum? b)) (bignums-missing who)
+        (cond (= op ADD) (integer-result ctx (+ x y) false)
+              (= op SUB) (integer-result ctx (- x y) false)
+              (primitive/imul-overflow? x y) (exact-binary ctx op a b)
+              :else (integer-result ctx (* x y) false)))
+    (and (= op DIV) (exact? b) (exact-zero? b) (exact? a)) (err/raise! ctx (err/message ctx "/: division by zero"))
+    (and (exact? a) (exact? b)) (exact-binary ctx op a b)
     :else
-      (let [x (real-value a) y (real-value b)]
-        (d/flonum! ctx false (cond (= op ADD) (+ x y) (= op SUB) (- x y) (= op MUL) (* x y) :else (/ x y))))))
+      (let [x (to-double a) y (to-double b)]
+        (flo ctx (cond (= op ADD) (+ x y) (= op SUB) (- x y) (= op MUL) (* x y) :else (/ x y))))))
 
-;;; -1, 0 or 1 as a compares with b; a and b numbers.
-(defn compare [(a u64) (b u64)] (-> i64)
+;;; ---- comparison ----
+
+;;; -1, 0 or 1; a and b exact.
+(defn exact-compare [(a u64) (b u64)] (-> i64)
   (if (and (o/fixnum? a) (o/fixnum? b))
       (let [x (o/fixnum-value a) y (o/fixnum-value b)] (cond (< x y) -1 (> x y) 1 :else 0))
-      (let [x (real-value a) y (real-value b)] (cond (< x y) -1 (> x y) 1 :else 0))))
+      (big/cmp (big/mul (to-big (numerator-of a)) (to-big (denominator-of b)))
+               (big/mul (to-big (numerator-of b)) (to-big (denominator-of a))))))
 
 (defn nan? [(v u64)] (-> bool) (and (o/flonum? v) (let [x (d/flonum-value v)] (!= x x))))
 
+;;; -1, 0 or 1, numbers compared exactly (a flonum by its exact value); 2 if either is a NaN.
+(defn compare-values [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> i64)
+  (cond
+    (or (nan? a) (nan? b)) 2
+    (and (o/flonum? a) (o/flonum? b))
+      (let [x (d/flonum-value a) y (d/flonum-value b)] (cond (< x y) -1 (> x y) 1 :else 0))
+    (o/flonum? a)
+      (let [x (d/flonum-value a)]
+        (cond (= x (/ 1.0 0.0)) 1 (= x (/ -1.0 0.0)) -1
+              :else (let [mark (h/root-mark ctx)
+                          rb (h/protect! ctx b)
+                          e (exact-of-flonum ctx x)
+                          c (exact-compare e (h/protected ctx rb))]
+                      (h/release! ctx mark)
+                      c)))
+    (o/flonum? b) (- 0 (compare-values ctx b a))
+    :else (exact-compare a b)))
+
+(defn compare [(a u64) (b u64)] (-> i64)
+  (if (and (o/fixnum? a) (o/fixnum? b))
+      (let [x (o/fixnum-value a) y (o/fixnum-value b)] (cond (< x y) -1 (> x y) 1 :else 0))
+      (let [x (to-double a) y (to-double b)] (cond (< x y) -1 (> x y) 1 :else 0))))
+
 ;;; A comparison: 0 <, 1 <=, 2 >, 3 >=, 4 =.
 (defn compares [(ctx (ptr h/Ctx)) (which i64) (who (slice u8)) (a u64) (b u64)] (-> u64)
-  (cond
-    (not (and (number? a) (number? b))) (not-number ctx who a b)
-    (or (o/bignum? a) (o/bignum? b) (o/ratnum? a) (o/ratnum? b)) (bignums-missing who)
-    (or (nan? a) (nan? b)) o/FALSE
-    :else
-      (let [c (compare a b)
-            r (cond (= which 0) (< c 0) (= which 1) (<= c 0) (= which 2) (> c 0) (= which 3) (>= c 0) :else (= c 0))]
-        (if r o/TRUE o/FALSE))))
+  (if (not (and (number? a) (number? b)))
+      (not-number ctx who a b)
+      (let [c (compare-values ctx a b)]
+        (if (= c 2)
+            o/FALSE
+            (if (cond (= which 0) (< c 0) (= which 1) (<= c 0) (= which 2) (> c 0) (= which 3) (>= c 0) :else (= c 0))
+                o/TRUE o/FALSE)))))
+
+;;; ---- integers ----
 
 (defn integer? [(v u64)] (-> bool)
   (or (o/fixnum? v) (o/bignum? v)
-      (and (o/flonum? v) (let [x (d/flonum-value v)] (and (= x x) (!= x (/ 1.0 0.0)) (!= x (/ -1.0 0.0)) (= x (cast f64 (cast i64 x))))))))
+      (and (o/flonum? v) (let [x (d/flonum-value v)] (and (finite? x) (= x (floor-f64 x)))))))
+
+(defn floor-f64 [(x f64)] (-> f64)
+  (if (or (not (finite? x)) (>= x 4503599627370496.0) (<= x -4503599627370496.0))
+      x
+      (let [t (cast f64 (cast i64 x))] (if (> t x) (- t 1.0) t))))
 
 ;;; quotient, remainder, modulo: 0, 1, 2.
 (defn division [(ctx (ptr h/Ctx)) (which i64) (who (slice u8)) (a u64) (b u64)] (-> u64)
   (cond
     (not (and (integer? a) (integer? b))) (err/raise! ctx (err/message-irritant ctx who "needs integers" (if (integer? a) b a)))
-    (and (o/fixnum? b) (= (o/fixnum-value b) 0)) (err/raise! ctx (err/message ctx (err/cat who ": division by zero")))
-    (and (o/fixnum? a) (o/fixnum? b))
-      (let [x (o/fixnum-value a) y (o/fixnum-value b)]
-        (cond (= which 0) (integer-result ctx (/ x y) false)
-              (= which 1) (o/fixnum (% x y))
-              :else (let [r (% x y)] (o/fixnum (if (and (!= r 0) (!= (< r 0) (< y 0))) (+ r y) r)))))
-    (or (o/bignum? a) (o/bignum? b)) (bignums-missing who)
+    (if (o/flonum? b) (= (d/flonum-value b) 0.0) (exact-zero? b)) (err/raise! ctx (err/message ctx (err/cat who ": division by zero")))
+    (and (exact-integer? a) (exact-integer? b))
+      (let [x (to-big a) y (to-big b)
+            (mut r) (big/from-i64 0)
+            q (big/quotient x y (mut r))]
+        (cond (= which 0) (integer! ctx q false)
+              (= which 1) (integer! ctx r false)
+              :else (integer! ctx (if (and (not (big/zero? r)) (!= (.neg r) (.neg y))) (big/add r y) r) false)))
     :else
-      (let [x (d/flonum-value (if (o/flonum? a) a (d/flonum! ctx false (real-value a))))
-            y (real-value b)
-            q (cast f64 (cast i64 (/ x y)))
+      (let [x (to-double a)
+            y (to-double b)
+            q (let [t (/ x y)] (if (< t 0.0) (- 0.0 (floor-f64 (- 0.0 t))) (floor-f64 t)))
             r (- x (* q y))]
-        (d/flonum! ctx false (cond (= which 0) q
-                                   (= which 1) r
-                                   :else (if (and (!= r 0.0) (!= (< r 0.0) (< y 0.0))) (+ r y) r))))))
+        (flo ctx (cond (= which 0) q
+                       (= which 1) r
+                       :else (if (and (!= r 0.0) (!= (< r 0.0) (< y 0.0))) (+ r y) r))))))
 
+;;; -1, 0, 1 for a number's sign; 2 if it is no number.
 (defn sign [(ctx (ptr h/Ctx)) (who (slice u8)) (v u64)] (-> i64)
   (cond (o/fixnum? v) (let [n (o/fixnum-value v)] (cond (< n 0) -1 (> n 0) 1 :else 0))
         (o/flonum? v) (let [x (d/flonum-value v)] (cond (< x 0.0) -1 (> x 0.0) 1 :else 0))
-        (o/bignum? v) (bignums-missing who)
+        (o/bignum? v) (if (o/flag? v o/FLAG-NEGATIVE) -1 1)
+        (o/ratnum? v) (sign ctx who (o/ratnum-numerator v))
         :else 2))
 
 ;;; eqv? on numbers: the same exactness and the same value.
 (defn eqv-numbers? [(a u64) (b u64)] (-> bool)
   (cond (and (o/flonum? a) (o/flonum? b)) (= (o/flonum-bits a) (o/flonum-bits b))
-        (or (o/bignum? a) (o/ratnum? a)) (bignums-missing "eqv?")
+        (and (exact? a) (exact? b) (not (and (o/fixnum? a) (o/fixnum? b)))) (= (exact-compare a b) 0)
         :else false))
+
+;;; ---- rounding ----
+
+;;; floor, ceiling, round, truncate: 0, 1, 2, 3.
+(defn rounding [(ctx (ptr h/Ctx)) (which i64) (v u64)] (-> u64)
+  (cond
+    (exact-integer? v) v
+    (o/flonum? v)
+      (let [x (d/flonum-value v)
+            f (floor-f64 x)]
+        (flo ctx (cond (= which 0) f
+                       (= which 1) (if (= f x) x (+ f 1.0))
+                       (= which 3) (if (< x 0.0) (- 0.0 (floor-f64 (- 0.0 x))) f)
+                       :else (let [diff (- x f)]
+                               (cond (< diff 0.5) f (> diff 0.5) (+ f 1.0)
+                                     ; A tie: to the even neighbour.
+                                     (= (- f (* 2.0 (floor-f64 (/ f 2.0)))) 0.0) f
+                                     :else (+ f 1.0))))))
+    :else
+      (let [n (to-big (o/ratnum-numerator v))
+            dd (to-big (o/ratnum-denominator v))
+            (mut r) (big/from-i64 0)
+            q (big/quotient n dd (mut r))
+            neg (.neg n)
+            one (big/from-i64 1)
+            fl (if neg (big/sub q one) q)]
+        (cond (= which 0) (integer! ctx fl false)
+              (= which 1) (integer! ctx (big/add fl one) false)
+              (= which 3) (integer! ctx q false)
+              :else
+                ; round: compare twice the fraction with the denominator.
+                (let [frac2 (big/mul (big/sub n (big/mul fl dd)) (big/from-i64 2))
+                      c (big/cmp frac2 dd)]
+                  (integer! ctx (cond (< c 0) fl (> c 0) (big/add fl one) (big/even? fl) fl :else (big/add fl one)) false))))))
+
+;;; ---- exactness ----
+
+(defn exact! [(ctx (ptr h/Ctx)) (v u64)] (-> u64)
+  (if (o/flonum? v)
+      (let [x (d/flonum-value v)]
+        (if (finite? x) (exact-of-flonum ctx x) (err/raise! ctx (err/message-irritant ctx "exact" "has no exact value" v))))
+      v))
+
+(defn inexact! [(ctx (ptr h/Ctx)) (v u64)] (-> u64)
+  (if (o/flonum? v) v (flo ctx (to-double v))))
+
+;;; ---- powers and roots ----
+
+(defn expt-exact [(ctx (ptr h/Ctx)) (b u64) (e i64)] (-> u64)
+  (let [(mut acc) (big/from-i64 1)
+        (mut base) (to-big (numerator-of b))
+        (mut dacc) (big/from-i64 1)
+        (mut dbase) (to-big (denominator-of b))
+        (mut n) (if (< e 0) (- 0 e) e)]
+    (while (> n 0)
+      (when (= (& n 1) 1)
+        (set! acc (big/mul acc base))
+        (set! dacc (big/mul dacc dbase)))
+      (set! n (>> n 1))
+      (when (> n 0)
+        (set! base (big/mul base base))
+        (set! dbase (big/mul dbase dbase))))
+    (if (< e 0)
+        (if (big/zero? acc) (err/raise! ctx (err/message ctx "expt: division by zero")) (ratio! ctx dacc acc false))
+        (ratio! ctx acc dacc false))))
+
+;;; The integer square root of a non-negative exact integer.
+(defn isqrt [(n big/Big)] (-> big/Big)
+  (if (big/zero? n)
+      n
+      (let [(mut x) (big/Big :neg false :mag (big/shift-left (.mag (big/from-i64 1)) (+ (/ (big/bit-length (.mag n)) 2) 1)))]
+        (loop
+          (let [(mut r) (big/from-i64 0)
+                y (big/Big :neg false :mag (big/shift-right (.mag (big/add x (big/quotient n x (mut r)))) 1))]
+            (if (>= (big/cmp y x) 0) (break) (set! x y))))
+        x)))
+
+;;; ---- text ----
+
+(defn to-text [(v u64) (radix i64)] (-> (slice u8)) (nt/to-text v radix))

@@ -14,7 +14,14 @@
 (import "scheme.arith" :as ar)
 (import "scheme.write" :as w)
 (import "coil.os" :as os)
+(import "coil.var" :as var :use [var-static])
 (import "coil.io" :as io)
+(import "coil.math" :as math)
+(import "coil.unicode" :as u)
+(import "coil.str" :as uni)
+(import "coil.arraylist" :use [ArrayList])
+(import "scheme.num" :as num)
+(import "scheme.big" :as big)
 
 (defn bool [(b bool)] (-> u64) (if b o/TRUE o/FALSE))
 
@@ -229,3 +236,414 @@
   (fmt (io/stderr) "Error: {}\n" (err/describe condition))
   (os/exit (: 70 i32))
   o/UNSPECIFIED)
+
+;;; ---- control ----
+
+;;; Whether a frame of `words` words at `fp` fits, the stack grown until it
+;;; does; returns where the frame is now.
+(defn room! [(ctx (ptr h/Ctx)) (fp (ptr u64)) (words i64)] (-> (ptr u64))
+  (let [(mut f) fp]
+    (while (> (primitive/cast u64 (index f words)) (primitive/cast u64 (.stack-limit ctx)))
+      (set! f (primitive/cast (ptr u64) (+ (primitive/cast i64 f) (h/grow-stack! ctx)))))
+    f))
+
+;;; (apply f a … list) with its n arguments at fp[3…]: the frame made the
+;;; call of f on a … and the list's elements. Returns how many there are now,
+;;; the frame's place (if the stack grew) in `(.aux ctx)`.
+(defn rt-spread :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
+  (let [count (primitive/cast i64 n)]
+    (set! (.top ctx) (index fp (+ 3 count)))
+    (if (< count 2)
+        (wrong ctx "apply" "needs a procedure and a list" (o/fixnum count))
+        (let [f (load (index fp 3))
+              l (load (index fp (+ 3 (- count 1))))
+              items (d/list-length l)
+              (mut tail) l]
+          (while (o/pair? tail) (set! tail (o/cdr tail)))
+          (cond
+            (not (o/closure? f)) (wrong ctx "apply" "not a procedure" f)
+            (!= tail o/NULL) (wrong ctx "apply" "its last argument is not a list" l)
+            :else
+              (let [total (+ (- count 2) items)
+                    frame (room! ctx fp (+ 3 total))]
+                (store! (index frame 2) f)
+                (for i (range 0 (- count 2)) (store! (index frame (+ 3 i)) (load (index frame (+ 4 i)))))
+                (let [(mut p) (load (index frame (+ 3 (- count 1))))]
+                  (for i (range 0 items)
+                    (store! (index frame (+ 3 (+ (- count 2) i))) (o/car p))
+                    (set! p (o/cdr p))))
+                (set! (.aux ctx) (primitive/cast u64 frame))
+                (primitive/cast u64 total)))))))
+
+;;; The code continuations run: set when the runtime starts.
+(def REINSTATE (var-static u64 0))
+
+(defn set-reinstate-code! [(code u64)] (-> void) (set REINSTATE code))
+
+;;; (call/cc f), its frame at fp: the stack up to this frame's return copied
+;;; into a continuation, and a procedure that goes back to it.
+(defn rt-capture :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64))] (-> u64)
+  (set! (.top ctx) (index fp 4))
+  (let [f (load (index fp 3))]
+    (if (not (o/closure? f))
+        (wrong ctx "call-with-current-continuation" "not a procedure" f)
+        (let [words (+ (/ (- (primitive/cast i64 fp) (primitive/cast i64 (.stack-base ctx))) 8) 2)
+              k (h/object! ctx o/KIND-CONTINUATION words 0)
+              base (.stack-base ctx)]
+          (for i (range 0 words) (o/continuation-set! k i (load (index base i))))
+          (let [mark (h/root-mark ctx)
+                kr (h/protect! ctx k)
+                proc (h/object! ctx o/KIND-CLOSURE 1 0)]
+            (o/set-closure-code! proc (get REINSTATE))
+            (o/closure-set! proc 0 (h/protected ctx kr))
+            (h/release! ctx mark)
+            proc)))))
+
+;;; A continuation procedure called with its n values at fp[3…]: the
+;;; captured stack put back, the frame to return to in `(.aux ctx)`, and the
+;;; value (one, or several as a values object) returned.
+(defn rt-reinstate :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
+  (let [count (primitive/cast i64 n)]
+    (set! (.top ctx) (index fp (+ 3 count)))
+    (let [value (if (= count 1)
+                    (load (index fp 3))
+                    (let [mv (h/object! ctx o/KIND-VALUES count 0)]
+                      (for i (range 0 count) (o/values-set! mv i (load (index fp (+ 3 i)))))
+                      mv))
+          k (o/closure-ref (load (index fp 2)) 0)
+          words (o/continuation-length k)]
+      (room! ctx (.stack-base ctx) (+ words 8))
+      (let [base (.stack-base ctx)]
+        (for i (range 0 words) (store! (index base i) (o/continuation-ref k i)))
+        (set! (.aux ctx) (primitive/cast u64 (index base (- words 2))))
+        (set! (.top ctx) (index base words))
+        value))))
+
+;;; ---- values ----
+
+(defn rt-values-list :cc (cc/C) [(ctx (ptr h/Ctx)) (l u64)] (-> u64)
+  (let [n (d/list-length l)]
+    (if (= n 1)
+        (o/car l)
+        (let [mark (h/root-mark ctx)
+              r (h/protect! ctx l)
+              mv (h/object! ctx o/KIND-VALUES n 0)
+              (mut p) (h/protected ctx r)]
+          (for i (range 0 n) (o/values-set! mv i (o/car p)) (set! p (o/cdr p)))
+          (h/release! ctx mark)
+          mv))))
+
+(defn rt-values-to-list :cc (cc/C) [(ctx (ptr h/Ctx)) (v u64)] (-> u64)
+  (if (o/values? v)
+      (let [mark (h/root-mark ctx)
+            r (h/protect! ctx v)
+            acc (h/protect! ctx o/NULL)
+            (mut i) (- (o/values-length v) 1)]
+        (while (>= i 0)
+          (h/set-protected! ctx acc (h/cons! ctx (o/values-ref (h/protected ctx r) i) (h/protected ctx acc)))
+          (set! i (- i 1)))
+        (let [l (h/protected ctx acc)] (h/release! ctx mark) l))
+      (h/cons! ctx v o/NULL)))
+
+;;; ---- records ----
+
+(defn rt-make-record-type :cc (cc/C) [(ctx (ptr h/Ctx)) (name u64) (fields u64)] (-> u64)
+  (let [mark (h/root-mark ctx)
+        rn (h/protect! ctx name)
+        rf (h/protect! ctx fields)
+        t (h/object! ctx o/KIND-RECORD-TYPE 0 0)]
+    (o/set-record-type-name! t (h/protected ctx rn))
+    (o/set-record-type-fields! t (h/protected ctx rf))
+    (h/release! ctx mark)
+    t))
+
+(defn rt-make-record :cc (cc/C) [(ctx (ptr h/Ctx)) (type u64) (n u64)] (-> u64)
+  (let [mark (h/root-mark ctx)
+        rt (h/protect! ctx type)
+        r (h/object! ctx o/KIND-RECORD (o/fixnum-value n) 0)]
+    (o/set-record-type! r (h/protected ctx rt))
+    (h/release! ctx mark)
+    r))
+
+(defn not-record [(ctx (ptr h/Ctx)) (x u64) (type u64)] (-> u64)
+  (wrong ctx "record accessor" "not a record of its type" x))
+
+(defn rt-record-ref :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (type u64) (i u64)] (-> u64) (not-record ctx x type))
+(defn rt-record-set :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (type u64) (i u64) (v u64)] (-> u64) (not-record ctx x type))
+
+;;; ---- errors ----
+
+(defn rt-make-error :cc (cc/C) [(ctx (ptr h/Ctx)) (message u64) (irritants u64)] (-> u64)
+  (err/error-object! ctx err/GENERAL message irritants))
+
+;;; ---- more of numbers (fixnums and flonums; the tower comes later) ----
+
+(defn flo [(ctx (ptr h/Ctx)) (x f64)] (-> u64) (d/flonum! ctx false x))
+
+(defn num-arg [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64)] (-> bool) (ar/number? x))
+
+(defn rt-exact? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (ar/number? x) (bool (ar/exact? x)) (wrong ctx "exact?" "not a number" x)))
+(defn rt-inexact? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (ar/number? x) (bool (o/flonum? x)) (wrong ctx "inexact?" "not a number" x)))
+(defn rt-integer? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (bool (ar/integer? x)))
+(defn rt-rational? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (bool (or (ar/exact? x) (and (o/flonum? x) (ar/finite? (d/flonum-value x))))))
+(defn rt-nan? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (ar/number? x) (bool (ar/nan? x)) (wrong ctx "nan?" "not a number" x)))
+(defn rt-infinite? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (ar/number? x)
+      (bool (and (o/flonum? x) (let [v (d/flonum-value x)] (or (= v (/ 1.0 0.0)) (= v (/ -1.0 0.0))))))
+      (wrong ctx "infinite?" "not a number" x)))
+
+(defn rt-exact :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (ar/number? x) (ar/exact! ctx x) (wrong ctx "exact" "not a number" x)))
+
+(defn rt-inexact :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (ar/number? x) (ar/inexact! ctx x) (wrong ctx "inexact" "not a number" x)))
+
+;;; floor, ceiling, round, truncate: 0, 1, 2, 3.
+(defn rounding [(ctx (ptr h/Ctx)) (which i64) (who (slice u8)) (x u64)] (-> u64)
+  (if (ar/number? x) (ar/rounding ctx which x) (wrong ctx who "not a number" x)))
+
+(defn rt-floor :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (rounding ctx 0 "floor" x))
+(defn rt-ceiling :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (rounding ctx 1 "ceiling" x))
+(defn rt-round :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (rounding ctx 2 "round" x))
+(defn rt-truncate :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (rounding ctx 3 "truncate" x))
+
+;;; The functions of (scheme inexact): 0 exp, 1 log, 2 sin, 3 cos, 4 tan, 5 asin, 6 acos, 7 atan, 8 sqrt.
+(defn rt-inexact-fn :cc (cc/C) [(ctx (ptr h/Ctx)) (which u64) (x u64)] (-> u64)
+  (if (ar/number? x)
+      (let [k (o/fixnum-value which)]
+        (if (and (= k 8) (ar/exact? x) (>= (ar/sign ctx "sqrt" x) 0) (exact-square? x))
+            (exact-sqrt ctx x)
+            (let [v (ar/to-double x)]
+              (flo ctx (cond (= k 0) (math/exp v) (= k 1) (math/log v) (= k 2) (math/sin v) (= k 3) (math/cos v)
+                             (= k 4) (math/tan v) (= k 5) (math/asin v) (= k 6) (math/acos v) (= k 7) (math/atan v)
+                             :else (math/sqrt v))))))
+      (wrong ctx "inexact function" "not a number" x)))
+
+;;; Whether a non-negative exact number is the square of an exact one.
+(defn exact-square? [(x u64)] (-> bool)
+  (let [n (ar/to-big (ar/numerator-of x)) dd (ar/to-big (ar/denominator-of x))
+        sn (ar/isqrt n) sd (ar/isqrt dd)]
+    (and (= (big/cmp (big/mul sn sn) n) 0) (= (big/cmp (big/mul sd sd) dd) 0))))
+
+(defn exact-sqrt [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (ar/ratio! ctx (ar/isqrt (ar/to-big (ar/numerator-of x))) (ar/isqrt (ar/to-big (ar/denominator-of x))) false))
+
+(defn rt-atan2 :cc (cc/C) [(ctx (ptr h/Ctx)) (y u64) (x u64)] (-> u64)
+  (if (and (ar/number? y) (ar/number? x))
+      (flo ctx (math/atan2 (ar/real-value y) (ar/real-value x)))
+      (wrong ctx "atan" "not a number" (if (ar/number? y) x y))))
+
+(defn rt-expt :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64) (e u64)] (-> u64)
+  (cond (not (and (ar/number? b) (ar/number? e))) (wrong ctx "expt" "not a number" (if (ar/number? b) e b))
+        (and (ar/exact? b) (o/fixnum? e)) (ar/expt-exact ctx b (o/fixnum-value e))
+        (and (ar/exact? b) (o/bignum? e))
+          (cond (= b (o/fixnum 1)) b (= b (o/fixnum 0)) b
+                :else (err/raise! ctx (err/message-irritant ctx "expt" "the result is too large" e)))
+        :else (flo ctx (math/pow (ar/to-double b) (ar/to-double e)))))
+
+(defn rt-exact-integer-sqrt :cc (cc/C) [(ctx (ptr h/Ctx)) (n u64)] (-> u64)
+  (if (and (ar/exact-integer? n) (>= (ar/sign ctx "exact-integer-sqrt" n) 0))
+      (let [b (ar/to-big n)
+            s (ar/isqrt b)
+            r (big/sub b (big/mul s s))
+            mark (h/root-mark ctx)
+            rs (h/protect! ctx (ar/integer! ctx s false))
+            rr (h/protect! ctx (ar/integer! ctx r false))
+            pair (h/cons! ctx (h/protected ctx rs) (h/protected ctx rr))]
+        (h/release! ctx mark)
+        pair)
+      (wrong ctx "exact-integer-sqrt" "not a non-negative exact integer" n)))
+
+(defn rt-numerator :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (cond (ar/exact? x) (ar/numerator-of x)
+        (o/flonum? x) (let [e (ar/exact! ctx x)] (if (o/header? e) e (ar/inexact! ctx (ar/numerator-of e))))
+        :else (wrong ctx "numerator" "not a number" x)))
+
+(defn rt-denominator :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (cond (ar/exact? x) (ar/denominator-of x)
+        (o/flonum? x) (let [e (ar/exact! ctx x)] (if (o/header? e) e (ar/inexact! ctx (ar/denominator-of e))))
+        :else (wrong ctx "denominator" "not a number" x)))
+
+(defn rt-number-to-string :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (radix u64)] (-> u64)
+  (cond (not (ar/number? x)) (wrong ctx "number->string" "not a number" x)
+        (o/flonum? x) (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+                        (num/write-flonum! (mut sb) (d/flonum-value x))
+                        (d/string-from-utf8! ctx false (finish! (mut sb))))
+        :else (d/string-from-utf8! ctx false (ar/to-text x (o/fixnum-value radix)))))
+
+(defn rt-string-to-number :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (radix u64)] (-> u64)
+  (if (o/string? s)
+      (let [p (num/parse ctx (d/utf8-of s) (o/fixnum-value radix) false)]
+        (if (.ok p) (.value p) o/FALSE))
+      (wrong ctx "string->number" "not a string" s)))
+
+;;; ---- symbols and strings ----
+
+(defn rt-symbol-to-string :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64)] (-> u64)
+  (if (o/symbol? s) (o/symbol-name s) (wrong ctx "symbol->string" "not a symbol" s)))
+
+(defn rt-string-to-symbol :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64)] (-> u64)
+  (if (o/string? s) (d/intern! ctx (d/utf8-of s)) (wrong ctx "string->symbol" "not a string" s)))
+
+(defn string-arg? [(s u64)] (-> bool) (o/string? s))
+
+;;; A new string of characters `start` to `end` of `s`.
+(defn rt-substring :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (start u64) (end u64)] (-> u64)
+  (cond (not (o/string? s)) (wrong ctx "substring" "not a string" s)
+        (not (and (o/fixnum? start) (o/fixnum? end) (<= 0 (o/fixnum-value start)) (<= (o/fixnum-value start) (o/fixnum-value end))
+                  (<= (o/fixnum-value end) (o/string-length s))))
+          (wrong ctx "substring" "a range out of the string's bounds" (h/cons! ctx start end))
+        :else
+          (let [mark (h/root-mark ctx)
+                r (h/protect! ctx s)
+                a (o/fixnum-value start)
+                n (- (o/fixnum-value end) a)
+                out (h/object! ctx o/KIND-STRING n 0)
+                src (h/protected ctx r)]
+            (for i (range 0 n) (o/string-set! out i (o/string-ref src (+ a i))))
+            (h/release! ctx mark)
+            out)))
+
+;;; The strings of list `l` one after another.
+(defn rt-string-append-list :cc (cc/C) [(ctx (ptr h/Ctx)) (l u64)] (-> u64)
+  (let [(mut total) 0 (mut p) l (mut bad) o/FALSE]
+    (while (o/pair? p)
+      (if (o/string? (o/car p)) (set! total (+ total (o/string-length (o/car p)))) (set! bad (o/car p)))
+      (set! p (o/cdr p)))
+    (if (!= bad o/FALSE)
+        (wrong ctx "string-append" "not a string" bad)
+        (let [mark (h/root-mark ctx)
+              r (h/protect! ctx l)
+              out (h/object! ctx o/KIND-STRING total 0)
+              (mut at) 0
+              (mut q) (h/protected ctx r)]
+          (while (o/pair? q)
+            (let [s (o/car q)]
+              (for i (range 0 (o/string-length s)) (o/string-set! out (+ at i) (o/string-ref s i)))
+              (set! at (+ at (o/string-length s))))
+            (set! q (o/cdr q)))
+          (h/release! ctx mark)
+          out))))
+
+;;; -1, 0 or 1 as `a` sorts before, with or after `b`; folded first if `fold`.
+(defn rt-string-compare :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64) (fold u64)] (-> u64)
+  (cond (not (o/string? a)) (wrong ctx "string comparison" "not a string" a)
+        (not (o/string? b)) (wrong ctx "string comparison" "not a string" b)
+        :else
+          (let [na (o/string-length a) nb (o/string-length b)
+                folded (!= fold o/FALSE)]
+            (block :done
+              (for i (range 0 (if (< na nb) na nb))
+                (let [x (cast i64 (o/string-ref a i)) y (cast i64 (o/string-ref b i))
+                      x2 (if folded (fold-code x) x) y2 (if folded (fold-code y) y)]
+                  (when (< x2 y2) (return-from :done (o/fixnum -1)))
+                  (when (> x2 y2) (return-from :done (o/fixnum 1)))))
+              (o/fixnum (cond (< na nb) -1 (> na nb) 1 :else 0))))))
+
+(defn rune [(cp i64)] (-> uni/Rune) (uni/Rune :value (cast u32 cp)))
+
+(defn fold-code [(cp i64)] (-> i64) (cast i64 (.value (u/case-fold (rune cp)))))
+
+;;; 0 upcase, 1 downcase, 2 foldcase of a string.
+(defn rt-string-case :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (which u64)] (-> u64)
+  (if (o/string? s)
+      (let [mark (h/root-mark ctx)
+            r (h/protect! ctx s)
+            n (o/string-length s)
+            out (h/object! ctx o/KIND-STRING n 0)
+            src (h/protected ctx r)
+            k (o/fixnum-value which)]
+        (for i (range 0 n)
+          (let [c (rune (cast i64 (o/string-ref src i)))]
+            (o/string-set! out i (.value (cond (= k 0) (u/to-upper c) (= k 1) (u/to-lower c) :else (u/case-fold c))))))
+        (h/release! ctx mark)
+        out)
+      (wrong ctx "string case" "not a string" s)))
+
+(defn rt-string-copy :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64)] (-> u64)
+  (if (o/string? s) (rt-substring ctx s (o/fixnum 0) (o/fixnum (o/string-length s))) (wrong ctx "string-copy" "not a string" s)))
+
+(defn rt-string-set! :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (i u64) (c u64)] (-> u64)
+  (cond (not (o/string? s)) (wrong ctx "string-set!" "not a string" s)
+        (not (d/mutable? ctx s)) (wrong ctx "string-set!" "a literal string cannot be changed" s)
+        (not (index-ok? i (o/string-length s))) (wrong ctx "string-set!" "index out of range" i)
+        (not (o/char? c)) (wrong ctx "string-set!" "not a character" c)
+        :else (do (o/string-set! s (o/fixnum-value i) (cast u32 (o/char-payload c))) o/UNSPECIFIED)))
+
+;;; ---- characters ----
+
+;;; 0 alphabetic? 1 numeric? 2 whitespace? 3 upper-case? 4 lower-case?
+(defn rt-char-class :cc (cc/C) [(ctx (ptr h/Ctx)) (c u64) (which u64)] (-> u64)
+  (if (o/char? c)
+      (let [r (rune (o/char-payload c))
+            k (o/fixnum-value which)]
+        (bool (cond (= k 0) (u/alphabetic? r) (= k 1) (u/decimal-digit? r) (= k 2) (u/whitespace? r)
+                    (= k 3) (u/uppercase? r) :else (u/lowercase? r))))
+      (wrong ctx "character class" "not a character" c)))
+
+;;; 0 upcase, 1 downcase, 2 foldcase of a character.
+(defn rt-char-case :cc (cc/C) [(ctx (ptr h/Ctx)) (c u64) (which u64)] (-> u64)
+  (if (o/char? c)
+      (let [r (rune (o/char-payload c))
+            k (o/fixnum-value which)]
+        (o/char (cast i64 (.value (cond (= k 0) (u/to-upper r) (= k 1) (u/to-lower r) :else (u/case-fold r))))))
+      (wrong ctx "character case" "not a character" c)))
+
+(defn rt-digit-value :cc (cc/C) [(ctx (ptr h/Ctx)) (c u64)] (-> u64)
+  (if (o/char? c)
+      (let [cp (o/char-payload c)
+            r (rune cp)]
+        (if (u/decimal-digit? r)
+            ; A decimal digit's value: its distance from the zero of its block of ten.
+            (let [(mut z) cp]
+              (while (and (> z 0) (u/decimal-digit? (rune (- z 1))) (> (- cp z) -1) (< (- cp (- z 1)) 10)) (set! z (- z 1)))
+              (o/fixnum (- cp z)))
+            o/FALSE))
+      (wrong ctx "digit-value" "not a character" c)))
+
+;;; ---- bytevectors ----
+
+(defn rt-make-bytevector :cc (cc/C) [(ctx (ptr h/Ctx)) (n u64) (fill u64)] (-> u64)
+  (cond (not (length-ok? n)) (wrong ctx "make-bytevector" "not a length" n)
+        (not (and (o/fixnum? fill) (>= (o/fixnum-value fill) 0) (< (o/fixnum-value fill) 256))) (wrong ctx "make-bytevector" "not a byte" fill)
+        :else (let [b (h/object! ctx o/KIND-BYTEVECTOR (o/fixnum-value n) 0)]
+                (for i (range 0 (o/fixnum-value n)) (o/bytevector-set! b i (cast u8 (o/fixnum-value fill))))
+                b)))
+
+(defn rt-bytevector-length :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64)] (-> u64)
+  (if (o/bytevector? b) (o/fixnum (o/bytevector-length b)) (wrong ctx "bytevector-length" "not a bytevector" b)))
+
+(defn rt-bytevector-ref :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64) (i u64)] (-> u64)
+  (cond (not (o/bytevector? b)) (wrong ctx "bytevector-u8-ref" "not a bytevector" b)
+        (not (index-ok? i (o/bytevector-length b))) (wrong ctx "bytevector-u8-ref" "index out of range" i)
+        :else (o/fixnum (cast i64 (o/bytevector-ref b (o/fixnum-value i))))))
+
+(defn rt-bytevector-set! :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64) (i u64) (v u64)] (-> u64)
+  (cond (not (o/bytevector? b)) (wrong ctx "bytevector-u8-set!" "not a bytevector" b)
+        (not (d/mutable? ctx b)) (wrong ctx "bytevector-u8-set!" "a literal bytevector cannot be changed" b)
+        (not (index-ok? i (o/bytevector-length b))) (wrong ctx "bytevector-u8-set!" "index out of range" i)
+        (not (and (o/fixnum? v) (>= (o/fixnum-value v) 0) (< (o/fixnum-value v) 256))) (wrong ctx "bytevector-u8-set!" "not a byte" v)
+        :else (do (o/bytevector-set! b (o/fixnum-value i) (cast u8 (o/fixnum-value v))) o/UNSPECIFIED)))
+
+(defn rt-utf8-to-string :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64) (start u64) (end u64)] (-> u64)
+  (if (o/bytevector? b)
+      (let [(mut bytes) (ArrayList::new [u8] (malloc-allocator))]
+        (for i (range (o/fixnum-value start) (o/fixnum-value end)) (push! (mut bytes) (o/bytevector-ref b i)))
+        (let [s (d/string-from-utf8! ctx false (slice bytes))]
+          (free! (mut bytes))
+          s))
+      (wrong ctx "utf8->string" "not a bytevector" b)))
+
+(defn rt-string-to-utf8 :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (start u64) (end u64)] (-> u64)
+  (if (o/string? s)
+      (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+        (for i (range (o/fixnum-value start) (o/fixnum-value end)) (d/encode! (mut sb) (cast i64 (o/string-ref s i))))
+        (let [text (finish! (mut sb))
+              b (h/object! ctx o/KIND-BYTEVECTOR (len text) 0)]
+          (for i (range 0 (len text)) (o/bytevector-set! b i (get text i)))
+          b))
+      (wrong ctx "string->utf8" "not a string" s)))

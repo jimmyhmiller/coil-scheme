@@ -19,6 +19,7 @@
 (import "scheme.runtime" :as rt)
 (import "scheme.prelude" :as prelude)
 (import "scheme.code" :as code)
+(import "scheme.chibi-test" :as chibi-test)
 
 (defstruct Vm
   [(ctx (ptr h/Ctx))
@@ -87,6 +88,10 @@
     (let [code (comp/compile-top! (.compiler vm) top body)]
       (call-closure vm (closure! (.ctx vm) code)))))
 
+;;; A library's body form, run as the expander defines the library.
+(defn run-form :cc (cc/C) [(env (ptr i8)) (datum u64) (globals i64)] (-> u64)
+  (run-top! (primitive/cast (ptr Vm) env) datum globals))
+
 ;;; Each primitive as a procedure, in its cell: (lambda (a …) (prim a …)).
 (defn primitive-procedures! [(vm (ptr Vm))] (-> void)
   (let [w (.w vm)
@@ -128,7 +133,14 @@
     (code/begin-batch! (.arena c))
     (set! (.halt vm) (stub! c 0))
     (o/set-cell-value! raise-cell (closure! ctx (stub! c 1)))
+    (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "apply") 0) (closure! ctx (comp/stub! c comp/STUB-APPLY)))
+    (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "%call/cc") 0) (closure! ctx (comp/stub! c comp/STUB-CALLCC)))
+    (rt/set-reinstate-code! (comp/stub! c comp/STUB-REINSTATE))
     (code/end-batch! (.arena c))
+    (set! (.runner x) (primitive/cast (ptr i8) vm))
+    (set! (.run x) (fnptr-of run-form))
+    (push! (mut (.bundled-names x)) "(chibi test)")
+    (push! (mut (.bundled-sources x)) chibi-test/SOURCE)
     (primitive-procedures! vm)
     (for datum (rd/read-all ctx prelude/SOURCE "prelude.scm")
       (run-top! vm datum (.base x)))

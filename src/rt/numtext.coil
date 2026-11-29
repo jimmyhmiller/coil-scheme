@@ -1,0 +1,24 @@
+;;; Exact numbers on the heap as Bigs and as text: what both arithmetic and
+;;; the printer need, apart so that the printer does not need arithmetic.
+(module scheme.numtext)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :as str)
+(import "scheme.objects" :as o)
+(import "scheme.big" :as big)
+
+(defn to-big [(v u64)] (-> big/Big)
+  (if (o/fixnum? v)
+      (big/from-i64 (o/fixnum-value v))
+      (let [(mut m) (big/mag-new)]
+        (for i (range 0 (o/bignum-length v)) (push! (mut m) (o/bignum-ref v i)))
+        (big/Big :neg (o/flag? v o/FLAG-NEGATIVE) :mag m))))
+
+;;; An exact number's text in `radix`.
+(defn to-text [(v u64) (radix i64)] (-> (slice u8))
+  (if (o/ratnum? v)
+      (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+        (push-str! (mut sb) (to-text (o/ratnum-numerator v) radix))
+        (push! (mut sb) #\/)
+        (push-str! (mut sb) (to-text (o/ratnum-denominator v) radix))
+        (finish! (mut sb)))
+      (big/to-text (to-big v) radix)))

@@ -1,0 +1,366 @@
+;;; Big integers in Coil's own memory: a sign and a magnitude of 64-bit limbs,
+;;; least significant first, with no leading zero limb (zero has none).
+;;; Arithmetic here never touches the heap, so nothing it holds can move;
+;;; scheme.arith turns heap numbers into Bigs and the result back.
+(module scheme.big)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :as str)
+(import "coil.primitive" :as primitive)
+
+(defstruct Big [(neg bool) (mag (ArrayList u64))])
+
+(defn mag-new [] (-> (ArrayList u64)) (ArrayList::new [u64] (malloc-allocator)))
+
+(defn trim! [(m (mut (ArrayList u64)))] (-> void)
+  (while (and (> (len m) 0) (= (get m (- (len m) 1)) 0)) (pop! (mut m))))
+
+(defn big-free! [(b (mut Big))] (-> void) (free! (mut (.mag b))))
+
+(defn zero? [(b Big)] (-> bool) (= (len (.mag b)) 0))
+
+(defn from-i64 [(n i64)] (-> Big)
+  (let [(mut m) (mag-new)]
+    (cond (> n 0) (push! (mut m) (cast u64 n))
+          (< n 0) (push! (mut m) (primitive/isub (: 0 u64) (primitive/cast u64 n)))
+          :else (do))
+    (Big :neg (< n 0) :mag m)))
+
+(defn from-u64 [(n u64)] (-> Big)
+  (let [(mut m) (mag-new)]
+    (when (!= n 0) (push! (mut m) n))
+    (Big :neg false :mag m)))
+
+;;; Whether `b` fits an i64, and its value if it does.
+(defn fits-i64? [(b Big)] (-> bool)
+  (or (= (len (.mag b)) 0)
+      (and (= (len (.mag b)) 1)
+           (if (.neg b) (<= (get (.mag b) 0) (: 9223372036854775808 u64)) (< (get (.mag b) 0) (: 9223372036854775808 u64))))))
+
+(defn to-i64 [(b Big)] (-> i64)
+  (if (= (len (.mag b)) 0) 0
+      (let [m (get (.mag b) 0)] (if (.neg b) (primitive/cast i64 (primitive/isub (: 0 u64) m)) (primitive/cast i64 m)))))
+
+(defn copy [(b Big)] (-> Big)
+  (let [(mut m) (mag-new)] (for x (.mag b) (push! (mut m) x)) (Big :neg (.neg b) :mag m)))
+
+(defn negate [(b Big)] (-> Big)
+  (let [c (copy b)] (Big :neg (and (not (.neg b)) (not (zero? b))) :mag (.mag c))))
+
+;;; ---- magnitudes ----
+
+(defn mag-cmp [(a (ArrayList u64)) (b (ArrayList u64))] (-> i64)
+  (cond (< (len a) (len b)) -1
+        (> (len a) (len b)) 1
+        :else (block :done
+                (let [(mut i) (- (len a) 1)]
+                  (while (>= i 0)
+                    (when (< (get a i) (get b i)) (return-from :done -1))
+                    (when (> (get a i) (get b i)) (return-from :done 1))
+                    (set! i (- i 1))))
+                0)))
+
+(defn mag-add [(a (ArrayList u64)) (b (ArrayList u64))] (-> (ArrayList u64))
+  (let [(mut out) (mag-new)
+        n (if (> (len a) (len b)) (len a) (len b))
+        (mut carry) (: 0 u64)]
+    (for i (range 0 n)
+      (let [x (if (< i (len a)) (get a i) 0)
+            y (if (< i (len b)) (get b i) 0)
+            s (+ (cast u128 x) (+ (cast u128 y) (cast u128 carry)))]
+        (push! (mut out) (cast u64 (& s (: 0xFFFFFFFFFFFFFFFF u128))))
+        (set! carry (cast u64 (>> s 64)))))
+    (when (!= carry 0) (push! (mut out) carry))
+    out))
+
+;;; a - b, a's magnitude at least b's.
+(defn mag-sub [(a (ArrayList u64)) (b (ArrayList u64))] (-> (ArrayList u64))
+  (let [(mut out) (mag-new)
+        (mut borrow) (: 0 u64)]
+    (for i (range 0 (len a))
+      (let [x (get a i)
+            y (if (< i (len b)) (get b i) 0)
+            d1 (primitive/isub x y)
+            b1 (if (< x y) (: 1 u64) 0)
+            d2 (primitive/isub d1 borrow)
+            b2 (if (< d1 borrow) (: 1 u64) 0)]
+        (push! (mut out) d2)
+        (set! borrow (| b1 b2))))
+    (trim! (mut out))
+    out))
+
+(defn mag-mul [(a (ArrayList u64)) (b (ArrayList u64))] (-> (ArrayList u64))
+  (let [(mut out) (mag-new)]
+    (when (and (> (len a) 0) (> (len b) 0))
+      (for _ (range 0 (+ (len a) (len b))) (push! (mut out) 0))
+      (for i (range 0 (len a))
+        (let [(mut carry) (: 0 u128)
+              x (cast u128 (get a i))]
+          (for j (range 0 (len b))
+            (let [t (+ (+ (* x (cast u128 (get b j))) (cast u128 (get out (+ i j)))) carry)]
+              (set! (mut out) (+ i j) (cast u64 (& t (: 0xFFFFFFFFFFFFFFFF u128))))
+              (set! carry (>> t 64))))
+          (let [(mut k) (+ i (len b))]
+            (while (!= carry 0)
+              (let [t (+ (cast u128 (get out k)) carry)]
+                (set! (mut out) k (cast u64 (& t (: 0xFFFFFFFFFFFFFFFF u128))))
+                (set! carry (>> t 64))
+                (set! k (+ k 1)))))))
+      (trim! (mut out)))
+    out))
+
+;;; a divided by a single limb: the quotient, and the remainder in `rem`.
+(defn mag-divmod-limb [(a (ArrayList u64)) (d u64) (rem (ptr u64))] (-> (ArrayList u64))
+  (let [(mut q) (mag-new)
+        (mut r) (: 0 u128)]
+    (for _ (range 0 (len a)) (push! (mut q) 0))
+    (let [(mut i) (- (len a) 1)]
+      (while (>= i 0)
+        (let [cur (| (<< r 64) (cast u128 (get a i)))]
+          (set! (mut q) i (cast u64 (/ cur (cast u128 d))))
+          (set! r (% cur (cast u128 d))))
+        (set! i (- i 1))))
+    (trim! (mut q))
+    (store! rem (cast u64 r))
+    q))
+
+(defn shift-left [(a (ArrayList u64)) (bits i64)] (-> (ArrayList u64))
+  (let [(mut out) (mag-new)
+        words (/ bits 64)
+        s (% bits 64)]
+    (for _ (range 0 words) (push! (mut out) 0))
+    (if (= s 0)
+        (for x a (push! (mut out) x))
+        (let [(mut carry) (: 0 u64)]
+          (for x a
+            (push! (mut out) (| (<< x (cast u64 s)) carry))
+            (set! carry (>> x (cast u64 (- 64 s)))))
+          (when (!= carry 0) (push! (mut out) carry))))
+    (trim! (mut out))
+    out))
+
+(defn shift-right [(a (ArrayList u64)) (bits i64)] (-> (ArrayList u64))
+  (let [(mut out) (mag-new)
+        words (/ bits 64)
+        s (% bits 64)]
+    (for i (range words (len a))
+      (let [x (get a i)
+            next (if (< (+ i 1) (len a)) (get a (+ i 1)) 0)]
+        (push! (mut out) (if (= s 0) x (| (>> x (cast u64 s)) (<< next (cast u64 (- 64 s))))))))
+    (trim! (mut out))
+    out))
+
+(defn bit-length [(a (ArrayList u64))] (-> i64)
+  (if (= (len a) 0) 0
+      (+ (* 64 (- (len a) 1)) (- 64 (cast i64 (primitive/clz (get a (- (len a) 1))))))))
+
+;;; a divided by b (b not zero): Knuth's algorithm D. The remainder in `rem`.
+(defn mag-divmod [(a (ArrayList u64)) (b (ArrayList u64)) (rem (mut (ArrayList u64)))] (-> (ArrayList u64))
+  (clear! (mut rem))
+  (cond
+    (< (mag-cmp a b) 0) (do (for x a (push! (mut rem) x)) (mag-new))
+    (= (len b) 1)
+      (let [(mut r) (: 0 u64)
+            q (mag-divmod-limb a (get b 0) (mut r))]
+        (when (!= r 0) (push! (mut rem) r))
+        q)
+    :else
+      (let [s (cast i64 (primitive/clz (get b (- (len b) 1))))
+            v (shift-left b s)
+            (mut u) (shift-left a s)
+            n (len v)]
+        (while (< (len u) (+ (len a) 1)) (push! (mut u) 0))
+        (when (= (len u) (len a)) (push! (mut u) 0))
+        (let [m (- (len u) n)
+              (mut q) (mag-new)
+              base (: 18446744073709551616 u128)
+              vtop (cast u128 (get v (- n 1)))
+              vnext (cast u128 (get v (- n 2)))]
+          (for _ (range 0 m) (push! (mut q) 0))
+          (let [(mut j) (- m 1)]
+            (while (>= j 0)
+              (let [num (| (<< (cast u128 (get u (+ j n))) 64) (cast u128 (get u (+ j (- n 1)))))
+                    (mut qhat) (/ num vtop)
+                    (mut rhat) (% num vtop)]
+                (while (and (< rhat base)
+                            (or (>= qhat base)
+                                (> (* qhat vnext) (| (<< rhat 64) (cast u128 (get u (+ j (- n 2))))))))
+                  (set! qhat (- qhat 1))
+                  (set! rhat (+ rhat vtop)))
+                ; u[j..j+n] -= qhat * v
+                (let [(mut borrow) (: 0 i128) (mut carry) (: 0 u128)]
+                  (for i (range 0 n)
+                    (let [p (+ (* qhat (cast u128 (get v i))) carry)
+                          sub (- (- (cast i128 (get u (+ i j))) (cast i128 (& p (: 0xFFFFFFFFFFFFFFFF u128)))) borrow)]
+                      (set! carry (>> p 64))
+                      (set! (mut u) (+ i j) (cast u64 (& (cast u128 sub) (: 0xFFFFFFFFFFFFFFFF u128))))
+                      (set! borrow (if (< sub 0) 1 0))))
+                  (let [sub (- (- (cast i128 (get u (+ j n))) (cast i128 carry)) borrow)]
+                    (set! (mut u) (+ j n) (cast u64 (& (cast u128 sub) (: 0xFFFFFFFFFFFFFFFF u128))))
+                    (if (< sub 0)
+                        ; Too much was taken: add v back once.
+                        (let [(mut c) (: 0 u128)]
+                          (set! qhat (- qhat 1))
+                          (for i (range 0 n)
+                            (let [t (+ (+ (cast u128 (get u (+ i j))) (cast u128 (get v i))) c)]
+                              (set! (mut u) (+ i j) (cast u64 (& t (: 0xFFFFFFFFFFFFFFFF u128))))
+                              (set! c (>> t 64))))
+                          (set! (mut u) (+ j n) (primitive/iadd (get u (+ j n)) (cast u64 c))))
+                        (do))))
+                (set! (mut q) j (cast u64 qhat)))
+              (set! j (- j 1))))
+          (trim! (mut q))
+          (trim! (mut u))
+          (for x (shift-right u s) (push! (mut rem) x))
+          q))))
+
+;;; ---- signed ----
+
+(defn add [(a Big) (b Big)] (-> Big)
+  (if (= (.neg a) (.neg b))
+      (Big :neg (.neg a) :mag (mag-add (.mag a) (.mag b)))
+      (let [c (mag-cmp (.mag a) (.mag b))]
+        (cond (= c 0) (Big :neg false :mag (mag-new))
+              (> c 0) (Big :neg (.neg a) :mag (mag-sub (.mag a) (.mag b)))
+              :else (Big :neg (.neg b) :mag (mag-sub (.mag b) (.mag a)))))))
+
+(defn sub [(a Big) (b Big)] (-> Big)
+  (let [(mut nb) (negate b) r (add a nb)] (big-free! (mut nb)) r))
+
+(defn mul [(a Big) (b Big)] (-> Big)
+  (let [m (mag-mul (.mag a) (.mag b))]
+    (Big :neg (and (!= (.neg a) (.neg b)) (> (len m) 0)) :mag m)))
+
+(defn cmp [(a Big) (b Big)] (-> i64)
+  (cond (and (.neg a) (not (.neg b))) -1
+        (and (not (.neg a)) (.neg b)) 1
+        (.neg a) (- 0 (mag-cmp (.mag a) (.mag b)))
+        :else (mag-cmp (.mag a) (.mag b))))
+
+;;; Truncating division: the quotient, the remainder (with a's sign) in `rem`.
+(defn quotient [(a Big) (b Big) (rem (mut Big))] (-> Big)
+  (let [(mut r) (mag-new)
+        q (mag-divmod (.mag a) (.mag b) (mut r))]
+    (set! (.neg rem) (and (.neg a) (> (len r) 0)))
+    (set! (.mag rem) r)
+    (Big :neg (and (!= (.neg a) (.neg b)) (> (len q) 0)) :mag q)))
+
+(defn gcd [(a Big) (b Big)] (-> Big)
+  (let [(mut x) (Big :neg false :mag (.mag (copy a)))
+        (mut y) (Big :neg false :mag (.mag (copy b)))]
+    (while (not (zero? y))
+      (let [(mut r) (from-i64 0)
+            (mut q) (quotient x y (mut r))]
+        (big-free! (mut q))
+        (big-free! (mut x))
+        (set! x y)
+        (set! y r)))
+    (big-free! (mut y))
+    x))
+
+(defn even? [(a Big)] (-> bool) (or (zero? a) (= (& (get (.mag a) 0) 1) 0)))
+
+;;; ---- text ----
+
+(defn to-text [(a Big) (radix i64)] (-> (slice u8))
+  (if (zero? a)
+      "0"
+      (let [(mut digits) (ArrayList::new [u8] (malloc-allocator))
+            (mut m) (.mag (copy a))]
+        (while (> (len m) 0)
+          (let [(mut r) (: 0 u64)
+                q (mag-divmod-limb m (cast u64 radix) (mut r))]
+            (push! (mut digits) (if (< r 10) (+ #\0 (cast u8 r)) (+ #\a (cast u8 (- r 10)))))
+            (free! (mut m))
+            (set! m q)))
+        (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+          (when (.neg a) (push! (mut sb) #\-))
+          (let [(mut i) (- (len digits) 1)]
+            (while (>= i 0) (push! (mut sb) (get digits i)) (set! i (- i 1))))
+          (free! (mut digits))
+          (finish! (mut sb))))))
+
+;;; Digits (already checked) in `radix` as a Big.
+(defn from-digits [(digits (slice u8)) (radix i64) (neg bool)] (-> Big)
+  (let [(mut m) (mag-new)]
+    (for c digits
+      (let [v (cond (and (>= c #\0) (<= c #\9)) (- c #\0)
+                    (and (>= c #\a) (<= c #\z)) (+ 10 (- c #\a))
+                    :else (+ 10 (- c #\A)))
+            (mut carry) (cast u128 v)]
+        (for i (range 0 (len m))
+          (let [t (+ (* (cast u128 (get m i)) (cast u128 radix)) carry)]
+            (set! (mut m) i (cast u64 (& t (: 0xFFFFFFFFFFFFFFFF u128))))
+            (set! carry (>> t 64))))
+        (when (!= carry 0) (push! (mut m) (cast u64 carry)))))
+    (trim! (mut m))
+    (Big :neg (and neg (> (len m) 0)) :mag m)))
+
+;;; ---- floating point ----
+
+(defn f64-bits [(x f64)] (-> u64) (let [(mut cell) x] (load (primitive/cast (ptr u64) (mut cell)))))
+
+(defn ldexp [(x f64) (e i64)] (-> f64)
+  (let [(mut v) x (mut n) e]
+    (while (> n 500) (set! v (* v 3.273390607896142e150)) (set! n (- n 500)))
+    (while (< n -500) (set! v (* v 3.054936363499605e-151)) (set! n (+ n 500)))
+    (while (> n 0) (set! v (* v 2.0)) (set! n (- n 1)))
+    (while (< n 0) (set! v (* v 0.5)) (set! n (+ n 1)))
+    v))
+
+(defn bit-set? [(m (ArrayList u64)) (i i64)] (-> bool)
+  (and (>= i 0) (< (/ i 64) (len m)) (!= (& (get m (/ i 64)) (<< (: 1 u64) (cast u64 (% i 64)))) 0)))
+
+(defn any-below? [(m (ArrayList u64)) (i i64)] (-> bool)
+  (block :any
+    (for k (range 0 (if (< i 0) 0 i)) (when (bit-set? m k) (return-from :any true)))
+    false))
+
+;;; The nearest double to a/b (b positive), ties to even.
+(defn ratio-to-f64 [(a Big) (b Big)] (-> f64)
+  (if (zero? a)
+      0.0
+      (let [e (- (bit-length (.mag a)) (bit-length (.mag b)))
+            ; q = floor(a 2^s / b) has 55 or 56 bits.
+            s (- 55 e)
+            num (if (>= s 0) (shift-left (.mag a) s) (.mag a))
+            den (if (>= s 0) (.mag b) (shift-left (.mag b) (- 0 s)))
+            (mut r) (mag-new)
+            q (mag-divmod num den (mut r))
+            sticky (> (len r) 0)
+            n (bit-length q)
+            ; The least bit kept: 53 bits, or fewer where the double would be subnormal.
+            p0 (let [normal (- n 53) sub (- s 1074)] (if (> normal sub) normal sub))]
+        (if (> p0 n)
+            (if (.neg a) -0.0 0.0)
+            (let [(mut mant) (if (>= p0 0) (let [t (shift-right q p0)] (if (= (len t) 0) (: 0 u64) (get t 0))) (: 0 u64))
+                  half (bit-set? q (- p0 1))
+                  below (or sticky (any-below? q (- p0 1)))]
+              (when (and half (or below (= (& mant 1) 1))) (set! mant (+ mant 1)))
+              (let [x (ldexp (cast f64 mant) (- p0 s))]
+                (if (.neg a) (- 0.0 x) x)))))))
+
+(defn to-f64 [(a Big)] (-> f64) (ratio-to-f64 a (from-i64 1)))
+
+;;; A finite double as m * 2^e, m an odd-or-zero integer: an integer or (e < 0) the exact ratio m / 2^-e.
+(defstruct Decomposed [(m Big) (e i64)])
+
+(defn decompose [(x f64)] (-> Decomposed)
+  (let [bits (f64-bits x)
+        neg (!= (>> bits 63) 0)
+        raw-exp (cast i64 (& (>> bits 52) 0x7FF))
+        frac (& bits 0xFFFFFFFFFFFFF)
+        m (if (= raw-exp 0) frac (| frac (<< (: 1 u64) 52)))
+        e (if (= raw-exp 0) -1074 (- raw-exp 1075))
+        (mut mm) m
+        (mut ee) e]
+    (while (and (!= mm 0) (= (& mm 1) 0)) (set! mm (>> mm 1)) (set! ee (+ ee 1)))
+    (let [big (from-u64 mm)]
+      (Decomposed :m (Big :neg (and neg (!= mm 0)) :mag (.mag big)) :e ee))))
+
+;;; An integral double as a Big.
+(defn from-f64 [(x f64)] (-> Big)
+  (let [d (decompose x)]
+    (if (>= (.e d) 0)
+        (Big :neg (.neg (.m d)) :mag (shift-left (.mag (.m d)) (.e d)))
+        (Big :neg (.neg (.m d)) :mag (shift-right (.mag (.m d)) (- 0 (.e d)))))))

@@ -135,3 +135,87 @@ prim "make-string" (n c) slow rt-make-string
 prim "%display" (x) slow rt-display
 prim "%write" (x) slow rt-write
 prim "%newline" () slow rt-newline
+
+# ---- values, records, errors ----
+
+prim "%values-list" (l) slow rt-values-list
+prim "%values->list" (v) slow rt-values-to-list
+prim "%make-record-type" (name fields) slow rt-make-record-type
+prim "%make-record" (type n) slow rt-make-record
+prim "%record?" (x type)
+  case object?(x) kind-is(x, KIND-RECORD) => bool(eq(ld(x, RECORD-TYPE), type))
+  case => FALSE
+prim "%record-ref" (x type i) slow rt-record-ref
+  case object?(x) kind-is(x, KIND-RECORD) eq(ld(x, RECORD-TYPE), type) => ld(add(x, shl(i, 2)), RECORD-DATA)
+prim "%record-set!" (x type i v) slow rt-record-set
+  case object?(x) kind-is(x, KIND-RECORD) eq(ld(x, RECORD-TYPE), type) => do(st!(add(x, shl(i, 2)), RECORD-DATA, v), UNSPECIFIED)
+prim "%make-error" (message irritants) slow rt-make-error
+prim "error-object?" (x)
+  case object?(x) => bool(kind-is(x, KIND-ERROR-OBJECT))
+  case => FALSE
+prim "%error-kind" (x)
+  case object?(x) kind-is(x, KIND-ERROR-OBJECT) => ld(x, ERROR-OBJECT-KIND)
+  case => FALSE
+prim "%error-message" (x)
+  case => ld(x, ERROR-OBJECT-MESSAGE)
+prim "%error-irritants" (x)
+  case => ld(x, ERROR-OBJECT-IRRITANTS)
+prim "%uncaught" (x) slow rt-uncaught
+
+# ---- more of numbers ----
+
+prim "exact?" (x) slow rt-exact?
+  case fixnum?(x) => TRUE
+prim "inexact?" (x) slow rt-inexact?
+  case fixnum?(x) => FALSE
+prim "integer?" (x) slow rt-integer?
+  case fixnum?(x) => TRUE
+prim "rational?" (x) slow rt-rational?
+  case fixnum?(x) => TRUE
+prim "nan?" (x) slow rt-nan?
+  case fixnum?(x) => FALSE
+prim "infinite?" (x) slow rt-infinite?
+  case fixnum?(x) => FALSE
+prim "exact" (x) slow rt-exact
+  case fixnum?(x) => x
+prim "inexact" (x) slow rt-inexact
+prim "floor" (x) slow rt-floor
+  case fixnum?(x) => x
+prim "ceiling" (x) slow rt-ceiling
+  case fixnum?(x) => x
+prim "round" (x) slow rt-round
+  case fixnum?(x) => x
+prim "truncate" (x) slow rt-truncate
+  case fixnum?(x) => x
+prim "%inexact-fn" (which x) slow rt-inexact-fn
+prim "%atan2" (y x) slow rt-atan2
+prim "expt" (b e) slow rt-expt
+prim "%div" (a b) slow rt-div
+prim "%number->string" (x radix) slow rt-number-to-string
+prim "%string->number" (s radix) slow rt-string-to-number
+
+# ---- symbols, strings, characters, bytevectors ----
+
+prim "symbol->string" (s) slow rt-symbol-to-string
+prim "string->symbol" (s) slow rt-string-to-symbol
+prim "%substring" (s start end) slow rt-substring
+prim "%string-append-list" (l) slow rt-string-append-list
+prim "%string-compare" (a b fold) slow rt-string-compare
+prim "%string-case" (s which) slow rt-string-case
+prim "string-set!" (s i c) slow rt-string-set!
+prim "%char-class" (c which) slow rt-char-class
+prim "%char-case" (c which) slow rt-char-case
+prim "digit-value" (c) slow rt-digit-value
+prim "%make-bytevector" (n fill) slow rt-make-bytevector
+prim "bytevector-length" (b) slow rt-bytevector-length
+  case object?(b) kind-is(b, KIND-BYTEVECTOR) => shl(length(b), 1)
+prim "bytevector-u8-ref" (b i) slow rt-bytevector-ref
+  case object?(b) kind-is(b, KIND-BYTEVECTOR) fixnum?(i) ult(sar(i, 1), length(b)) => shl(ld8(add(b, sar(i, 1)), BYTEVECTOR-DATA), 1)
+prim "bytevector-u8-set!" (b i v) slow rt-bytevector-set!
+prim "%utf8->string" (b start end) slow rt-utf8-to-string
+prim "%string->utf8" (s start end) slow rt-string-to-utf8
+prim "%exact-integer-sqrt" (n) slow rt-exact-integer-sqrt
+prim "numerator" (x) slow rt-numerator
+  case fixnum?(x) => x
+prim "denominator" (x) slow rt-denominator
+  case fixnum?(x) => 2

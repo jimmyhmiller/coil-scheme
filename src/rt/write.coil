@@ -11,6 +11,7 @@
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
 (import "scheme.num" :as num)
+(import "scheme.numtext" :as nt)
 
 (const MODE-DISPLAY 0)
 (const MODE-WRITE 1)      ; labels only where structure is circular
@@ -140,6 +141,7 @@
       (let [k (o/kind-of v)]
         (cond
           (= k o/KIND-FLONUM) (num/write-flonum! (mut (.sb p)) (d/flonum-value v))
+          (or (= k o/KIND-BIGNUM) (= k o/KIND-RATNUM)) (push-str! (mut (.sb p)) (nt/to-text v 10))
           (= k o/KIND-STRING) (write-string! p v)
           (= k o/KIND-SYMBOL) (write-symbol! p v)
           (= k o/KIND-VECTOR)

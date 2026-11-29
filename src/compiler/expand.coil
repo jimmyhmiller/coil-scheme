@@ -18,6 +18,7 @@
 (import "scheme.ast" :as a)
 (import "scheme.prims" :as prims)
 (import "scheme.syntax-rules" :as sr)
+(import "scheme.read" :as rd)
 
 ;;; The special forms.
 (const SP-QUOTE 0)
@@ -56,11 +57,17 @@
 (const SP-DEFINE-RECORD-TYPE 33)
 (const SP-DEFINE-VALUES 34)
 (const SP-PRIM 35)
+(const SP-LET-VALUES 36)
+(const SP-LET*-VALUES 37)
+(const SP-IMPORT 38)
+(const SP-DEFINE-LIBRARY 39)
+(const SP-EXPORT 40)
 
 (def SPECIAL-NAMES ["quote" "quasiquote" "unquote" "unquote-splicing" "lambda" "define" "set!" "if" "begin"
                     "let" "let*" "letrec" "letrec*" "and" "or" "when" "unless" "cond" "case" "do" "else" "=>"
                     "define-syntax" "let-syntax" "letrec-syntax" "syntax-rules" "..." "_" "case-lambda"
-                    "%named-lambda" "include" "include-ci" "cond-expand" "define-record-type" "define-values" "%prim"])
+                    "%named-lambda" "include" "include-ci" "cond-expand" "define-record-type" "define-values" "%prim"
+                    "let-values" "let*-values" "import" "define-library" "export"])
 
 ;;; What the expander needs besides the world: the base library's globals,
 ;;; where quasiquote's helpers and the like are found whatever the program
@@ -74,7 +81,20 @@
    (features (ArrayList (slice u8)))
    (include-dirs (ArrayList (slice u8)))
    ; The cells of the base library's procedures in NARY, in its order.
-   (nary-cells (ArrayList u64))])
+   (nary-cells (ArrayList u64))
+   ; How a library's body is run as it is defined: (env, datum, globals) -> value.
+   (runner (ptr i8))
+   (run (fnptr (cc/C) [(ptr i8) u64 i64] u64))
+   ; The libraries defined so far: each one's name (as written) and environment, and its exports.
+   (library-names (ArrayList (slice u8)))
+   (library-globals (ArrayList i64))
+   (library-exports (ArrayList (ptr (ArrayList Export))))
+   ; Bundled libraries' sources, by name, read when first imported.
+   (bundled-names (ArrayList (slice u8)))
+   (bundled-sources (ArrayList (slice u8)))])
+
+;;; A library's export: the name it is known by outside, and its binding.
+(defstruct Export [(name u64) (binding a/Binding)])
 
 (defn world [(x (ptr Expander))] (-> (ptr a/World)) (.w x))
 (defn ctx [(x (ptr Expander))] (-> (ptr h/Ctx)) (.ctx (.w x)))
@@ -390,7 +410,11 @@
     (= sp SP-INCLUDE) (include-form x form f false)
     (= sp SP-INCLUDE-CI) (include-form x form f true)
     (= sp SP-COND-EXPAND) (expand x (cond-expand x form f) f)
-    (= sp SP-DEFINE-VALUES) (fail "define-values is only allowed where definitions are" form)
+    (= sp SP-DEFINE-VALUES) (expand x (define-values-form x form) f)
+    (= sp SP-DEFINE-RECORD-TYPE) (expand x (record-type-form x form f) f)
+    (or (= sp SP-LET-VALUES) (= sp SP-LET*-VALUES)) (expand x (let-values-form x form (= sp SP-LET*-VALUES)) f)
+    (= sp SP-IMPORT) (do (import! x (cdr form) (a/top-globals (world x) f)) (const-node x o/UNSPECIFIED))
+    (= sp SP-DEFINE-LIBRARY) (do (define-library! x form) (const-node x o/UNSPECIFIED))
     :else (fail "this keyword cannot be used here" form)))
 
 ;;; The cell a top-level definition of `id` sets: its environment's own,
@@ -521,10 +545,8 @@
             (= sp SP-DEFINE-SYNTAX)
               (do (a/bind! w fb (cadr form) (a/Binding :kind a/B-MACRO :a (macro! x (nth form 2) fb) :value 0))
                   (set! i (+ i 1)))
-            (= sp SP-DEFINE-VALUES) (do (define-values-items! x form fb (mut items)) (set! defines (+ defines 1)) (set! i (+ i 1)))
-            (= sp SP-DEFINE-RECORD-TYPE)
-              (let [expanded (record-type-form x form fb)]
-                (set! (mut queue) i expanded))
+            (= sp SP-DEFINE-VALUES) (set! (mut queue) i (define-values-form x form))
+            (= sp SP-DEFINE-RECORD-TYPE) (set! (mut queue) i (record-type-form x form fb))
             :else (do (push! (mut items) (Item :var -1 :form form :tree -1)) (set! i (+ i 1)))))))
     ; Expand them all, the definitions' names now bound.
     (for i (range 0 (len items))
@@ -551,11 +573,129 @@
                     (push! (mut tail) (.tree it)))))
             (let-node x a/N-LETREC (slice pairs) (seq-node x (slice tail))))))))
 
-(defn define-values-items! [(x (ptr Expander)) (form u64) (fb i64) (items (mut (ArrayList Item)))] (-> void)
-  (fail "define-values is not implemented yet" form))
+;;; ---- forms written as other forms ----
 
-(defn record-type-form [(x (ptr Expander)) (form u64) (fb i64)] (-> u64)
-  (fail "define-record-type is not implemented yet" form))
+;;; An identifier for `name` as the base library binds it, whatever the program binds.
+(defn base-id [(x (ptr Expander)) (name (slice u8))] (-> u64)
+  (let [al (h/immortal-object! (ctx x) o/KIND-ALIAS 0 o/FLAG-IMMUTABLE)]
+    (o/set-alias-name! al (sym! x name))
+    (o/set-alias-env! al (o/fixnum (base-frame x)))
+    al))
+
+(defn pair [(x (ptr Expander)) (a u64) (b u64)] (-> u64) (h/immortal-pair! (ctx x) a b))
+
+(defn list-of [(x (ptr Expander)) (xs (slice u64))] (-> u64)
+  (let [(mut l) o/NULL (mut i) (- (len xs) 1)]
+    (while (>= i 0) (set! l (pair x (get xs i) l)) (set! i (- i 1)))
+    l))
+
+(defn quoted [(x (ptr Expander)) (v u64)] (-> u64) (list-of x [(base-id x "quote") v]))
+
+;;; (define-values formals expr): the values as a list in a hidden variable,
+;;; then each name defined from it.
+(defn define-values-form [(x (ptr Expander)) (form u64)] (-> u64)
+  (unless (= (length-of form form) 3) (fail "define-values takes formals and an expression" form))
+  (let [formals (cadr form)
+        tmp (gensym! x "values")
+        define (base-id x "define")
+        (mut out) (ArrayList::new [u64] (malloc-allocator))]
+    (push! (mut out) (base-id x "begin"))
+    (push! (mut out) (list-of x [define tmp (list-of x [(base-id x "call-with-values")
+                                                        (list-of x [(base-id x "lambda") o/NULL (nth form 2)])
+                                                        (base-id x "list")])]))
+    (let [(mut p) formals (mut access) tmp]
+      (while (o/pair? p)
+        (push! (mut out) (list-of x [define (o/car p) (list-of x [(base-id x "car") access])]))
+        (set! access (list-of x [(base-id x "cdr") access]))
+        (set! p (o/cdr p)))
+      (unless (= p o/NULL) (push! (mut out) (list-of x [define p access]))))
+    ; A body must end with an expression; this one gives nothing.
+    (when (= (len out) 2) (push! (mut out) (list-of x [(base-id x "quote") o/UNSPECIFIED])))
+    (list-of x (slice out))))
+
+;;; (let-values (((a b) e) …) body): each e's values as a list in a hidden
+;;; variable, then the formals bound from them all at once.
+(defn let-values-form [(x (ptr Expander)) (form u64) (sequential bool)] (-> u64)
+  (when (< (length-of form form) 3) (fail "let-values needs bindings and a body" form))
+  (let [bindings (cadr form)
+        body (cddr form)
+        n (length-of form bindings)
+        lambda (base-id x "lambda")
+        cwv (base-id x "call-with-values")
+        apply (base-id x "apply")]
+    (if sequential
+        (if (= n 0)
+            (pair x (base-id x "let") (pair x o/NULL body))
+            (let [b (car bindings)
+                  rest (list-of x [(base-id x "let*-values") (cdr bindings)])
+                  inner (pair x (car rest) (pair x (cadr rest) body))]
+              (list-of x [cwv (list-of x [lambda o/NULL (cadr b)]) (list-of x [lambda (car b) inner])])))
+        (let [(mut temps) (ArrayList::new [u64] (malloc-allocator))]
+          (for _ (range 0 n) (push! (mut temps) (gensym! x "vals")))
+          ; Innermost: the body, the formals applied to their lists one by one.
+          (let [(mut inner) (pair x (base-id x "let") (pair x o/NULL body))
+                (mut i) (- n 1)]
+            (while (>= i 0)
+              (set! inner (list-of x [apply (list-of x [lambda (car (nth bindings i)) inner]) (get temps i)]))
+              (set! i (- i 1)))
+            (set! i (- n 1))
+            (while (>= i 0)
+              (set! inner (list-of x [cwv (list-of x [lambda o/NULL (cadr (nth bindings i))]) (list-of x [lambda (get temps i) inner])]))
+              (set! i (- i 1)))
+            inner)))))
+
+;;; Where field `id` is among `fields`, or -1.
+(defn field-index [(fields (ArrayList u64)) (id u64)] (-> i64)
+  (block :found (for i (range 0 (len fields)) (when (= (root-name (get fields i)) (root-name id)) (return-from :found i))) -1))
+
+;;; (define-record-type name (constructor field …) predicate (field accessor [modifier]) …)
+(defn record-type-form [(x (ptr Expander)) (form u64) (f i64)] (-> u64)
+  (when (< (length-of form form) 3) (fail "define-record-type needs a name, a constructor and a predicate" form))
+  (let [name (cadr form)
+        ctor (nth form 2)
+        pred (nth form 3)
+        specs (cdr (cdr (cddr form)))
+        nfields (length-of form specs)
+        define (base-id x "define")
+        lambda (base-id x "lambda")
+        (mut fields) (ArrayList::new [u64] (malloc-allocator))
+        (mut out) (ArrayList::new [u64] (malloc-allocator))]
+    (for i (range 0 nfields)
+      (let [spec (nth specs i)]
+        (push! (mut fields) (if (o/pair? spec) (car spec) spec))))
+    (push! (mut out) (base-id x "begin"))
+    (push! (mut out) (list-of x [define name (list-of x [(base-id x "%make-record-type") (quoted x (strip x name))
+                                                         (quoted x (strip x (list-of x (slice fields))))])]))
+    (do
+      (when (!= ctor o/FALSE)
+        (let [cname (if (o/pair? ctor) (car ctor) ctor)
+              cargs (if (o/pair? ctor) (cdr ctor) (list-of x (slice fields)))
+              r (gensym! x "record")
+              (mut sets) (ArrayList::new [u64] (malloc-allocator))]
+          (push! (mut sets) (base-id x "let"))
+          (push! (mut sets) (list-of x [(list-of x [r (list-of x [(base-id x "%make-record") name (o/fixnum nfields)])])]))
+          (let [(mut p) cargs]
+            (while (o/pair? p)
+              (let [i (field-index fields (o/car p))]
+                (when (< i 0) (fail "a constructor's argument is not a field" form))
+                (push! (mut sets) (list-of x [(base-id x "%record-set!") r name (o/fixnum i) (o/car p)])))
+              (set! p (o/cdr p))))
+          (push! (mut sets) r)
+          (push! (mut out) (list-of x [define cname (list-of x [lambda cargs (list-of x (slice sets))])]))))
+      (let [v (gensym! x "x")]
+        (push! (mut out) (list-of x [define pred (list-of x [lambda (list-of x [v]) (list-of x [(base-id x "%record?") v name])])])))
+      (for i (range 0 nfields)
+        (let [spec (nth specs i)]
+          (when (and (o/pair? spec) (o/pair? (cdr spec)))
+            (let [v (gensym! x "x")]
+              (push! (mut out) (list-of x [define (cadr spec)
+                                           (list-of x [lambda (list-of x [v]) (list-of x [(base-id x "%record-ref") v name (o/fixnum i)])])])))
+            (when (o/pair? (cddr spec))
+              (let [v (gensym! x "x")
+                    val (gensym! x "v")]
+                (push! (mut out) (list-of x [define (nth spec 2)
+                                             (list-of x [lambda (list-of x [v val]) (list-of x [(base-id x "%record-set!") v name (o/fixnum i) val])])]))))))))
+    (list-of x (slice out))))
 
 ;;; ---- let and friends ----
 
@@ -765,6 +905,107 @@
 (defn cond-expand [(x (ptr Expander)) (form u64) (f i64)] (-> u64)
   (fail "cond-expand is not implemented yet" form))
 
+;;; ---- libraries ----
+
+(defn cat2 [(a (slice u8)) (b (slice u8))] (-> (slice u8))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (push-str! (mut sb) a)
+    (push-str! (mut sb) b)
+    (finish! (mut sb))))
+
+(defn library-key [(x (ptr Expander)) (name u64)] (-> (slice u8)) (wr/text-of (strip x name) wr/MODE-WRITE))
+
+(defn find-library [(x (ptr Expander)) (key (slice u8))] (-> i64)
+  (block :found
+    (for i (range 0 (len (.library-names x))) (when (= (get (.library-names x) i) key) (return-from :found i)))
+    -1))
+
+(defn standard-library? [(x (ptr Expander)) (name u64)] (-> bool)
+  (and (o/pair? name) (identifier? (car name))
+       (let [head (d/symbol-text (root-name (car name)))] (or (= head "scheme") (= head "srfi")))))
+
+;;; What an import set brings in.
+(defn import-set [(x (ptr Expander)) (set u64)] (-> (ArrayList Export))
+  (let [w (world x)
+        (mut out) (ArrayList::new [Export] (malloc-allocator))]
+    (unless (o/pair? set) (fail "an import set is a list" set))
+    (let [head (if (identifier? (car set)) (d/symbol-text (root-name (car set))) "")]
+      (cond
+        (or (= head "only") (= head "except"))
+          (let [inner (import-set x (cadr set))]
+            (for ex inner
+              (let [listed (block :has (let [(mut p) (cddr set)]
+                                         (while (o/pair? p) (when (= (root-name (o/car p)) (.name ex)) (return-from :has true)) (set! p (o/cdr p))))
+                                       false)]
+                (when (= listed (= head "only")) (push! (mut out) ex)))))
+        (= head "prefix")
+          (let [inner (import-set x (cadr set))
+                prefix (d/symbol-text (root-name (nth set 2)))]
+            (for ex inner
+              (push! (mut out) (Export :name (sym! x (cat2 prefix (d/symbol-text (.name ex)))) :binding (.binding ex)))))
+        (= head "rename")
+          (let [inner (import-set x (cadr set))]
+            (for ex inner
+              (let [(mut name) (.name ex) (mut p) (cddr set)]
+                (while (o/pair? p)
+                  (when (= (root-name (car (o/car p))) (.name ex)) (set! name (root-name (cadr (o/car p)))))
+                  (set! p (o/cdr p)))
+                (push! (mut out) (Export :name name :binding (.binding ex))))))
+        :else
+          (let [key (library-key x set)
+                (mut i) (find-library x key)]
+            (when (< i 0)
+              (let [b (block :found (for j (range 0 (len (.bundled-names x))) (when (= (get (.bundled-names x) j) key) (return-from :found j))) -1)]
+                (when (>= b 0)
+                  (for datum (rd/read-all (ctx x) (get (.bundled-sources x) b) key)
+                    (call-ptr (.run x) (.runner x) datum (.base x)))
+                  (set! i (find-library x key)))))
+            (cond
+              (>= i 0) (for ex (load (get (.library-exports x) i)) (push! (mut out) ex))
+              (standard-library? x set)
+                (let [table (.table (a/global-table w (.base x)))]
+                  (for sym table
+                    (match (get table sym)
+                      (Some [b] (push! (mut out) (Export :name sym :binding b)))
+                      (None [] (do)))))
+              :else (fail "no such library" set)))))
+    out))
+
+(defn import! [(x (ptr Expander)) (sets u64) (g i64)] (-> void)
+  (let [(mut p) sets]
+    (while (o/pair? p)
+      (for ex (import-set x (o/car p)) (a/bind-global! (world x) g (.name ex) (.binding ex)))
+      (set! p (o/cdr p)))))
+
+(defn define-library! [(x (ptr Expander)) (form u64)] (-> void)
+  (let [w (world x)
+        name (cadr form)
+        key (library-key x name)
+        g (a/globals! w key)
+        (mut exports) (ArrayList::new [u64] (malloc-allocator))]
+    (let [(mut p) (cddr form)]
+      (while (o/pair? p)
+        (let [decl (o/car p)
+              head (if (and (o/pair? decl) (identifier? (car decl))) (d/symbol-text (root-name (car decl))) "")]
+          (cond
+            (= head "export") (let [(mut q) (cdr decl)] (while (o/pair? q) (push! (mut exports) (o/car q)) (set! q (o/cdr q))))
+            (= head "import") (import! x (cdr decl) g)
+            (= head "begin")
+              (let [(mut q) (cdr decl)]
+                (while (o/pair? q) (call-ptr (.run x) (.runner x) (o/car q) g) (set! q (o/cdr q))))
+            :else (fail "a library declaration this implementation does not know" decl)))
+        (set! p (o/cdr p))))
+    (let [(mut out) (ArrayList::new [Export] (malloc-allocator))]
+      (for spec exports
+        (let [renamed (and (o/pair? spec) (identifier? (car spec)) (= (d/symbol-text (root-name (car spec))) "rename"))
+              inside (root-name (if renamed (cadr spec) spec))
+              outside (root-name (if renamed (nth spec 2) spec))
+              f (a/frame! w -1 g -1)]
+          (push! (mut out) (Export :name outside :binding (resolve x inside f)))))
+      (push! (mut (.library-names x)) key)
+      (push! (mut (.library-globals x)) g)
+      (push! (mut (.library-exports x)) (alloc/box! (malloc-allocator) (ArrayList Export) out)))))
+
 ;;; ---- the top level ----
 
 (defn expander-new [(w (ptr a/World))] (-> (ptr Expander))
@@ -772,7 +1013,14 @@
         x (alloc/box! al Expander (Expander :w w :base -1 :macros (ArrayList::new [sr/Macro] al) :gensyms 0
                                             :features (ArrayList::new [(slice u8)] al)
                                             :include-dirs (ArrayList::new [(slice u8)] al)
-                                            :nary-cells (ArrayList::new [u64] al)))
+                                            :nary-cells (ArrayList::new [u64] al)
+                                            :runner (primitive/cast (ptr i8) 0)
+                                            :run (primitive/cast (fnptr (cc/C) [(ptr i8) u64 i64] u64) (primitive/cast (ptr i8) 0))
+                                            :library-names (ArrayList::new [(slice u8)] al)
+                                            :library-globals (ArrayList::new [i64] al)
+                                            :library-exports (ArrayList::new [(ptr (ArrayList Export))] al)
+                                            :bundled-names (ArrayList::new [(slice u8)] al)
+                                            :bundled-sources (ArrayList::new [(slice u8)] al)))
         base (a/globals! w "base")]
     (set! (.base x) base)
     ; Frame 0: the base library's top; base-frame names it.
