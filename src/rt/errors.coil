@@ -1,0 +1,67 @@
+;;; Errors raised by the runtime. A routine that fails makes an error object,
+;;; leaves it in `(.pending ctx)` and returns ERROR, a header word, which no
+;;; value is; compiled code seeing ERROR raises what is pending.
+(module scheme.errors)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.str" :as str)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "scheme.data" :as d)
+(import "scheme.write" :as w)
+
+(const ERROR o/HEADER-TAG)
+
+(const GENERAL 0)
+(const FILE 1)
+(const READ 2)
+
+(defn cat [(a (slice u8)) (b (slice u8))] (-> (slice u8))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (push-str! (mut sb) a)
+    (push-str! (mut sb) b)
+    (finish! (mut sb))))
+
+(defn raise! [(ctx (ptr h/Ctx)) (condition u64)] (-> u64)
+  (set! (.pending ctx) condition)
+  ERROR)
+
+;;; An error object: what `error` makes, from a message and a list of irritants.
+(defn error-object! [(ctx (ptr h/Ctx)) (kind i64) (message u64) (irritants u64)] (-> u64)
+  (let [mark (h/root-mark ctx)
+        m (h/protect! ctx message)
+        i (h/protect! ctx irritants)
+        e (h/object! ctx o/KIND-ERROR-OBJECT 0 0)]
+    (o/set-error-object-kind! e (o/fixnum kind))
+    (o/set-error-object-message! e (h/protected ctx m))
+    (o/set-error-object-irritants! e (h/protected ctx i))
+    (h/release! ctx mark)
+    e))
+
+(defn message [(ctx (ptr h/Ctx)) (text (slice u8))] (-> u64)
+  (error-object! ctx GENERAL (d/string-from-utf8! ctx false text) o/NULL))
+
+(defn of-kind [(ctx (ptr h/Ctx)) (kind i64) (text (slice u8)) (irritant u64)] (-> u64)
+  (let [mark (h/root-mark ctx)
+        i (h/protect! ctx irritant)
+        s (h/protect! ctx (d/string-from-utf8! ctx false text))
+        l (h/cons! ctx (h/protected ctx i) o/NULL)
+        e (error-object! ctx kind (h/protected ctx s) l)]
+    (h/release! ctx mark)
+    e))
+
+;;; "who: what", with `irritant` its one irritant.
+(defn message-irritant [(ctx (ptr h/Ctx)) (who (slice u8)) (what (slice u8)) (irritant u64)] (-> u64)
+  (of-kind ctx GENERAL (cat who (cat ": " what)) irritant))
+
+;;; How an error object reads, for an error nothing handled.
+(defn describe [(e u64)] (-> (slice u8))
+  (if (o/error-object? e)
+      (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+        (w/write! (mut sb) (o/error-object-message e) w/MODE-DISPLAY)
+        (let [(mut p) (o/error-object-irritants e)]
+          (while (o/pair? p)
+            (push! (mut sb) #\space)
+            (w/write! (mut sb) (o/car p) w/MODE-WRITE)
+            (set! p (o/cdr p))))
+        (finish! (mut sb)))
+      (cat "a non-error object was raised: " (w/text-of e w/MODE-WRITE))))

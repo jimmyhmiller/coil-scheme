@@ -36,9 +36,9 @@
    (stack-limit (ptr u64))   ; frames must end this far below the stack's end
    (pending u64)             ; an object runtime code raised, for compiled code to raise
    (scratch u64)             ; a value runtime code hands to compiled code
+   (space (ptr u64))         ; the current space and its size in words
    ; The rest is the runtime's own.
    (stack-words i64)
-   (space (ptr u64))         ; the current space and its size in words
    (space-words i64)
    (roots (ArrayList u64))
    (cells (ArrayList u64))
@@ -56,6 +56,7 @@
 (const CTX-STACK-LIMIT 32)
 (const CTX-PENDING 40)
 (const CTX-SCRATCH 48)
+(const CTX-SPACE 56)
 
 ;;; Room kept above every frame for the frame of the call it makes.
 (const STACK-SLACK 4096)
@@ -72,8 +73,8 @@
     (alloc/box! a Ctx
                 (Ctx :hp space :limit (index space heap-words) :top stack
                      :stack-base stack :stack-limit (index stack (- stack-words STACK-SLACK))
-                     :pending o/FALSE :scratch o/FALSE :stack-words stack-words
-                     :space space :space-words heap-words
+                     :pending o/FALSE :scratch o/FALSE :space space :stack-words stack-words
+                     :space-words heap-words
                      :roots (ArrayList::new [u64] a) :cells (ArrayList::new [u64] a)
                      :symbols (HashMap::new [(slice u8) u64] a (keyops))
                      :immortal-hp (primitive/cast (ptr u64) 0) :immortal-end (primitive/cast (ptr u64) 0)

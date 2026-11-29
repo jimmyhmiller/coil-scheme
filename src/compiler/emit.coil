@@ -1,0 +1,289 @@
+;;; Writing one procedure's CIR: the calling convention, the frame, the
+;;; places where the collector can run, and the small operations primitives
+;;; are written in.
+;;;
+;;; Every transfer of control is a tail call of code(ctx, fp, x, n, k). A
+;;; procedure's frame at fp is [return code, return k, self, args…, locals…];
+;;; its CIR function switches on k: 0 enters it, an even k > 0 is the place a
+;;; call it made returns to, with x the value. Its Scheme variables live in
+;;; CIR variables, each with a home slot in the frame: before anything that
+;;; can collect (a call, or a runtime routine that allocates) they are all
+;;; stored home, and after it loaded back, since the collector may have moved
+;;; what they point to.
+(module scheme.emit)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+
+(defstruct Gen
+  [(ctx (ptr h/Ctx))
+   (fp (ptr cir/Func))
+   (ctxv u32)
+   (fpv u32)       ; the fp argument as it came
+   (xv u32)
+   (nv u32)
+   (kv u32)
+   (frame u32)     ; the CIR variable holding this procedure's frame pointer
+   ; The frame's size in bytes, a constant filled in once the frame is laid out.
+   (frame-bytes u32)
+   (slots i64)     ; slots in use so far
+   ; The variables now in scope, and their slots: what a safepoint stores and reloads.
+   (scope-vars (ArrayList u32))
+   (scope-slots (ArrayList i64))
+   ; By k / 2 - 1: the block each return point starts.
+   (returns (ArrayList u32))
+   (raise-block u32)
+   (raise-cell u64)
+   ; For the primitive being written: its result, where its cases end, where a failing case goes.
+   (prim-result (ArrayList u32))
+   (prim-join (ArrayList u32))
+   (prim-fail (ArrayList u32))
+   (cargs (ArrayList u32))
+   (cflags (ArrayList u32))
+   (ctypes (ArrayList u8))])
+
+(defn gen-new [(ctx (ptr h/Ctx)) (fp (ptr cir/Func)) (raise-cell u64)] (-> Gen)
+  (let [a (malloc-allocator)]
+    (Gen :ctx ctx :fp fp :ctxv 0 :fpv 0 :xv 0 :nv 0 :kv 0 :frame 0 :frame-bytes 0 :slots 3
+         :scope-vars (ArrayList::new [u32] a) :scope-slots (ArrayList::new [i64] a)
+         :returns (ArrayList::new [u32] a) :raise-block 0 :raise-cell raise-cell
+         :prim-result (ArrayList::new [u32] a) :prim-join (ArrayList::new [u32] a) :prim-fail (ArrayList::new [u32] a)
+         :cargs (ArrayList::new [u32] a) :cflags (ArrayList::new [u32] a) :ctypes (ArrayList::new [u8] a))))
+
+(defn gen-free! [(g (ptr Gen))] (-> void)
+  (free! (mut (.scope-vars g))) (free! (mut (.scope-slots g))) (free! (mut (.returns g)))
+  (free! (mut (.prim-result g))) (free! (mut (.prim-join g))) (free! (mut (.prim-fail g)))
+  (free! (mut (.cargs g))) (free! (mut (.cflags g))) (free! (mut (.ctypes g))))
+
+;;; ---- plain operations ----
+
+(defn k [(g (ptr Gen)) (n i64)] (-> u32) (cir/iconst! (.fp g) n))
+(defn ku [(g (ptr Gen)) (n u64)] (-> u32) (cir/iconst! (.fp g) (primitive/cast i64 n)))
+(defn op2 [(g (ptr Gen)) (op i64) (a u32) (b u32)] (-> u32) (cir/op2! (.fp g) op cop/T-I64 a b 0 0))
+(defn add [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-ADD a b))
+(defn sub [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-SUB a b))
+(defn mul [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-MUL a b))
+(defn band [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-AND a b))
+(defn bor [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-OR a b))
+(defn bxor [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-XOR a b))
+(defn shl [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-SHL a b))
+(defn sar [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-ASHR a b))
+(defn shr [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-LSHR a b))
+(defn cmp [(g (ptr Gen)) (pred i64) (a u32) (b u32)] (-> u32) (cir/op2! (.fp g) cop/OP-ICMP cop/T-I64 a b pred 0))
+(defn eq [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-EQ a b))
+(defn ne [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-NE a b))
+(defn lt [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-SLT a b))
+(defn le [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-SLE a b))
+(defn gt [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-SGT a b))
+(defn ge [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-SGE a b))
+(defn ult [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-ULT a b))
+(defn ule [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-ULE a b))
+(defn sdiv [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-SDIV a b))
+(defn srem [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-SREM a b))
+(defn select [(g (ptr Gen)) (c u32) (a u32) (b u32)] (-> u32) (cir/op3! (.fp g) cop/OP-SELECT cop/T-I64 c a b 0 0))
+(defn bool [(g (ptr Gen)) (c u32)] (-> u32) (select g c (ku g o/TRUE) (ku g o/FALSE)))
+
+(defn ld [(g (ptr Gen)) (p u32) (off i64)] (-> u32) (cir/load-mem! (.fp g) cop/T-I64 p off 8 false))
+(defn ld32 [(g (ptr Gen)) (p u32) (off i64)] (-> u32) (cir/load-mem! (.fp g) cop/T-I64 p off 4 false))
+(defn ld8 [(g (ptr Gen)) (p u32) (off i64)] (-> u32) (cir/load-mem! (.fp g) cop/T-I64 p off 1 false))
+(defn st! [(g (ptr Gen)) (p u32) (off i64) (v u32)] (-> void) (cir/store-mem! (.fp g) p v off 8) (do))
+(defn st32! [(g (ptr Gen)) (p u32) (off i64) (v u32)] (-> void) (cir/store-mem! (.fp g) p v off 4) (do))
+(defn st8! [(g (ptr Gen)) (p u32) (off i64) (v u32)] (-> void) (cir/store-mem! (.fp g) p v off 1) (do))
+
+(defn block! [(g (ptr Gen))] (-> u32) (cir/new-block! (.fp g)))
+(defn at! [(g (ptr Gen)) (b u32)] (-> void) (cir/set-block! (.fp g) b) (do))
+(defn br! [(g (ptr Gen)) (b u32)] (-> void) (cir/br! (.fp g) b) (do))
+(defn branch! [(g (ptr Gen)) (c u32) (yes u32) (no u32)] (-> void) (cir/condbr! (.fp g) c yes no) (do))
+(defn terminated? [(g (ptr Gen))] (-> bool) (cir/terminated? (.fp g)))
+
+(defn var! [(g (ptr Gen))] (-> u32) (cir/new-var! (.fp g) cop/T-I64))
+(defn use [(g (ptr Gen)) (v u32)] (-> u32) (cir/use-var! (.fp g) v))
+(defn def! [(g (ptr Gen)) (v u32) (x u32)] (-> void) (cir/def-var! (.fp g) v x) (do))
+
+(defn frame [(g (ptr Gen))] (-> u32) (use g (.frame g)))
+
+;;; ---- tests of values ----
+
+(defn tag-is [(g (ptr Gen)) (v u32) (mask u64) (tag u64)] (-> u32) (eq g (band g v (ku g mask)) (ku g tag)))
+(defn fixnum? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v o/FIXNUM-MASK o/FIXNUM-TAG))
+(defn pair? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v o/PAIR-MASK o/PAIR-TAG))
+(defn object? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v o/OBJECT-MASK o/OBJECT-TAG))
+(defn char? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v 0xff o/CHAR-BITS))
+(defn header [(g (ptr Gen)) (v u32)] (-> u32) (ld g v (- 0 (primitive/cast i64 o/OBJECT-TAG))))
+(defn length [(g (ptr Gen)) (v u32)] (-> u32) (shr g (header g v) (k g 16)))
+(defn kind-is [(g (ptr Gen)) (v u32) (kind i64)] (-> u32)
+  (eq g (band g (header g v) (k g 0xff00)) (k g (<< kind 8))))
+(defn both-fixnums? [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (eq g (band g (bor g a b) (ku g o/FIXNUM-MASK)) (ku g o/FIXNUM-TAG)))
+(defn mutable-kind-is [(g (ptr Gen)) (v u32) (kind i64)] (-> u32)
+  (eq g (band g (header g v) (ku g (| (: 0xff00 u64) o/FLAG-IMMUTABLE))) (k g (<< kind 8))))
+(defn ctx [(g (ptr Gen))] (-> u32) (.ctxv g))
+;;; Whether a pair or object is in the heap (not immortal, so changeable).
+(defn in-heap? [(g (ptr Gen)) (v u32)] (-> u32)
+  (let [lo (ld g (.ctxv g) h/CTX-SPACE)]
+    (ult g (sub g v lo) (sub g (ld g (.ctxv g) h/CTX-LIMIT) lo))))
+(defn truthy [(g (ptr Gen)) (v u32)] (-> u32) (ne g v (ku g o/FALSE)))
+(defn error? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v o/HEADER-MASK o/HEADER-TAG))
+
+;;; ---- calls of the runtime ----
+
+(defn c-call! [(g (ptr Gen)) (target u32) (args (slice u32)) (tail bool)] (-> u32)
+  (clear! (mut (.cargs g)))
+  (clear! (mut (.cflags g)))
+  (clear! (mut (.ctypes g)))
+  (for x args (push! (mut (.cargs g)) x) (push! (mut (.cflags g)) 0))
+  (push! (mut (.ctypes g)) (cast u8 cop/T-I64))
+  (cir/call! (.fp g) (cir/none) target (primitive/cast (ptr (ArrayList u32)) (field g cargs))
+             (primitive/cast (ptr (ArrayList u32)) (field g cflags))
+             (primitive/cast (ptr (ArrayList u8)) (field g ctypes)) tail))
+
+(defn address [(f (ptr i8))] (-> i64) (primitive/cast i64 f))
+
+;;; Every variable in scope stored home.
+(defn spill! [(g (ptr Gen))] (-> void)
+  (for i (range 0 (len (.scope-vars g)))
+    (st! g (frame g) (* 8 (get (.scope-slots g) i)) (use g (get (.scope-vars g) i)))))
+
+;;; Every variable in scope loaded back from home.
+(defn reload! [(g (ptr Gen))] (-> void)
+  (for i (range 0 (len (.scope-vars g)))
+    (def! g (get (.scope-vars g) i) (ld g (frame g) (* 8 (get (.scope-slots g) i))))))
+
+;;; Tells the collector where the live part of the stack ends: this frame's end.
+(defn set-top! [(g (ptr Gen))] (-> void)
+  (st! g (.ctxv g) h/CTX-TOP (add g (frame g) (.frame-bytes g))))
+
+;;; A call of a runtime routine that may collect or raise: the variables
+;;; stored around it, and a raise if it says to.
+(defn slow-call! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> u32)
+  (spill! g)
+  (set-top! g)
+  (let [(mut all) (ArrayList::new [u32] (malloc-allocator))]
+    (push! (mut all) (.ctxv g))
+    (for x args (push! (mut all) x))
+    (let [r (c-call! g (k g (address routine)) (slice all) false)]
+      (free! (mut all))
+      (reload! g)
+      (raise-if-error! g r)
+      r)))
+
+;;; A call of a runtime routine that neither collects nor raises.
+(defn plain-call! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> u32)
+  (let [(mut all) (ArrayList::new [u32] (malloc-allocator))]
+    (push! (mut all) (.ctxv g))
+    (for x args (push! (mut all) x))
+    (let [r (c-call! g (k g (address routine)) (slice all) false)]
+      (free! (mut all))
+      r)))
+
+(defn raise-if-error! [(g (ptr Gen)) (r u32)] (-> void)
+  (let [ok (block! g)]
+    (branch! g (error? g r) (.raise-block g) ok)
+    (at! g ok)))
+
+;;; ---- the frame ----
+
+;;; A new slot for a variable.
+(defn slot! [(g (ptr Gen))] (-> i64)
+  (let [s (.slots g)] (set! (.slots g) (+ s 1)) s))
+
+(defn scope-push! [(g (ptr Gen)) (v u32) (slot i64)] (-> void)
+  (push! (mut (.scope-vars g)) v)
+  (push! (mut (.scope-slots g)) slot))
+
+(defn scope-mark [(g (ptr Gen))] (-> i64) (len (.scope-vars g)))
+
+(defn scope-pop! [(g (ptr Gen)) (mark i64)] (-> void)
+  (while (> (len (.scope-vars g)) mark)
+    (pop! (mut (.scope-vars g)))
+    (pop! (mut (.scope-slots g)))))
+
+;;; A temporary: a value kept in a variable of its own, in scope (so stored
+;;; and reloaded around safepoints) until the scope is popped.
+(defn temp! [(g (ptr Gen)) (x u32)] (-> u32)
+  (let [v (var! g)]
+    (def! g v x)
+    (scope-push! g v (slot! g))
+    v))
+
+;;; ---- primitives ----
+
+;;; Starts a primitive: where its result goes and where its cases end.
+(defn prim-begin! [(g (ptr Gen))] (-> void)
+  (push! (mut (.prim-result g)) (var! g))
+  (push! (mut (.prim-join g)) (block! g)))
+
+;;; Starts a case: its failure goes to a block of its own (the next case, or the slow path).
+(defn case-begin! [(g (ptr Gen))] (-> void)
+  (push! (mut (.prim-fail g)) (block! g)))
+
+;;; Carry on in this case only if `c`.
+(defn guard! [(g (ptr Gen)) (c u32)] (-> void)
+  (let [ok (block! g)]
+    (branch! g c ok (get (.prim-fail g) (- (len (.prim-fail g)) 1)))
+    (at! g ok)))
+
+(defn top [(xs (ArrayList u32))] (-> u32) (get xs (- (len xs) 1)))
+
+;;; Ends a case with its value: the next case starts where it fails.
+(defn case-end! [(g (ptr Gen)) (v u32)] (-> void)
+  (def! g (top (.prim-result g)) v)
+  (br! g (top (.prim-join g)))
+  (at! g (top (.prim-fail g)))
+  (pop! (mut (.prim-fail g))))
+
+;;; The last case: no case matched, so the slow path, which does everything.
+(defn slow-case! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> void)
+  (def! g (top (.prim-result g)) (slow-call! g routine args))
+  (br! g (top (.prim-join g))))
+
+;;; A primitive whose cases cover everything: what follows the last is unreachable.
+(defn no-slow-case! [(g (ptr Gen))] (-> void)
+  (cir/unreachable! (.fp g))
+  (do))
+
+(defn prim-end! [(g (ptr Gen))] (-> u32)
+  (at! g (top (.prim-join g)))
+  (pop! (mut (.prim-join g)))
+  (let [r (top (.prim-result g))]
+    (pop! (mut (.prim-result g)))
+    (use g r)))
+
+;;; a + b, a - b on fixnums as they are tagged; on overflow the case fails.
+(defn addo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (guard! g (eq g (cir/op2! (.fp g) cop/OP-ADDO cop/T-I64 a b 64 1) (k g 0)))
+  (add g a b))
+(defn subo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (guard! g (eq g (cir/op2! (.fp g) cop/OP-SUBO cop/T-I64 a b 64 1) (k g 0)))
+  (sub g a b))
+;;; a * b on raw words; on overflow the case fails.
+(defn mulo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (guard! g (eq g (cir/op2! (.fp g) cop/OP-MULO cop/T-I64 a b 64 1) (k g 0)))
+  (mul g a b))
+
+;;; `words` words of the heap, or the case fails (the slow path collects).
+(defn alloc [(g (ptr Gen)) (words i64)] (-> u32)
+  (let [hp (ld g (.ctxv g) h/CTX-HP)
+        next (add g hp (k g (* words 8)))]
+    (guard! g (ule g next (ld g (.ctxv g) h/CTX-LIMIT)))
+    (st! g (.ctxv g) h/CTX-HP next)
+    hp))
+
+;;; A pair of `a` and `b`, or the case fails.
+(defn alloc-pair [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (let [p (alloc g 2)]
+    (st! g p 0 a)
+    (st! g p 8 b)
+    (add g p (ku g o/PAIR-TAG))))
+
+;;; An object of `kind` with `fields` values after its header (of length
+;;; `length`), or the case fails.
+(defn alloc-object [(g (ptr Gen)) (kind i64) (length i64) (fields (slice u32))] (-> u32)
+  (let [p (alloc g (o/words-of kind length))]
+    (st! g p 0 (ku g (o/header kind length 0)))
+    (for i (range 0 (len fields)) (st! g p (* 8 (+ i 1)) (get fields i)))
+    (add g p (ku g o/OBJECT-TAG))))

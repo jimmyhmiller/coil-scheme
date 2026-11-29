@@ -344,6 +344,8 @@
               (let [e (make! ctx r (get (.kids r) (+ (.first n) j)) immortal labels)]
                 (o/vector-set! (h/protected ctx slot) j e))))
         ; The spine back to front, each pair kept as a root: pair j is root `last - j`.
+        (if (= count 0)
+            (h/set-protected! ctx slot o/NULL)
         (let [base (h/root-mark ctx)]
           (for k (range 0 count)
             (let [next (if (= k 0) o/NULL (h/protected ctx (- (+ base k) 1)))]
@@ -355,7 +357,7 @@
                 (o/set-car! (h/protected ctx (- last j)) e)))
             (when (>= (.b n) 0)
               (let [tail (make! ctx r (.b n) immortal labels)]
-                (o/set-cdr! (h/protected ctx base) tail))))))))
+                (o/set-cdr! (h/protected ctx base) tail)))))))))
 
 ;;; Every datum of a program's text, as immortal data, in a list.
 (defn read-all [(ctx (ptr h/Ctx)) (src (slice u8)) (path (slice u8))] (-> (ArrayList u64))

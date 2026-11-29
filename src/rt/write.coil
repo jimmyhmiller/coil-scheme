@@ -156,6 +156,7 @@
                   (str/format! (mut (.sb p)) "{}" (o/bytevector-ref v i)))
                 (push! (mut (.sb p)) #\)))
           (= k o/KIND-CLOSURE) (push-str! (mut (.sb p)) "#<procedure>")
+          (= k o/KIND-ALIAS) (print! p (o/alias-name v))
           (= k o/KIND-RECORD)
             (let [type (o/record-type v)]
               (push-str! (mut (.sb p)) "#<")

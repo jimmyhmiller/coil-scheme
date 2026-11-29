@@ -1,0 +1,799 @@
+;;; The expander: Scheme data to the compiler's tree.
+;;;
+;;; Names are looked up as bindings, never compared as symbols: `if` is the
+;;; special form only where `if` is bound to it. A macro's expansion holds
+;;; aliases (scheme.objects' `alias`) for the names it introduces: an alias
+;;; that nothing in the expansion binds means what its name means where the
+;;; macro was defined. That is all hygiene asks.
+(module scheme.expand)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :as str)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "scheme.data" :as d)
+(import "scheme.write" :as wr)
+(import "scheme.ast" :as a)
+(import "scheme.prims" :as prims)
+(import "scheme.syntax-rules" :as sr)
+
+;;; The special forms.
+(const SP-QUOTE 0)
+(const SP-QUASIQUOTE 1)
+(const SP-UNQUOTE 2)
+(const SP-UNQUOTE-SPLICING 3)
+(const SP-LAMBDA 4)
+(const SP-DEFINE 5)
+(const SP-SET 6)
+(const SP-IF 7)
+(const SP-BEGIN 8)
+(const SP-LET 9)
+(const SP-LET* 10)
+(const SP-LETREC 11)
+(const SP-LETREC* 12)
+(const SP-AND 13)
+(const SP-OR 14)
+(const SP-WHEN 15)
+(const SP-UNLESS 16)
+(const SP-COND 17)
+(const SP-CASE 18)
+(const SP-DO 19)
+(const SP-ELSE 20)
+(const SP-ARROW 21)
+(const SP-DEFINE-SYNTAX 22)
+(const SP-LET-SYNTAX 23)
+(const SP-LETREC-SYNTAX 24)
+(const SP-SYNTAX-RULES 25)
+(const SP-ELLIPSIS 26)
+(const SP-UNDERSCORE 27)
+(const SP-CASE-LAMBDA 28)
+(const SP-NAMED-LAMBDA 29)
+(const SP-INCLUDE 30)
+(const SP-INCLUDE-CI 31)
+(const SP-COND-EXPAND 32)
+(const SP-DEFINE-RECORD-TYPE 33)
+(const SP-DEFINE-VALUES 34)
+(const SP-PRIM 35)
+
+(def SPECIAL-NAMES ["quote" "quasiquote" "unquote" "unquote-splicing" "lambda" "define" "set!" "if" "begin"
+                    "let" "let*" "letrec" "letrec*" "and" "or" "when" "unless" "cond" "case" "do" "else" "=>"
+                    "define-syntax" "let-syntax" "letrec-syntax" "syntax-rules" "..." "_" "case-lambda"
+                    "%named-lambda" "include" "include-ci" "cond-expand" "define-record-type" "define-values" "%prim"])
+
+;;; What the expander needs besides the world: the base library's globals,
+;;; where quasiquote's helpers and the like are found whatever the program
+;;; has bound.
+(defstruct Expander
+  [(w (ptr a/World))
+   (base i64)
+   ; Each macro: its rules (a syntax-rules form) and the frame it was defined in.
+   (macros (ArrayList sr/Macro))
+   (gensyms i64)
+   (features (ArrayList (slice u8)))
+   (include-dirs (ArrayList (slice u8)))
+   ; The cells of the base library's procedures in NARY, in its order.
+   (nary-cells (ArrayList u64))])
+
+(defn world [(x (ptr Expander))] (-> (ptr a/World)) (.w x))
+(defn ctx [(x (ptr Expander))] (-> (ptr h/Ctx)) (.ctx (.w x)))
+
+(defn show [(v u64)] (-> (slice u8)) (wr/text-of v wr/MODE-WRITE))
+
+(defn fail [(what (slice u8)) (form u64)] (-> never)
+  (panic "scheme: syntax error: {}: {}" what (show form)))
+
+;;; ---- data ----
+
+(defn car [(v u64)] (-> u64) (o/car v))
+(defn cdr [(v u64)] (-> u64) (o/cdr v))
+(defn cadr [(v u64)] (-> u64) (o/car (o/cdr v)))
+(defn cddr [(v u64)] (-> u64) (o/cdr (o/cdr v)))
+
+(defn proper-list? [(v u64)] (-> bool)
+  (let [(mut p) v] (while (o/pair? p) (set! p (o/cdr p))) (= p o/NULL)))
+
+(defn length-of [(form u64) (v u64)] (-> i64)
+  (unless (proper-list? v) (fail "expected a list" form))
+  (d/list-length v))
+
+(defn nth [(v u64) (i i64)] (-> u64)
+  (let [(mut p) v] (for _ (range 0 i) (set! p (o/cdr p))) (o/car p)))
+
+(defn identifier? [(v u64)] (-> bool) (or (o/symbol? v) (o/alias? v)))
+
+;;; The symbol under any aliases.
+(defn root-name [(v u64)] (-> u64)
+  (let [(mut x) v] (while (o/alias? x) (set! x (o/alias-name x))) x))
+
+;;; The datum with every alias replaced by its symbol: what `quote` gives.
+(defn strip [(x (ptr Expander)) (v u64)] (-> u64)
+  (cond (o/alias? v) (root-name v)
+        (o/pair? v) (let [a (strip x (o/car v)) dd (strip x (o/cdr v))]
+                      (if (and (= a (o/car v)) (= dd (o/cdr v))) v (h/immortal-pair! (ctx x) a dd)))
+        (and (o/vector? v) (has-alias? v))
+          (let [out (h/immortal-object! (ctx x) o/KIND-VECTOR (o/vector-length v) o/FLAG-IMMUTABLE)]
+            (for i (range 0 (o/vector-length v)) (o/vector-set! out i (strip x (o/vector-ref v i))))
+            out)
+        :else v))
+
+(defn has-alias? [(v u64)] (-> bool)
+  (cond (o/alias? v) true
+        (o/pair? v) (or (has-alias? (o/car v)) (has-alias? (o/cdr v)))
+        (o/vector? v) (block :any (for i (range 0 (o/vector-length v)) (when (has-alias? (o/vector-ref v i)) (return-from :any true))) false)
+        :else false))
+
+(defn sym! [(x (ptr Expander)) (name (slice u8))] (-> u64) (d/intern! (ctx x) name))
+
+(defn gensym! [(x (ptr Expander)) (base (slice u8))] (-> u64)
+  (set! (.gensyms x) (+ (.gensyms x) 1))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (str/format! (mut sb) "{}.{}" base (.gensyms x))
+    (d/uninterned! (ctx x) (finish! (mut sb)))))
+
+;;; ---- bindings ----
+
+;;; What `id` means in frame `f`.
+(defn resolve [(x (ptr Expander)) (id u64) (f i64)] (-> a/Binding)
+  (let [w (world x)]
+    (block :found
+      (let [(mut fr) f]
+        (while (>= fr 0)
+          (match (a/own-binding w fr id)
+            (Some [b] (return-from :found b))
+            (None [] (do)))
+          (set! fr (.parent (a/frame w fr)))))
+      (if (o/alias? id)
+          (resolve x (o/alias-name id) (o/fixnum-value (o/alias-env id)))
+          (let [g (a/top-globals w f)]
+            (match (a/lookup-global w g id)
+              (Some [b] b)
+              (None [] (let [b (a/Binding :kind a/B-GLOBAL :a g :value (new-cell! x id))]
+                         (a/bind-global! w g id b)
+                         b))))))))
+
+(defn new-cell! [(x (ptr Expander)) (name u64)] (-> u64)
+  (let [c (h/immortal-object! (ctx x) o/KIND-CELL 0 0)]
+    (o/set-cell-value! c o/UNDEFINED)
+    (o/set-cell-name! c name)
+    (push! (mut (.cells (ctx x))) c)
+    c))
+
+(defn special? [(x (ptr Expander)) (id u64) (f i64) (which i64)] (-> bool)
+  (and (identifier? id)
+       (let [b (resolve x id f)] (and (= (.kind b) a/B-SPECIAL) (= (.a b) which)))))
+
+;;; The special form a form's head names, or -1.
+(defn head-special [(x (ptr Expander)) (form u64) (f i64)] (-> i64)
+  (if (and (o/pair? form) (identifier? (o/car form)))
+      (let [b (resolve x (o/car form) f)] (if (= (.kind b) a/B-SPECIAL) (.a b) -1))
+      -1))
+
+(defn head-macro [(x (ptr Expander)) (form u64) (f i64)] (-> i64)
+  (if (and (o/pair? form) (identifier? (o/car form)))
+      (let [b (resolve x (o/car form) f)] (if (= (.kind b) a/B-MACRO) (.a b) -1))
+      -1))
+
+;;; One step of a macro use's expansion.
+(defn expand-macro [(x (ptr Expander)) (m i64) (form u64) (f i64)] (-> u64)
+  (sr/expand (ctx x) (elem (mut (.macros x)) m) form f (fn-of-resolve x)))
+
+(defn fn-of-resolve [(x (ptr Expander))] (-> sr/Resolver)
+  (sr/Resolver :env (primitive/cast (ptr i8) x) :same (fnptr-of same-binding?)))
+
+;;; Whether identifier `a` in frame `fa` means what `b` does in frame `fb`.
+(defn same-binding? :cc (cc/C) [(env (ptr i8)) (a u64) (fa i64) (b u64) (fb i64)] (-> bool)
+  (let [x (primitive/cast (ptr Expander) env)
+        ba (resolve x a fa)
+        bb (resolve x b fb)]
+    (and (= (.kind ba) (.kind bb)) (= (.a ba) (.a bb)) (= (.value ba) (.value bb)))))
+
+;;; ---- the tree ----
+
+(defn node! [(x (ptr Expander)) (kind i64) (a i64) (b i64) (c i64) (value u64)] (-> i64)
+  (a/add-node! (world x) (a/simple kind a b c value)))
+
+(defn const-node [(x (ptr Expander)) (v u64)] (-> i64) (a/const! (world x) v))
+
+(defn seq-node [(x (ptr Expander)) (xs (slice i64))] (-> i64)
+  (if (= (len xs) 1) (get xs 0) (a/with-kids! (world x) a/N-SEQ 0 0 xs)))
+
+(defn call-node [(x (ptr Expander)) (f i64) (args (slice i64))] (-> i64)
+  (a/with-kids! (world x) a/N-CALL f 0 args))
+
+(defn prim-node [(x (ptr Expander)) (name (slice u8)) (args (slice i64))] (-> i64)
+  (let [p (prims/lookup name)]
+    (when (< p 0) (panic "scheme: the expander wants the primitive {}, which there is not" name))
+    (a/with-kids! (world x) a/N-PRIM p 0 args)))
+
+;;; A call of the base library's `name`, whatever the program calls `name`.
+(defn base-call [(x (ptr Expander)) (name (slice u8)) (args (slice i64))] (-> i64)
+  (let [sym (sym! x name)]
+    (match (a/lookup-global (world x) (.base x) sym)
+      (Some [b] (call-node x (node! x a/N-GLOBAL 0 0 0 (.value b)) args))
+      (None [] (let [cell (new-cell! x sym)]
+                 (a/bind-global! (world x) (.base x) sym (a/Binding :kind a/B-GLOBAL :a (.base x) :value cell))
+                 (call-node x (node! x a/N-GLOBAL 0 0 0 cell) args))))))
+
+(defn local-ref [(x (ptr Expander)) (v i64)] (-> i64) (node! x a/N-LOCAL v 0 0 0))
+
+(defn if-node [(x (ptr Expander)) (c i64) (t i64) (e i64)] (-> i64) (node! x a/N-IF c t e 0))
+
+;;; A new variable of the procedure frame `f` is in, bound to no name.
+(defn temp! [(x (ptr Expander)) (f i64) (name (slice u8))] (-> i64)
+  (a/var! (world x) (sym! x name) (a/frame-lam (world x) f)))
+
+(defn let-node [(x (ptr Expander)) (kind i64) (pairs (slice i64)) (body i64)] (-> i64)
+  (a/with-kids! (world x) kind 0 body pairs))
+
+;;; ---- expressions ----
+
+(defn expand [(x (ptr Expander)) (form u64) (f i64)] (-> i64)
+  (cond
+    (identifier? form)
+      (let [b (resolve x form f)
+            k (.kind b)]
+        (cond (= k a/B-LOCAL) (local-ref x (.a b))
+              (= k a/B-GLOBAL) (node! x a/N-GLOBAL 0 0 0 (.value b))
+              (= k a/B-PRIM) (node! x a/N-GLOBAL 0 0 0 (.value b))
+              :else (fail "a keyword is not an expression" form)))
+    (o/pair? form)
+      (let [sp (head-special x form f)
+            m (head-macro x form f)]
+        (cond (>= sp 0) (special x sp form f)
+              (>= m 0) (expand x (expand-macro x m form f) f)
+              :else (application x form f)))
+    (= form o/NULL) (fail "an empty combination" form)
+    (o/vector? form) (const-node x form)
+    :else (const-node x form)))
+
+(defn application [(x (ptr Expander)) (form u64) (f i64)] (-> i64)
+  (let [n (length-of form form)
+        (mut args) (ArrayList::new [i64] (malloc-allocator))
+        head (o/car form)]
+    (for i (range 1 n) (push! (mut args) (expand x (nth form i) f)))
+    ; A call of a primitive by its own name is the primitive, when it takes that many;
+    ; one of the base library's arithmetic procedures is its primitive, folded.
+    (let [b (if (identifier? head) (resolve x head f) (a/Binding :kind -1 :a 0 :value 0))
+          prim (if (= (.kind b) a/B-PRIM) (.a b) -1)
+          op (if (= (.kind b) a/B-GLOBAL) (nary-op x (.value b)) -1)]
+      (cond (and (>= prim 0) (prims/takes? prim (- n 1))) (a/with-kids! (world x) a/N-PRIM prim 0 (slice args))
+            (and (>= op 0) (nary-inline? op (len args))) (nary x op (slice args) f)
+            :else (call-node x (expand x head f) (slice args))))))
+
+;;; The base library's n-ary procedures written as their two-argument primitives:
+;;; name, primitive, kind (0 fold from an identity, 1 a minus, 2 a comparison chain), identity.
+(def NARY [["+" "%add" "0" "0"] ["*" "%mul" "0" "1"] ["-" "%sub" "1" "0"]
+           ["<" "%lt" "2" "0"] ["<=" "%le" "2" "0"] [">" "%gt" "2" "0"] [">=" "%ge" "2" "0"] ["=" "%eq" "2" "0"]
+           ["char=?" "%char-eq" "2" "0"] ["char<?" "%char-lt" "2" "0"]])
+
+(defn nary-op [(x (ptr Expander)) (cell u64)] (-> i64)
+  (block :found
+    (for i (range 0 (len NARY))
+      (when (= (get (.nary-cells x) i) cell) (return-from :found i)))
+    -1))
+
+(defn nary-inline? [(op i64) (count i64)] (-> bool)
+  (let [kind (get (get NARY op) 2)]
+    (cond (= kind "0") true
+          (= kind "1") (>= count 1)
+          :else (>= count 2))))
+
+(defn nary [(x (ptr Expander)) (op i64) (args (slice i64)) (f i64)] (-> i64)
+  (let [row (get NARY op)
+        prim (get row 1)
+        kind (get row 2)
+        n (len args)]
+    (cond
+      (= kind "0")
+        (let [identity (const-node x (o/fixnum (if (= (get row 3) "1") 1 0)))]
+          (cond (= n 0) identity
+                (= n 1) (prim-node x prim [(get args 0) identity])
+                :else (let [(mut acc) (prim-node x prim [(get args 0) (get args 1)])]
+                        (for i (range 2 n) (set! acc (prim-node x prim [acc (get args i)])))
+                        acc)))
+      (= kind "1")
+        (if (= n 1)
+            (prim-node x prim [(const-node x (o/fixnum 0)) (get args 0)])
+            (let [(mut acc) (prim-node x prim [(get args 0) (get args 1)])]
+              (for i (range 2 n) (set! acc (prim-node x prim [acc (get args i)])))
+              acc))
+      (= n 2) (prim-node x prim [(get args 0) (get args 1)])
+      :else
+        ; A chain: each argument once, in order, then the comparisons of neighbours.
+        (let [(mut pairs) (ArrayList::new [i64] (malloc-allocator))
+              (mut temps) (ArrayList::new [i64] (malloc-allocator))]
+          (for i (range 0 n)
+            (let [t (temp! x f "cmp")]
+              (push! (mut temps) t)
+              (push! (mut pairs) t)
+              (push! (mut pairs) (get args i))))
+          (let [(mut test) (prim-node x prim [(local-ref x (get temps (- n 2))) (local-ref x (get temps (- n 1)))])
+                (mut i) (- n 3)]
+            (while (>= i 0)
+              (set! test (if-node x (prim-node x prim [(local-ref x (get temps i)) (local-ref x (get temps (+ i 1)))])
+                                  test (const-node x o/FALSE)))
+              (set! i (- i 1)))
+            (let-node x a/N-LET (slice pairs) test))))))
+
+(defn special [(x (ptr Expander)) (sp i64) (form u64) (f i64)] (-> i64)
+  (cond
+    (= sp SP-QUOTE) (do (unless (= (length-of form form) 2) (fail "quote takes one datum" form))
+                        (const-node x (strip x (cadr form))))
+    (= sp SP-QUASIQUOTE) (do (unless (= (length-of form form) 2) (fail "quasiquote takes one template" form))
+                             (quasi x (cadr form) 1 f))
+    (= sp SP-LAMBDA)
+      (do (when (< (length-of form form) 3) (fail "lambda needs parameters and a body" form))
+          (lambda-node x (cadr form) (cddr form) f (sym! x "lambda")))
+    (= sp SP-NAMED-LAMBDA)
+      (lambda-node x (cdr (cadr form)) (cddr form) f (root-name (car (cadr form))))
+    (= sp SP-CASE-LAMBDA) (case-lambda-node x (cdr form) f)
+    (= sp SP-IF)
+      (let [n (length-of form form)]
+        (unless (or (= n 3) (= n 4)) (fail "if takes a test and one or two branches" form))
+        (if-node x (expand x (nth form 1) f) (expand x (nth form 2) f)
+                 (if (= n 4) (expand x (nth form 3) f) (const-node x o/UNSPECIFIED))))
+    (= sp SP-SET)
+      (do (unless (= (length-of form form) 3) (fail "set! takes a name and a value" form))
+          (let [id (cadr form)]
+            (unless (identifier? id) (fail "set! of something that is not a name" form))
+            (let [b (resolve x id f)
+                  value (expand x (nth form 2) f)]
+              (cond (= (.kind b) a/B-LOCAL)
+                      (do (set! (.mutated (a/var (world x) (.a b))) true) (node! x a/N-SET-LOCAL (.a b) value 0 0))
+                    (= (.kind b) a/B-GLOBAL) (node! x a/N-SET-GLOBAL 0 value 0 (.value b))
+                    :else (fail "set! of a name that is not a variable" form)))))
+    (= sp SP-DEFINE)
+      ; Only a top-level definition gets here: a body's are found by expand-body.
+      (let [def (definition x form f)]
+        (node! x a/N-DEFINE 0 (.value def) 0 (global-cell! x (.id def) f)))
+    (= sp SP-BEGIN)
+      (let [n (length-of form form)
+            (mut xs) (ArrayList::new [i64] (malloc-allocator))]
+        (if (= n 1)
+            (const-node x o/UNSPECIFIED)
+            (do (for i (range 1 n) (push! (mut xs) (expand x (nth form i) f)))
+                (seq-node x (slice xs)))))
+    (or (= sp SP-LET) (= sp SP-LET*) (= sp SP-LETREC) (= sp SP-LETREC*)) (let-form x sp form f)
+    (= sp SP-AND) (and-form x (cdr form) f)
+    (= sp SP-OR) (or-form x (cdr form) f)
+    (or (= sp SP-WHEN) (= sp SP-UNLESS))
+      (do (when (< (length-of form form) 2) (fail "when and unless need a test" form))
+          (let [test (expand x (cadr form) f)
+                body (if (= (length-of form form) 2) (const-node x o/UNSPECIFIED) (body-seq x (cddr form) f))
+                none (const-node x o/UNSPECIFIED)]
+            (if (= sp SP-WHEN) (if-node x test body none) (if-node x test none body))))
+    (= sp SP-COND) (cond-form x (cdr form) f form)
+    (= sp SP-CASE) (case-form x form f)
+    (= sp SP-DO) (do-form x form f)
+    (= sp SP-DEFINE-SYNTAX)
+      (do (unless (= (length-of form form) 3) (fail "define-syntax takes a name and a transformer" form))
+          (let [m (macro! x (nth form 2) f)
+                g (a/top-globals (world x) f)]
+            (a/bind-global! (world x) g (root-name (cadr form)) (a/Binding :kind a/B-MACRO :a m :value 0))
+            (const-node x o/UNSPECIFIED)))
+    (or (= sp SP-LET-SYNTAX) (= sp SP-LETREC-SYNTAX))
+      (let [inner (a/frame! (world x) f -1 (a/frame-lam (world x) f))
+            bindings (cadr form)
+            env (if (= sp SP-LETREC-SYNTAX) inner f)]
+        (for i (range 0 (length-of form bindings))
+          (let [b (nth bindings i)]
+            (a/bind! (world x) inner (car b) (a/Binding :kind a/B-MACRO :a (macro! x (cadr b) env) :value 0))))
+        (body-seq x (cddr form) inner))
+    (= sp SP-PRIM)
+      (let [name (d/symbol-text (root-name (cadr form)))
+            n (length-of form form)
+            (mut args) (ArrayList::new [i64] (malloc-allocator))]
+        (for i (range 2 n) (push! (mut args) (expand x (nth form i) f)))
+        (prim-node x name (slice args)))
+    (= sp SP-INCLUDE) (include-form x form f false)
+    (= sp SP-INCLUDE-CI) (include-form x form f true)
+    (= sp SP-COND-EXPAND) (expand x (cond-expand x form f) f)
+    (= sp SP-DEFINE-VALUES) (fail "define-values is only allowed where definitions are" form)
+    :else (fail "this keyword cannot be used here" form)))
+
+;;; The cell a top-level definition of `id` sets: its environment's own,
+;;; made if `id` was not defined there before (or was imported).
+(defn global-cell! [(x (ptr Expander)) (id u64) (f i64)] (-> u64)
+  (let [w (world x)
+        g (a/top-globals w f)
+        sym (root-name id)
+        own (match (a/lookup-global w g sym)
+              (Some [b] (if (and (= (.kind b) a/B-GLOBAL) (= (.a b) g)) (.value b) 0))
+              (None [] 0))]
+    (if (!= own 0)
+        own
+        (let [cell (new-cell! x sym)]
+          (a/bind-global! w g sym (a/Binding :kind a/B-GLOBAL :a g :value cell))
+          cell))))
+
+;;; A definition's name and its value's tree: (define id e), (define id),
+;;; (define (id . formals) body…), curried forms included.
+(defstruct Def [(id u64) (value i64)])
+
+(defn definition [(x (ptr Expander)) (form u64) (f i64)] (-> Def)
+  (when (< (length-of form form) 2) (fail "define needs a name" form))
+  (let [target (cadr form)]
+    (cond
+      (identifier? target)
+        (Def :id target :value (if (= (length-of form form) 2) (const-node x o/UNSPECIFIED) (expand x (nth form 2) f)))
+      (o/pair? target)
+        (let [(mut head) target
+              (mut body) (cddr form)]
+          ; (define ((f a) b) e) is (define (f a) (lambda (b) e)).
+          (while (o/pair? (o/car head))
+            (set! body (h/immortal-pair! (ctx x) (h/immortal-pair! (ctx x) (sym-lambda x) (h/immortal-pair! (ctx x) (o/cdr head) body)) o/NULL))
+            (set! head (o/car head)))
+          (unless (identifier? (o/car head)) (fail "a definition's name must be a name" form))
+          (Def :id (o/car head) :value (lambda-node x (o/cdr head) body f (root-name (o/car head)))))
+      :else (fail "a definition's name must be a name" form))))
+
+;;; `lambda` as the base library binds it, whatever the program binds it to.
+(defn sym-lambda [(x (ptr Expander))] (-> u64)
+  (let [al (h/immortal-object! (ctx x) o/KIND-ALIAS 0 o/FLAG-IMMUTABLE)]
+    (o/set-alias-name! al (sym! x "lambda"))
+    (o/set-alias-env! al (o/fixnum (base-frame x)))
+    al))
+
+(defn base-frame [(x (ptr Expander))] (-> i64) 0)
+
+;;; ---- procedures ----
+
+(defn lambda-node [(x (ptr Expander)) (formals u64) (body u64) (f i64) (name u64)] (-> i64)
+  (let [w (world x)
+        l (a/lam! w (a/frame-lam w f) name)]
+    (clause-of! x l formals body f)
+    (node! x a/N-LAMBDA l 0 0 0)))
+
+;;; A clause of procedure `l`: its parameters bound in a new frame, its body expanded there.
+(defn clause-of! [(x (ptr Expander)) (l i64) (formals u64) (body u64) (f i64)] (-> void)
+  (let [w (world x)
+        fl (a/frame! w f -1 l)
+        (mut params) (ArrayList::new [i64] (malloc-allocator))
+        (mut rest) -1
+        (mut p) formals]
+    (while (o/pair? p)
+      (unless (identifier? (o/car p)) (fail "a parameter must be a name" formals))
+      (let [v (a/var! w (root-name (o/car p)) l)]
+        (a/bind! w fl (o/car p) (a/Binding :kind a/B-LOCAL :a v :value 0))
+        (push! (mut params) v))
+      (set! p (o/cdr p)))
+    (unless (= p o/NULL)
+      (unless (identifier? p) (fail "a rest parameter must be a name" formals))
+      (let [v (a/var! w (root-name p) l)]
+        (a/bind! w fl p (a/Binding :kind a/B-LOCAL :a v :value 0))
+        (set! rest v)))
+    (let [c (a/clause! w l (slice params) rest -1)]
+      (a/set-body! w c (body-seq x body fl)))))
+
+(defn case-lambda-node [(x (ptr Expander)) (clauses u64) (f i64)] (-> i64)
+  (let [w (world x)
+        l (a/lam! w (a/frame-lam w f) (sym! x "case-lambda"))]
+    (let [(mut p) clauses]
+      (while (o/pair? p)
+        (let [c (o/car p)]
+          (unless (o/pair? c) (fail "a case-lambda clause is (formals body…)" c))
+          (clause-of! x l (o/car c) (o/cdr c) f))
+        (set! p (o/cdr p))))
+    (node! x a/N-LAMBDA l 0 0 0)))
+
+;;; ---- bodies ----
+
+;;; One thing a body holds: a definition (a variable and what to expand
+;;; for it) or an expression.
+(defstruct Item [(var i64) (form u64) (tree i64)])
+
+;;; A body: definitions and expressions in a frame of their own. With
+;;; definitions it is a letrec* of them, the expressions after the last one
+;;; its body; expressions before or between are run in their place.
+(defn body-seq [(x (ptr Expander)) (forms u64) (f i64)] (-> i64)
+  (let [w (world x)
+        fb (a/frame! w f -1 (a/frame-lam w f))
+        (mut queue) (ArrayList::new [u64] (malloc-allocator))
+        (mut items) (ArrayList::new [Item] (malloc-allocator))
+        (mut defines) 0]
+    (let [(mut p) forms]
+      (while (o/pair? p) (push! (mut queue) (o/car p)) (set! p (o/cdr p))))
+    (when (= (len queue) 0) (fail "a body needs an expression" forms))
+    ; Find the definitions, expanding macro uses until each form is known for what it is.
+    (let [(mut i) 0]
+      (while (< i (len queue))
+        (let [form (get queue i)
+              sp (head-special x form fb)
+              m (head-macro x form fb)]
+          (cond
+            (>= m 0) (set! (mut queue) i (expand-macro x m form fb))
+            (= sp SP-BEGIN)
+              (let [(mut rest) (ArrayList::new [u64] (malloc-allocator))]
+                (let [(mut q) (o/cdr form)] (while (o/pair? q) (push! (mut rest) (o/car q)) (set! q (o/cdr q))))
+                (for j (range (+ i 1) (len queue)) (push! (mut rest) (get queue j)))
+                (while (> (len queue) i) (pop! (mut queue)))
+                (for r rest (push! (mut queue) r)))
+            (= sp SP-DEFINE)
+              (let [target (cadr form)
+                    id (let [(mut t) target] (while (o/pair? t) (set! t (o/car t))) t)
+                    v (a/var! w (root-name id) (a/frame-lam w fb))]
+                (a/bind! w fb id (a/Binding :kind a/B-LOCAL :a v :value 0))
+                (push! (mut items) (Item :var v :form form :tree -1))
+                (set! defines (+ defines 1))
+                (set! i (+ i 1)))
+            (= sp SP-DEFINE-SYNTAX)
+              (do (a/bind! w fb (cadr form) (a/Binding :kind a/B-MACRO :a (macro! x (nth form 2) fb) :value 0))
+                  (set! i (+ i 1)))
+            (= sp SP-DEFINE-VALUES) (do (define-values-items! x form fb (mut items)) (set! defines (+ defines 1)) (set! i (+ i 1)))
+            (= sp SP-DEFINE-RECORD-TYPE)
+              (let [expanded (record-type-form x form fb)]
+                (set! (mut queue) i expanded))
+            :else (do (push! (mut items) (Item :var -1 :form form :tree -1)) (set! i (+ i 1)))))))
+    ; Expand them all, the definitions' names now bound.
+    (for i (range 0 (len items))
+      (let [it (get items i)]
+        (when (< (.tree it) 0)
+          (set! (.tree (elem (mut items) i))
+                (if (>= (.var it) 0)
+                    (.value (definition x (.form it) fb))
+                    (expand x (.form it) fb))))))
+    (if (= defines 0)
+        (let [(mut xs) (ArrayList::new [i64] (malloc-allocator))]
+          (for it items (push! (mut xs) (.tree it)))
+          (seq-node x (slice xs)))
+        (let [(mut last) -1]
+          (for i (range 0 (len items)) (when (>= (.var (get items i)) 0) (set! last i)))
+          (when (= last (- (len items) 1)) (fail "a body needs an expression after its definitions" forms))
+          (let [(mut pairs) (ArrayList::new [i64] (malloc-allocator))
+                (mut tail) (ArrayList::new [i64] (malloc-allocator))]
+            (for i (range 0 (len items))
+              (let [it (get items i)]
+                (if (<= i last)
+                    (do (push! (mut pairs) (if (>= (.var it) 0) (.var it) (temp! x fb "body")))
+                        (push! (mut pairs) (.tree it)))
+                    (push! (mut tail) (.tree it)))))
+            (let-node x a/N-LETREC (slice pairs) (seq-node x (slice tail))))))))
+
+(defn define-values-items! [(x (ptr Expander)) (form u64) (fb i64) (items (mut (ArrayList Item)))] (-> void)
+  (fail "define-values is not implemented yet" form))
+
+(defn record-type-form [(x (ptr Expander)) (form u64) (fb i64)] (-> u64)
+  (fail "define-record-type is not implemented yet" form))
+
+;;; ---- let and friends ----
+
+(defn let-form [(x (ptr Expander)) (sp i64) (form u64) (f i64)] (-> i64)
+  (when (< (length-of form form) 3) (fail "a let needs bindings and a body" form))
+  (let [w (world x)
+        second (cadr form)]
+    (if (and (= sp SP-LET) (identifier? second))
+        (named-let x form f)
+        (let [bindings second
+              n (length-of form bindings)]
+          (cond
+            (and (= sp SP-LET*) (> n 1))
+              ; (let* (b1 b2 …) body) is (let (b1) (let* (b2 …) body)).
+              (let [inner (h/immortal-pair! (ctx x) (car form)
+                                            (h/immortal-pair! (ctx x) (cdr bindings) (cddr form)))
+                    one (h/immortal-pair! (ctx x) (car bindings) o/NULL)]
+                (let-of x SP-LET one (h/immortal-pair! (ctx x) inner o/NULL) f form))
+            :else (let-of x sp bindings (cddr form) f form))))))
+
+(defn let-of [(x (ptr Expander)) (sp i64) (bindings u64) (body u64) (f i64) (form u64)] (-> i64)
+  (let [w (world x)
+        fl (a/frame! w f -1 (a/frame-lam w f))
+        rec (or (= sp SP-LETREC) (= sp SP-LETREC*))
+        n (length-of form bindings)
+        (mut pairs) (ArrayList::new [i64] (malloc-allocator))
+        (mut vars) (ArrayList::new [i64] (malloc-allocator))]
+    (for i (range 0 n)
+      (let [b (nth bindings i)]
+        (unless (and (o/pair? b) (identifier? (car b))
+                     (or (= (cdr b) o/NULL) (and (o/pair? (cdr b)) (= (cddr b) o/NULL))))
+          (fail "a binding is (name value)" form))
+        (push! (mut vars) (a/var! w (root-name (car b)) (a/frame-lam w f)))))
+    (when rec
+      (for i (range 0 n) (a/bind! w fl (car (nth bindings i)) (a/Binding :kind a/B-LOCAL :a (get vars i) :value 0))))
+    (for i (range 0 n)
+      (let [b (nth bindings i)]
+        (push! (mut pairs) (get vars i))
+        (push! (mut pairs) (if (= (cdr b) o/NULL) (const-node x o/UNSPECIFIED) (expand x (cadr b) (if rec fl f))))))
+    (unless rec
+      (for i (range 0 n) (a/bind! w fl (car (nth bindings i)) (a/Binding :kind a/B-LOCAL :a (get vars i) :value 0))))
+    (let-node x (if rec a/N-LETREC a/N-LET) (slice pairs) (body-seq x body fl))))
+
+;;; (let name ((v e) …) body) is ((letrec ((name (lambda (v …) body))) name) e …).
+(defn named-let [(x (ptr Expander)) (form u64) (f i64)] (-> i64)
+  (let [w (world x)
+        name (cadr form)
+        bindings (nth form 2)
+        n (length-of form bindings)
+        (mut formals) o/NULL
+        (mut inits) (ArrayList::new [i64] (malloc-allocator))]
+    (let [(mut i) (- n 1)]
+      (while (>= i 0)
+        (set! formals (h/immortal-pair! (ctx x) (car (nth bindings i)) formals))
+        (set! i (- i 1))))
+    (for i (range 0 n) (push! (mut inits) (expand x (cadr (nth bindings i)) f)))
+    (let [fl (a/frame! w f -1 (a/frame-lam w f))
+          v (a/var! w (root-name name) (a/frame-lam w f))]
+      (a/bind! w fl name (a/Binding :kind a/B-LOCAL :a v :value 0))
+      (let [proc (lambda-node x formals (cdr (cddr form)) fl (root-name name))]
+        (let-node x a/N-LETREC [v proc] (call-node x (local-ref x v) (slice inits)))))))
+
+(defn and-form [(x (ptr Expander)) (forms u64) (f i64)] (-> i64)
+  (cond (= forms o/NULL) (const-node x o/TRUE)
+        (= (cdr forms) o/NULL) (expand x (car forms) f)
+        :else (if-node x (expand x (car forms) f) (and-form x (cdr forms) f) (const-node x o/FALSE))))
+
+(defn or-form [(x (ptr Expander)) (forms u64) (f i64)] (-> i64)
+  (cond (= forms o/NULL) (const-node x o/FALSE)
+        (= (cdr forms) o/NULL) (expand x (car forms) f)
+        :else (let [t (temp! x f "or")]
+                (let-node x a/N-LET [t (expand x (car forms) f)]
+                          (if-node x (local-ref x t) (local-ref x t) (or-form x (cdr forms) f))))))
+
+(defn cond-form [(x (ptr Expander)) (clauses u64) (f i64) (form u64)] (-> i64)
+  (if (= clauses o/NULL)
+      (const-node x o/UNSPECIFIED)
+      (let [c (car clauses)]
+        (unless (and (o/pair? c) (proper-list? c)) (fail "a cond clause is (test body…)" form))
+        (cond
+          (special? x (car c) f SP-ELSE)
+            (do (unless (= (cdr clauses) o/NULL) (fail "else must be the last cond clause" form))
+                (body-forms x (cdr c) f))
+          (= (cdr c) o/NULL)
+            (let [t (temp! x f "cond")]
+              (let-node x a/N-LET [t (expand x (car c) f)]
+                        (if-node x (local-ref x t) (local-ref x t) (cond-form x (cdr clauses) f form))))
+          (special? x (cadr c) f SP-ARROW)
+            (let [t (temp! x f "cond")]
+              (let-node x a/N-LET [t (expand x (car c) f)]
+                        (if-node x (local-ref x t)
+                                 (call-node x (expand x (nth c 2) f) [(local-ref x t)])
+                                 (cond-form x (cdr clauses) f form))))
+          :else (if-node x (expand x (car c) f) (body-forms x (cdr c) f) (cond-form x (cdr clauses) f form))))))
+
+;;; Expressions in sequence (no definitions).
+(defn body-forms [(x (ptr Expander)) (forms u64) (f i64)] (-> i64)
+  (let [(mut xs) (ArrayList::new [i64] (malloc-allocator))
+        (mut p) forms]
+    (while (o/pair? p) (push! (mut xs) (expand x (o/car p) f)) (set! p (o/cdr p)))
+    (if (= (len xs) 0) (const-node x o/UNSPECIFIED) (seq-node x (slice xs)))))
+
+(defn case-form [(x (ptr Expander)) (form u64) (f i64)] (-> i64)
+  (when (< (length-of form form) 2) (fail "case needs a key" form))
+  (let [k (temp! x f "case")]
+    (let-node x a/N-LET [k (expand x (cadr form) f)] (case-clauses x (cddr form) k f form))))
+
+(defn case-body [(x (ptr Expander)) (c u64) (k i64) (f i64)] (-> i64)
+  (if (and (o/pair? (cdr c)) (special? x (cadr c) f SP-ARROW))
+      (call-node x (expand x (nth c 2) f) [(local-ref x k)])
+      (body-forms x (cdr c) f)))
+
+(defn case-clauses [(x (ptr Expander)) (clauses u64) (k i64) (f i64) (form u64)] (-> i64)
+  (if (= clauses o/NULL)
+      (const-node x o/UNSPECIFIED)
+      (let [c (car clauses)]
+        (unless (o/pair? c) (fail "a case clause is ((datum…) body…)" form))
+        (if (special? x (car c) f SP-ELSE)
+            (case-body x c k f)
+            (let [(mut test) (const-node x o/FALSE)
+                  data (strip x (car c))
+                  n (length-of form data)
+                  (mut i) (- n 1)]
+              (while (>= i 0)
+                (set! test (if-node x (prim-node x "eqv?" [(local-ref x k) (const-node x (nth data i))])
+                                    (const-node x o/TRUE) test))
+                (set! i (- i 1)))
+              (if-node x test (case-body x c k f) (case-clauses x (cdr clauses) k f form)))))))
+
+;;; (do ((v init step) …) (test result …) body …) as a named-let loop.
+(defn do-form [(x (ptr Expander)) (form u64) (f i64)] (-> i64)
+  (when (< (length-of form form) 3) (fail "do needs bindings and a test" form))
+  (let [w (world x)
+        specs (cadr form)
+        n (length-of form specs)
+        exit (nth form 2)
+        (mut inits) (ArrayList::new [i64] (malloc-allocator))
+        l (a/lam! w (a/frame-lam w f) (sym! x "do"))
+        loop-var (a/var! w (sym! x "do-loop") (a/frame-lam w f))
+        fl (a/frame! w f -1 l)
+        (mut params) (ArrayList::new [i64] (malloc-allocator))]
+    (for i (range 0 n) (push! (mut inits) (expand x (cadr (nth specs i)) f)))
+    (for i (range 0 n)
+      (let [v (a/var! w (root-name (car (nth specs i))) l)]
+        (a/bind! w fl (car (nth specs i)) (a/Binding :kind a/B-LOCAL :a v :value 0))
+        (push! (mut params) v)))
+    (let [c (a/clause! w l (slice params) -1 -1)
+          (mut steps) (ArrayList::new [i64] (malloc-allocator))]
+      (for i (range 0 n)
+        (let [spec (nth specs i)]
+          (push! (mut steps) (if (o/pair? (cddr spec)) (expand x (nth spec 2) fl) (local-ref x (get params i))))))
+      (let [again (call-node x (local-ref x loop-var) (slice steps))
+            body (if (= (cdr (cddr form)) o/NULL)
+                     again
+                     (seq-node x [(body-forms x (cdr (cddr form)) fl) again]))
+            done (if (= (cdr exit) o/NULL) (const-node x o/UNSPECIFIED) (body-forms x (cdr exit) fl))]
+        (a/set-body! w c (if-node x (expand x (car exit) fl) done body))
+        (let-node x a/N-LETREC [loop-var (node! x a/N-LAMBDA l 0 0 0)]
+                  (call-node x (local-ref x loop-var) (slice inits)))))))
+
+;;; ---- quasiquote ----
+
+(defn quasi [(x (ptr Expander)) (t u64) (depth i64) (f i64)] (-> i64)
+  (cond
+    (and (o/pair? t) (special? x (car t) f SP-UNQUOTE))
+      (if (= depth 1)
+          (expand x (cadr t) f)
+          (list-node x [(const-node x (sym! x "unquote")) (quasi x (cadr t) (- depth 1) f)]))
+    (and (o/pair? t) (special? x (car t) f SP-QUASIQUOTE))
+      (list-node x [(const-node x (sym! x "quasiquote")) (quasi x (cadr t) (+ depth 1) f)])
+    (o/pair? t)
+      (let [head (car t)]
+        (if (and (o/pair? head) (special? x (car head) f SP-UNQUOTE-SPLICING))
+            (let [rest (quasi x (cdr t) depth f)]
+              (if (= depth 1)
+                  (base-call x "append" [(expand x (cadr head) f) rest])
+                  (prim-node x "cons" [(list-node x [(const-node x (sym! x "unquote-splicing")) (quasi x (cadr head) (- depth 1) f)]) rest])))
+            (prim-node x "cons" [(quasi x head depth f) (quasi x (cdr t) depth f)])))
+    (o/vector? t)
+      (let [(mut l) o/NULL (mut i) (- (o/vector-length t) 1)]
+        (while (>= i 0) (set! l (h/immortal-pair! (ctx x) (o/vector-ref t i) l)) (set! i (- i 1)))
+        (base-call x "list->vector" [(quasi x l depth f)]))
+    :else (const-node x (strip x t))))
+
+(defn list-node [(x (ptr Expander)) (xs (slice i64))] (-> i64)
+  (let [(mut l) (const-node x o/NULL) (mut i) (- (len xs) 1)]
+    (while (>= i 0) (set! l (prim-node x "cons" [(get xs i) l])) (set! i (- i 1)))
+    l))
+
+;;; ---- macros, include, cond-expand ----
+
+(defn macro! [(x (ptr Expander)) (spec u64) (f i64)] (-> i64)
+  (unless (and (o/pair? spec) (special? x (car spec) f SP-SYNTAX-RULES))
+    (fail "a macro is made by syntax-rules" spec))
+  (push! (mut (.macros x)) (sr/parse (ctx x) spec f (fn-of-resolve x) (fnptr-of ellipsis?) (fnptr-of underscore?)))
+  (- (len (.macros x)) 1))
+
+(defn ellipsis? :cc (cc/C) [(env (ptr i8)) (id u64) (f i64)] (-> bool)
+  (special? (primitive/cast (ptr Expander) env) id f SP-ELLIPSIS))
+
+(defn underscore? :cc (cc/C) [(env (ptr i8)) (id u64) (f i64)] (-> bool)
+  (special? (primitive/cast (ptr Expander) env) id f SP-UNDERSCORE))
+
+(defn include-form [(x (ptr Expander)) (form u64) (f i64) (fold bool)] (-> i64)
+  (fail "include is not implemented yet" form))
+
+(defn cond-expand [(x (ptr Expander)) (form u64) (f i64)] (-> u64)
+  (fail "cond-expand is not implemented yet" form))
+
+;;; ---- the top level ----
+
+(defn expander-new [(w (ptr a/World))] (-> (ptr Expander))
+  (let [al (malloc-allocator)
+        x (alloc/box! al Expander (Expander :w w :base -1 :macros (ArrayList::new [sr/Macro] al) :gensyms 0
+                                            :features (ArrayList::new [(slice u8)] al)
+                                            :include-dirs (ArrayList::new [(slice u8)] al)
+                                            :nary-cells (ArrayList::new [u64] al)))
+        base (a/globals! w "base")]
+    (set! (.base x) base)
+    ; Frame 0: the base library's top; base-frame names it.
+    (a/frame! w -1 base -1)
+    (for i (range 0 (len SPECIAL-NAMES))
+      (a/bind-global! w base (sym! x (get SPECIAL-NAMES i)) (a/Binding :kind a/B-SPECIAL :a i :value 0)))
+    (for p (range 0 prims/COUNT)
+      (when (prims/public? p)
+        (let [name (prims/name p)
+              sym (sym! x name)]
+          (a/bind-global! w base sym (a/Binding :kind a/B-PRIM :a p :value (new-cell! x sym))))))
+    (for row NARY
+      (let [sym (sym! x (get row 0))
+            cell (new-cell! x sym)]
+        (a/bind-global! w base sym (a/Binding :kind a/B-GLOBAL :a base :value cell))
+        (push! (mut (.nary-cells x)) cell)))
+    x))
+
+;;; A top-level form of the environment `globals`, as the body of procedure `lam`.
+(defn expand-top [(x (ptr Expander)) (form u64) (globals i64) (lam i64)] (-> i64)
+  (let [f (a/frame! (world x) -1 globals lam)]
+    (if (= (head-special x form f) SP-BEGIN)
+        (body-forms x (cdr form) f)
+        (expand x form f))))

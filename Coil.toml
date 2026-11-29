@@ -7,6 +7,12 @@ declarative = { path = "../coil/src/declarative" }
 
 [readers]
 ".objects" = "slang.readers"
+".prims" = "slang.readers"
+".primcode" = "slang.readers"
+".scm" = "slang.readers"
 
 [modules]
 "scheme.objects" = "src/scheme/scheme.objects"
+"scheme.prims" = "src/scheme/scheme.prims"
+"scheme.prim-code" = "src/scheme/scheme.primcode"
+"scheme.prelude" = "src/scheme/prelude.scm"

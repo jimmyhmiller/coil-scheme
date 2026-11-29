@@ -4,6 +4,9 @@
 (import "coil.primitive" :as primitive)
 (import "lang.text" :as t)
 (import "slang.objects" :as objects)
+(import "slang.prims" :as prims)
+(import "coil.str" :as str)
+(import "coil.alloc" :use [malloc-allocator])
 
 (reader-provider "slang.readers" read-any)
 
@@ -14,4 +17,19 @@
   (let [path (t/path-of context)
         src (t/source-of context)]
     (cond (t/ends-with path ".objects") (objects/module-text src path)
+          (or (t/ends-with path ".prims") (t/ends-with path ".primcode")) (prims/module-text src path)
+          (t/ends-with path ".scm") (scheme-text src)
           :else (t/fail-at path 1 1 "no language reads a file with this extension"))))
+
+;;; A Scheme file as its text, for the program to read when it starts.
+(defn scheme-text [(src (slice u8))] (-> (slice u8))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (push-str! (mut sb) "(def SOURCE \"")
+    (for c src
+      (cond (= c #\") (push-str! (mut sb) "\\\"")
+            (= c #\\) (push-str! (mut sb) "\\\\")
+            (= c #\newline) (push-str! (mut sb) "\\n")
+            (= c #\tab) (push-str! (mut sb) "\\t")
+            :else (push! (mut sb) c)))
+    (push-str! (mut sb) "\")")
+    (finish! (mut sb))))

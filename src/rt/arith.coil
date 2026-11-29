@@ -1,0 +1,106 @@
+;;; Arithmetic on any numbers: what the primitives' slow paths do. A result
+;;; is a number, or ERROR with the condition in `(.pending ctx)`.
+;;;
+;;; Numbers are fixnums and flonums. Bignums and rationals come in the
+;;; numeric tower's phase; until then an integer that outgrows a fixnum stops
+;;; the program with a message saying so.
+(module scheme.arith)
+(import "coil.primitive" :as primitive)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "scheme.data" :as d)
+(import "scheme.errors" :as err)
+
+(const ADD 0)
+(const SUB 1)
+(const MUL 2)
+(const DIV 3)
+
+(defn number? [(v u64)] (-> bool)
+  (or (o/fixnum? v) (o/flonum? v) (o/bignum? v) (o/ratnum? v)))
+
+(defn real-value [(v u64)] (-> f64)
+  (if (o/fixnum? v) (cast f64 (o/fixnum-value v)) (d/flonum-value v)))
+
+(defn bignums-missing [(what (slice u8))] (-> never)
+  (panic "scheme: {} needs a bignum, and bignums are not implemented yet" what))
+
+(defn integer-result [(ctx (ptr h/Ctx)) (n i64) (overflowed bool)] (-> u64)
+  (if (or overflowed (not (o/fits-fixnum? n))) (bignums-missing "an integer result") (o/fixnum n)))
+
+(defn not-number [(ctx (ptr h/Ctx)) (who (slice u8)) (a u64) (b u64)] (-> u64)
+  (err/raise! ctx (if (number? a) (err/message-irritant ctx who "is not a number" b)
+                      (err/message-irritant ctx who "is not a number" a))))
+
+(defn binary [(ctx (ptr h/Ctx)) (op i64) (who (slice u8)) (a u64) (b u64)] (-> u64)
+  (cond
+    (not (and (number? a) (number? b))) (not-number ctx who a b)
+    (and (o/fixnum? a) (o/fixnum? b))
+      (let [x (o/fixnum-value a) y (o/fixnum-value b)]
+        (cond (= op ADD) (integer-result ctx (primitive/iadd x y) false)
+              (= op SUB) (integer-result ctx (primitive/isub x y) false)
+              (= op MUL) (integer-result ctx (primitive/imul x y) (primitive/imul-overflow? x y))
+              :else (if (= y 0)
+                        (err/raise! ctx (err/message ctx "/: division by zero"))
+                        (if (= (% x y) 0)
+                            (integer-result ctx (/ x y) false)
+                            (panic "scheme: / of {} by {} needs a rational, and rationals are not implemented yet" x y)))))
+    (or (o/bignum? a) (o/bignum? b) (o/ratnum? a) (o/ratnum? b)) (bignums-missing who)
+    :else
+      (let [x (real-value a) y (real-value b)]
+        (d/flonum! ctx false (cond (= op ADD) (+ x y) (= op SUB) (- x y) (= op MUL) (* x y) :else (/ x y))))))
+
+;;; -1, 0 or 1 as a compares with b; a and b numbers.
+(defn compare [(a u64) (b u64)] (-> i64)
+  (if (and (o/fixnum? a) (o/fixnum? b))
+      (let [x (o/fixnum-value a) y (o/fixnum-value b)] (cond (< x y) -1 (> x y) 1 :else 0))
+      (let [x (real-value a) y (real-value b)] (cond (< x y) -1 (> x y) 1 :else 0))))
+
+(defn nan? [(v u64)] (-> bool) (and (o/flonum? v) (let [x (d/flonum-value v)] (!= x x))))
+
+;;; A comparison: 0 <, 1 <=, 2 >, 3 >=, 4 =.
+(defn compares [(ctx (ptr h/Ctx)) (which i64) (who (slice u8)) (a u64) (b u64)] (-> u64)
+  (cond
+    (not (and (number? a) (number? b))) (not-number ctx who a b)
+    (or (o/bignum? a) (o/bignum? b) (o/ratnum? a) (o/ratnum? b)) (bignums-missing who)
+    (or (nan? a) (nan? b)) o/FALSE
+    :else
+      (let [c (compare a b)
+            r (cond (= which 0) (< c 0) (= which 1) (<= c 0) (= which 2) (> c 0) (= which 3) (>= c 0) :else (= c 0))]
+        (if r o/TRUE o/FALSE))))
+
+(defn integer? [(v u64)] (-> bool)
+  (or (o/fixnum? v) (o/bignum? v)
+      (and (o/flonum? v) (let [x (d/flonum-value v)] (and (= x x) (!= x (/ 1.0 0.0)) (!= x (/ -1.0 0.0)) (= x (cast f64 (cast i64 x))))))))
+
+;;; quotient, remainder, modulo: 0, 1, 2.
+(defn division [(ctx (ptr h/Ctx)) (which i64) (who (slice u8)) (a u64) (b u64)] (-> u64)
+  (cond
+    (not (and (integer? a) (integer? b))) (err/raise! ctx (err/message-irritant ctx who "needs integers" (if (integer? a) b a)))
+    (and (o/fixnum? b) (= (o/fixnum-value b) 0)) (err/raise! ctx (err/message ctx (err/cat who ": division by zero")))
+    (and (o/fixnum? a) (o/fixnum? b))
+      (let [x (o/fixnum-value a) y (o/fixnum-value b)]
+        (cond (= which 0) (integer-result ctx (/ x y) false)
+              (= which 1) (o/fixnum (% x y))
+              :else (let [r (% x y)] (o/fixnum (if (and (!= r 0) (!= (< r 0) (< y 0))) (+ r y) r)))))
+    (or (o/bignum? a) (o/bignum? b)) (bignums-missing who)
+    :else
+      (let [x (d/flonum-value (if (o/flonum? a) a (d/flonum! ctx false (real-value a))))
+            y (real-value b)
+            q (cast f64 (cast i64 (/ x y)))
+            r (- x (* q y))]
+        (d/flonum! ctx false (cond (= which 0) q
+                                   (= which 1) r
+                                   :else (if (and (!= r 0.0) (!= (< r 0.0) (< y 0.0))) (+ r y) r))))))
+
+(defn sign [(ctx (ptr h/Ctx)) (who (slice u8)) (v u64)] (-> i64)
+  (cond (o/fixnum? v) (let [n (o/fixnum-value v)] (cond (< n 0) -1 (> n 0) 1 :else 0))
+        (o/flonum? v) (let [x (d/flonum-value v)] (cond (< x 0.0) -1 (> x 0.0) 1 :else 0))
+        (o/bignum? v) (bignums-missing who)
+        :else 2))
+
+;;; eqv? on numbers: the same exactness and the same value.
+(defn eqv-numbers? [(a u64) (b u64)] (-> bool)
+  (cond (and (o/flonum? a) (o/flonum? b)) (= (o/flonum-bits a) (o/flonum-bits b))
+        (or (o/bignum? a) (o/ratnum? a)) (bignums-missing "eqv?")
+        :else false))

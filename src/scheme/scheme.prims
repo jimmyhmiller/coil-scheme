@@ -1,0 +1,137 @@
+# The primitives the compiler writes inline. Each case's guards are tried in
+# order; what no case covers goes to the slow path, a routine of
+# scheme.runtime, which also raises the errors. Fixnums are tagged as twice
+# the number, so most arithmetic and comparison works on them as they are.
+
+runtime scheme.runtime
+
+# ---- equivalence and types ----
+
+prim "eq?" (a b)
+  case => bool(eq(a, b))
+prim "eqv?" (a b) slow rt-eqv
+  case eq(a, b) => TRUE
+  case bor(fixnum?(a), fixnum?(b)) => FALSE
+prim "equal?" (a b) slow rt-equal
+  case eq(a, b) => TRUE
+prim "not" (x)
+  case => bool(eq(x, FALSE))
+prim "null?" (x)
+  case => bool(eq(x, NULL))
+prim "pair?" (x)
+  case => bool(pair?(x))
+prim "boolean?" (x)
+  case => bool(bor(eq(x, TRUE), eq(x, FALSE)))
+prim "char?" (x)
+  case => bool(char?(x))
+prim "symbol?" (x)
+  case object?(x) => bool(kind-is(x, KIND-SYMBOL))
+  case => FALSE
+prim "string?" (x)
+  case object?(x) => bool(kind-is(x, KIND-STRING))
+  case => FALSE
+prim "vector?" (x)
+  case object?(x) => bool(kind-is(x, KIND-VECTOR))
+  case => FALSE
+prim "bytevector?" (x)
+  case object?(x) => bool(kind-is(x, KIND-BYTEVECTOR))
+  case => FALSE
+prim "procedure?" (x)
+  case object?(x) => bool(kind-is(x, KIND-CLOSURE))
+  case => FALSE
+prim "number?" (x) slow rt-number?
+  case fixnum?(x) => TRUE
+  case ne(band(x, OBJECT-MASK), OBJECT-TAG) => FALSE
+prim "eof-object?" (x)
+  case => bool(eq(x, EOF))
+prim "eof-object" ()
+  case => EOF
+
+# ---- pairs ----
+
+prim "cons" (a b) slow rt-cons
+  case => alloc-pair(a, b)
+prim "car" (x) slow rt-car
+  case pair?(x) => ld(x, CAR)
+prim "cdr" (x) slow rt-cdr
+  case pair?(x) => ld(x, CDR)
+prim "set-car!" (p v) slow rt-set-car!
+  case pair?(p) in-heap?(p) => do(st!(p, CAR, v), UNSPECIFIED)
+prim "set-cdr!" (p v) slow rt-set-cdr!
+  case pair?(p) in-heap?(p) => do(st!(p, CDR, v), UNSPECIFIED)
+prim "caar" (x) slow rt-caar
+  case pair?(x) pair?(ld(x, CAR)) => ld(ld(x, CAR), CAR)
+prim "cadr" (x) slow rt-cadr
+  case pair?(x) pair?(ld(x, CDR)) => ld(ld(x, CDR), CAR)
+prim "cdar" (x) slow rt-cdar
+  case pair?(x) pair?(ld(x, CAR)) => ld(ld(x, CAR), CDR)
+prim "cddr" (x) slow rt-cddr
+  case pair?(x) pair?(ld(x, CDR)) => ld(ld(x, CDR), CDR)
+
+# ---- numbers ----
+
+prim "%add" (a b) slow rt-add
+  case both-fixnums?(a, b) => addo(a, b)
+prim "%sub" (a b) slow rt-sub
+  case both-fixnums?(a, b) => subo(a, b)
+prim "%mul" (a b) slow rt-mul
+  case both-fixnums?(a, b) => mulo(sar(a, 1), b)
+prim "%lt" (a b) slow rt-lt
+  case both-fixnums?(a, b) => bool(lt(a, b))
+prim "%le" (a b) slow rt-le
+  case both-fixnums?(a, b) => bool(le(a, b))
+prim "%gt" (a b) slow rt-gt
+  case both-fixnums?(a, b) => bool(gt(a, b))
+prim "%ge" (a b) slow rt-ge
+  case both-fixnums?(a, b) => bool(ge(a, b))
+prim "%eq" (a b) slow rt-num-eq
+  case both-fixnums?(a, b) => bool(eq(a, b))
+prim "quotient" (a b) slow rt-quotient
+  case both-fixnums?(a, b) ne(b, 0) ne(sdiv(a, b), 4611686018427387904) => shl(sdiv(a, b), 1)
+prim "remainder" (a b) slow rt-remainder
+  case both-fixnums?(a, b) ne(b, 0) => srem(a, b)
+prim "modulo" (a b) slow rt-modulo
+  case both-fixnums?(a, b) ne(b, 0) => select(band(ne(srem(a, b), 0), lt(bxor(srem(a, b), b), 0)), add(srem(a, b), b), srem(a, b))
+prim "zero?" (x) slow rt-zero?
+  case fixnum?(x) => bool(eq(x, 0))
+prim "positive?" (x) slow rt-positive?
+  case fixnum?(x) => bool(gt(x, 0))
+prim "negative?" (x) slow rt-negative?
+  case fixnum?(x) => bool(lt(x, 0))
+prim "odd?" (x) slow rt-odd?
+  case fixnum?(x) => bool(ne(band(x, 2), 0))
+prim "even?" (x) slow rt-even?
+  case fixnum?(x) => bool(eq(band(x, 2), 0))
+
+# ---- characters ----
+
+prim "char->integer" (c) slow rt-char-to-integer
+  case char?(c) => shr(c, 7)
+prim "integer->char" (n) slow rt-integer-to-char
+  case fixnum?(n) le(0, n) lt(n, 110592) => bor(shl(n, 7), CHAR-BITS)
+prim "%char-eq" (a b) slow rt-char-eq
+  case char?(a) char?(b) => bool(eq(a, b))
+prim "%char-lt" (a b) slow rt-char-lt
+  case char?(a) char?(b) => bool(lt(a, b))
+
+# ---- strings and vectors ----
+
+prim "string-length" (s) slow rt-string-length
+  case object?(s) kind-is(s, KIND-STRING) => shl(length(s), 1)
+prim "string-ref" (s i) slow rt-string-ref
+  case object?(s) kind-is(s, KIND-STRING) fixnum?(i) ult(sar(i, 1), length(s)) => bor(shl(ld32(add(s, shl(i, 1)), STRING-DATA), 8), CHAR-BITS)
+prim "vector-length" (v) slow rt-vector-length
+  case object?(v) kind-is(v, KIND-VECTOR) => shl(length(v), 1)
+prim "vector-ref" (v i) slow rt-vector-ref
+  case object?(v) kind-is(v, KIND-VECTOR) fixnum?(i) ult(sar(i, 1), length(v)) => ld(add(v, shl(i, 2)), VECTOR-DATA)
+prim "vector-set!" (v i x) slow rt-vector-set!
+  case object?(v) mutable-kind-is(v, KIND-VECTOR) fixnum?(i) ult(sar(i, 1), length(v)) => do(st!(add(v, shl(i, 2)), VECTOR-DATA, x), UNSPECIFIED)
+prim "make-vector" (n fill) slow rt-make-vector
+prim "%make-vector" (n) slow rt-make-vector1
+prim "make-string" (n c) slow rt-make-string
+
+# ---- output (until ports) ----
+
+prim "%display" (x) slow rt-display
+prim "%write" (x) slow rt-write
+prim "%newline" () slow rt-newline

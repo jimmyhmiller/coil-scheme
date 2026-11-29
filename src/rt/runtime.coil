@@ -1,0 +1,231 @@
+;;; The routines compiled code calls: each primitive's slow path, and what
+;;; procedures need (closures, boxes, rest lists, errors). Every one takes the
+;;; context first and returns a value or ERROR (scheme.errors). One that
+;;; allocates protects its arguments first: the collector may move them.
+(module scheme.runtime)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.str" :as str)
+(import "coil.alloc" :use [malloc-allocator])
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "scheme.data" :as d)
+(import "scheme.errors" :as err)
+(import "scheme.arith" :as ar)
+(import "scheme.write" :as w)
+(import "coil.os" :as os)
+(import "coil.io" :as io)
+
+(defn bool [(b bool)] (-> u64) (if b o/TRUE o/FALSE))
+
+(defn wrong [(ctx (ptr h/Ctx)) (who (slice u8)) (what (slice u8)) (v u64)] (-> u64)
+  (err/raise! ctx (err/message-irritant ctx who what v)))
+
+;;; ---- equivalence ----
+
+(defn eqv? [(a u64) (b u64)] (-> bool)
+  (cond (= a b) true
+        (and (ar/number? a) (ar/number? b)) (ar/eqv-numbers? a b)
+        :else false))
+
+(defn equal? [(a u64) (b u64)] (-> bool)
+  (cond (eqv? a b) true
+        (and (o/pair? a) (o/pair? b)) (and (equal? (o/car a) (o/car b)) (equal? (o/cdr a) (o/cdr b)))
+        (and (o/string? a) (o/string? b))
+          (and (= (o/string-length a) (o/string-length b))
+               (block :eq (for i (range 0 (o/string-length a)) (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true))
+        (and (o/vector? a) (o/vector? b))
+          (and (= (o/vector-length a) (o/vector-length b))
+               (block :eq (for i (range 0 (o/vector-length a)) (unless (equal? (o/vector-ref a i) (o/vector-ref b i)) (return-from :eq false))) true))
+        (and (o/bytevector? a) (o/bytevector? b))
+          (and (= (o/bytevector-length a) (o/bytevector-length b))
+               (block :eq (for i (range 0 (o/bytevector-length a)) (when (!= (o/bytevector-ref a i) (o/bytevector-ref b i)) (return-from :eq false))) true))
+        :else false))
+
+(defn rt-eqv :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (bool (eqv? a b)))
+(defn rt-equal :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (bool (equal? a b)))
+(defn rt-number? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (bool (ar/number? x)))
+
+;;; ---- pairs ----
+
+(defn rt-cons :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (h/cons! ctx a b))
+
+(defn not-pair [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64)] (-> u64) (wrong ctx who "not a pair" x))
+
+(defn rt-car :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (if (o/pair? x) (o/car x) (not-pair ctx "car" x)))
+(defn rt-cdr :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (if (o/pair? x) (o/cdr x) (not-pair ctx "cdr" x)))
+
+(defn path [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64) (first-car bool) (second-car bool)] (-> u64)
+  (if (and (o/pair? x) (o/pair? (if first-car (o/car x) (o/cdr x))))
+      (let [y (if first-car (o/car x) (o/cdr x))] (if second-car (o/car y) (o/cdr y)))
+      (not-pair ctx who x)))
+
+(defn rt-caar :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (path ctx "caar" x true true))
+(defn rt-cadr :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (path ctx "cadr" x false true))
+(defn rt-cdar :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (path ctx "cdar" x true false))
+(defn rt-cddr :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (path ctx "cddr" x false false))
+
+(defn rt-set-car! :cc (cc/C) [(ctx (ptr h/Ctx)) (p u64) (v u64)] (-> u64)
+  (cond (not (o/pair? p)) (not-pair ctx "set-car!" p)
+        (not (d/mutable? ctx p)) (wrong ctx "set-car!" "a literal pair cannot be changed" p)
+        :else (do (o/set-car! p v) o/UNSPECIFIED)))
+
+(defn rt-set-cdr! :cc (cc/C) [(ctx (ptr h/Ctx)) (p u64) (v u64)] (-> u64)
+  (cond (not (o/pair? p)) (not-pair ctx "set-cdr!" p)
+        (not (d/mutable? ctx p)) (wrong ctx "set-cdr!" "a literal pair cannot be changed" p)
+        :else (do (o/set-cdr! p v) o/UNSPECIFIED)))
+
+;;; ---- numbers ----
+
+(defn rt-add :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/binary ctx ar/ADD "+" a b))
+(defn rt-sub :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/binary ctx ar/SUB "-" a b))
+(defn rt-mul :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/binary ctx ar/MUL "*" a b))
+(defn rt-div :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/binary ctx ar/DIV "/" a b))
+(defn rt-lt :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/compares ctx 0 "<" a b))
+(defn rt-le :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/compares ctx 1 "<=" a b))
+(defn rt-gt :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/compares ctx 2 ">" a b))
+(defn rt-ge :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/compares ctx 3 ">=" a b))
+(defn rt-num-eq :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/compares ctx 4 "=" a b))
+(defn rt-quotient :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/division ctx 0 "quotient" a b))
+(defn rt-remainder :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/division ctx 1 "remainder" a b))
+(defn rt-modulo :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/division ctx 2 "modulo" a b))
+
+(defn signed [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64) (want i64)] (-> u64)
+  (let [s (ar/sign ctx who x)]
+    (if (= s 2) (wrong ctx who "not a number" x) (bool (= s want)))))
+
+(defn rt-zero? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (signed ctx "zero?" x 0))
+(defn rt-positive? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (signed ctx "positive?" x 1))
+(defn rt-negative? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (signed ctx "negative?" x -1))
+
+(defn parity [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64) (odd bool)] (-> u64)
+  (if (ar/integer? x)
+      (let [r (ar/division ctx 1 who x (o/fixnum 2))]
+        (if (o/header? r) r (bool (= (ar/sign ctx who r) 0) )))
+      (wrong ctx who "not an integer" x)))
+
+(defn rt-odd? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (let [r (parity ctx "odd?" x true)] (cond (o/header? r) r (= r o/TRUE) o/FALSE :else o/TRUE)))
+(defn rt-even? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (parity ctx "even?" x false))
+
+;;; ---- characters ----
+
+(defn rt-char-to-integer :cc (cc/C) [(ctx (ptr h/Ctx)) (c u64)] (-> u64) (wrong ctx "char->integer" "not a character" c))
+(defn rt-integer-to-char :cc (cc/C) [(ctx (ptr h/Ctx)) (n u64)] (-> u64)
+  (if (and (o/fixnum? n) (>= (o/fixnum-value n) 0) (<= (o/fixnum-value n) 0x10FFFF)
+           (not (and (>= (o/fixnum-value n) 0xD800) (<= (o/fixnum-value n) 0xDFFF))))
+      (o/char (o/fixnum-value n))
+      (wrong ctx "integer->char" "not a Unicode scalar value" n)))
+(defn rt-char-eq :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (wrong ctx "char=?" "not a character" (if (o/char? a) b a)))
+(defn rt-char-lt :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (wrong ctx "char<?" "not a character" (if (o/char? a) b a)))
+
+;;; ---- strings and vectors ----
+
+(defn index-ok? [(i u64) (n i64)] (-> bool)
+  (and (o/fixnum? i) (>= (o/fixnum-value i) 0) (< (o/fixnum-value i) n)))
+
+(defn rt-string-length :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64)] (-> u64) (wrong ctx "string-length" "not a string" s))
+(defn rt-string-ref :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (i u64)] (-> u64)
+  (cond (not (o/string? s)) (wrong ctx "string-ref" "not a string" s)
+        (not (index-ok? i (o/string-length s))) (wrong ctx "string-ref" "index out of range" i)
+        :else (o/char (cast i64 (o/string-ref s (o/fixnum-value i))))))
+(defn rt-vector-length :cc (cc/C) [(ctx (ptr h/Ctx)) (v u64)] (-> u64) (wrong ctx "vector-length" "not a vector" v))
+(defn rt-vector-ref :cc (cc/C) [(ctx (ptr h/Ctx)) (v u64) (i u64)] (-> u64)
+  (cond (not (o/vector? v)) (wrong ctx "vector-ref" "not a vector" v)
+        (not (index-ok? i (o/vector-length v))) (wrong ctx "vector-ref" "index out of range" i)
+        :else (o/vector-ref v (o/fixnum-value i))))
+(defn rt-vector-set! :cc (cc/C) [(ctx (ptr h/Ctx)) (v u64) (i u64) (x u64)] (-> u64)
+  (cond (not (o/vector? v)) (wrong ctx "vector-set!" "not a vector" v)
+        (not (d/mutable? ctx v)) (wrong ctx "vector-set!" "a literal vector cannot be changed" v)
+        (not (index-ok? i (o/vector-length v))) (wrong ctx "vector-set!" "index out of range" i)
+        :else (do (o/vector-set! v (o/fixnum-value i) x) o/UNSPECIFIED)))
+
+(defn length-ok? [(n u64)] (-> bool) (and (o/fixnum? n) (>= (o/fixnum-value n) 0)))
+
+(defn rt-make-vector :cc (cc/C) [(ctx (ptr h/Ctx)) (n u64) (fill u64)] (-> u64)
+  (if (length-ok? n)
+      (let [mark (h/root-mark ctx)
+            f (h/protect! ctx fill)
+            v (h/object! ctx o/KIND-VECTOR (o/fixnum-value n) 0)
+            x (h/protected ctx f)]
+        (for i (range 0 (o/fixnum-value n)) (o/vector-set! v i x))
+        (h/release! ctx mark)
+        v)
+      (wrong ctx "make-vector" "not a length" n)))
+
+(defn rt-make-vector1 :cc (cc/C) [(ctx (ptr h/Ctx)) (n u64)] (-> u64) (rt-make-vector ctx n o/FALSE))
+
+(defn rt-make-string :cc (cc/C) [(ctx (ptr h/Ctx)) (n u64) (c u64)] (-> u64)
+  (cond (not (length-ok? n)) (wrong ctx "make-string" "not a length" n)
+        (not (o/char? c)) (wrong ctx "make-string" "not a character" c)
+        :else (let [s (h/object! ctx o/KIND-STRING (o/fixnum-value n) 0)]
+                (for i (range 0 (o/fixnum-value n)) (o/string-set! s i (cast u32 (o/char-payload c))))
+                s)))
+
+;;; ---- what procedures need ----
+
+;;; A closure of the code at `code` with `n` free values, all unspecified.
+(defn rt-closure :cc (cc/C) [(ctx (ptr h/Ctx)) (code u64) (n u64)] (-> u64)
+  (let [c (h/object! ctx o/KIND-CLOSURE (primitive/cast i64 n) 0)]
+    (o/set-closure-code! c code)
+    c))
+
+(defn rt-box :cc (cc/C) [(ctx (ptr h/Ctx)) (v u64)] (-> u64)
+  (let [mark (h/root-mark ctx)
+        r (h/protect! ctx v)
+        b (h/object! ctx o/KIND-BOX 0 0)]
+    (o/set-box-value! b (h/protected ctx r))
+    (h/release! ctx mark)
+    b))
+
+;;; The arguments from slot `from` to the `n`th, as a list, stored in slot `from`.
+(defn rt-rest :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (from u64) (n u64)] (-> u64)
+  (let [first (primitive/cast i64 from)
+        last (+ 3 (primitive/cast i64 n))]
+    (set! (.top ctx) (index fp (if (> last first) last first)))
+    (let [mark (h/root-mark ctx)
+          acc (h/protect! ctx o/NULL)
+          (mut i) (- last 1)]
+      (while (>= i first)
+        (h/set-protected! ctx acc (h/cons! ctx (load (index fp i)) (h/protected ctx acc)))
+        (set! i (- i 1)))
+      (store! (index fp first) (h/protected ctx acc))
+      (h/release! ctx mark)
+      o/UNSPECIFIED)))
+
+(defn rt-arity :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
+  (set! (.top ctx) (index fp (+ 3 (primitive/cast i64 n))))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (str/format! (mut sb) "a procedure was called with {} arguments, which it does not take" n)
+    (err/raise! ctx (err/message-irritant ctx "apply" (finish! (mut sb)) (load (index fp 2))))))
+
+(defn rt-not-procedure :cc (cc/C) [(ctx (ptr h/Ctx)) (f u64)] (-> u64)
+  (wrong ctx "apply" "not a procedure" f))
+
+(defn rt-unbound :cc (cc/C) [(ctx (ptr h/Ctx)) (cell u64)] (-> u64)
+  (wrong ctx "variable" "used before it was defined" (o/cell-name cell)))
+
+;;; The stack grown; returns the frame `fp` was, where it is now.
+(defn rt-grow-stack :cc (cc/C) [(ctx (ptr h/Ctx)) (fp u64)] (-> u64)
+  (let [delta (h/grow-stack! ctx)]
+    (primitive/cast u64 (+ (primitive/cast i64 fp) delta))))
+
+;;; ---- output, until there are ports ----
+
+(defn rt-display :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (print "{}" (w/text-of x w/MODE-DISPLAY))
+  o/UNSPECIFIED)
+
+(defn rt-write :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (print "{}" (w/text-of x w/MODE-WRITE))
+  o/UNSPECIFIED)
+
+(defn rt-newline :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
+  (println "")
+  o/UNSPECIFIED)
+
+;;; What the raise handler is until the library has one: the error reported, and the program stopped.
+(defn rt-uncaught :cc (cc/C) [(ctx (ptr h/Ctx)) (condition u64)] (-> u64)
+  (fmt (io/stderr) "Error: {}\n" (err/describe condition))
+  (os/exit (: 70 i32))
+  o/UNSPECIFIED)

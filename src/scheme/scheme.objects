@@ -49,3 +49,6 @@ kind parameter { value converter }
 kind error-object { kind message irritants }
 kind port { state buffer: raw }
 kind environment { table }
+# A name a macro put into its expansion: `name` as the macro's definition
+# environment (number `env`) sees it.
+kind alias { name env }

@@ -1,0 +1,58 @@
+;;; scheme: runs a Scheme program.
+;;;
+;;;   scheme FILE [-O0|-O1|-O2] [--stats]
+(module scheme.main)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.args" :as args)
+(import "coil.fs" :as fs)
+(import "coil.thread" :use [Thread ThreadConfig])
+(import "declarative.rt.clock" :as clock)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "scheme.read" :as rd)
+(import "scheme.boot" :as boot)
+
+(defstruct Job [(path (slice u8)) (level i64) (stats bool) (status i64)])
+
+(defn run [(argument (ptr i8))] (-> (ptr i8))
+  (let [job (primitive/cast (ptr Job) argument)
+        started (clock/now)
+        vm (boot/boot (.level job))
+        booted (clock/now)
+        src (match (fs/read-file (malloc-allocator) (.path job))
+              (Ok [s] s)
+              (Err [_] (panic "scheme: cannot read {}" (.path job))))
+        program (boot/program-env vm)]
+    (for datum (rd/read-all (.ctx vm) src (.path job))
+      (boot/run-top! vm datum program))
+    (when (.stats job)
+      (let [c (.compiler vm)
+            ctx (.ctx vm)
+            now (clock/now)]
+        (println "; boot {} ms, run {} ms; {} procedures compiled in {} ms ({} CIR instructions, {} bytes of code)"
+                 (/ (- booted started) 1000000) (/ (- now booted) 1000000) (.compiled c) (/ (.ns c) 1000000)
+                 (.cir-insts c) (.bytes (.arena c)))
+        (println "; {} collections, {} words copied, heap {} words"
+                 (.collections ctx) (.copied-words ctx) (.space-words ctx))))
+    argument))
+
+;;; The compiler recurses as deep as programs nest, so it runs on a thread
+;;; with room for that.
+(const STACK 1073741824)
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (let [path (args/nth 1)
+        level (cond (args/has? "-O0") 0 (args/has? "-O2") 2 :else 1)
+        (mut job) (Job :path path :level level :stats (args/has? "--stats") :status 0)
+        (mut thread) (zeroed Thread)]
+    (when (= (len path) 0) (panic "usage: scheme FILE [-O0|-O1|-O2] [--stats]"))
+    (unless (= (Thread::spawn-configured (mut thread) (fnptr-of run) (primitive/cast (ptr i8) (mut job))
+                                         (ThreadConfig::new STACK -1))
+               (: 0 i32))
+      (panic "scheme: cannot start a thread"))
+    (unless (= (Thread::join (mut thread)) (: 0 i32)) (panic "scheme: cannot wait for a thread"))
+    (.status job)))

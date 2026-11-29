@@ -1,0 +1,243 @@
+;;; The `.prims` language: the Scheme's primitive procedures, each written
+;;; once. A primitive has cases the compiler writes inline, tried in order,
+;;; each a list of guards and a result, and a runtime routine (its slow path)
+;;; that does whatever no case did, raising the errors.
+;;;
+;;;   runtime MODULE                      where the slow paths are
+;;;   prim "NAME" (PARAM …) [slow ROUTINE]
+;;;     case GUARD … => EXPR
+;;;
+;;; A guard and an expression are written in the operations of scheme.emit:
+;;; `op(arg, …)`, a parameter, a number, or an UPPERCASE constant of
+;;; scheme.objects. A primitive with no slow path must end with a case that
+;;; has no guards. `do(e, …, e)` is each in turn, its value the last's.
+;;;
+;;; One file makes two modules: `.prims` the table (names, arities) the
+;;; expander needs, `.primcode` (whose text is `same FILE.prims`) the code
+;;; that writes each primitive's CIR.
+(module slang.prims)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "lang.text" :as t)
+(import "coil.primitive" :as primitive)
+
+;;; An expression: an operation and its arguments, or a leaf.
+(const E-CALL 0)
+(const E-PARAM 1)
+(const E-CONST 2)
+(const E-NUM 3)
+
+(defstruct Expr [(kind i64) (name (slice u8)) (num i64) (first i64) (count i64) (line i64) (col i64)])
+
+(defstruct Case [(guards (ArrayList i64)) (result i64)])
+
+(defstruct Prim [(name (slice u8)) (params (ArrayList (slice u8))) (slow (slice u8)) (cases (ArrayList Case)) (line i64)])
+
+(defstruct Spec [(runtime (slice u8)) (prims (ArrayList Prim)) (exprs (ArrayList Expr)) (kids (ArrayList i64)) (path (slice u8))])
+
+;;; The operations, and which of each one's arguments are numbers known when
+;;; the compiler runs (i) rather than values (v).
+(defn op-shape [(name (slice u8))] (-> (slice u8))
+  (cond
+    (= name "ld") "vi"
+    (= name "ld32") "vi"
+    (= name "ld8") "vi"
+    (= name "st!") "viv"
+    (= name "st32!") "viv"
+    (= name "st8!") "viv"
+    (= name "add") "vv"
+    (= name "sub") "vv"
+    (= name "mul") "vv"
+    (= name "band") "vv"
+    (= name "bor") "vv"
+    (= name "bxor") "vv"
+    (= name "shl") "vv"
+    (= name "sar") "vv"
+    (= name "shr") "vv"
+    (= name "eq") "vv"
+    (= name "ne") "vv"
+    (= name "lt") "vv"
+    (= name "le") "vv"
+    (= name "gt") "vv"
+    (= name "ge") "vv"
+    (= name "ult") "vv"
+    (= name "ule") "vv"
+    (= name "select") "vvv"
+    (= name "bool") "v"
+    (= name "addo") "vv"
+    (= name "subo") "vv"
+    (= name "mulo") "vv"
+    (= name "alloc-pair") "vv"
+    (= name "header") "v"
+    (= name "length") "v"
+    (= name "kind-is") "vi"
+    (= name "sdiv") "vv"
+    (= name "srem") "vv"
+    (= name "mutable-kind-is") "vi"
+    (= name "ctx") ""
+    (= name "in-heap?") "v"
+    (= name "fixnum?") "v"
+    (= name "pair?") "v"
+    (= name "object?") "v"
+    (= name "char?") "v"
+    (= name "both-fixnums?") "vv"
+    (= name "truthy") "v"
+    (= name "do") ""
+    :else "?"))
+
+(defn upper? [(s (slice u8))] (-> bool)
+  (and (> (len s) 0) (>= (get s 0) #\A) (<= (get s 0) #\Z)))
+
+(defn expr! [(c (mut t/Cur)) (s (mut Spec)) (params (ArrayList (slice u8)))] (-> i64)
+  (let [tok (t/peek (mut c))]
+    (cond
+      (t/accept! (mut c) "-")
+        (let [n (t/num! (mut c) "a number")]
+          (push! (mut (.exprs s)) (Expr :kind E-NUM :name "" :num (- 0 (cast i64 n)) :first 0 :count 0 :line (.line tok) :col (.col tok)))
+          (- (len (.exprs s)) 1))
+      (t/at-num? (mut c))
+        (let [n (t/num! (mut c) "a number")]
+          (push! (mut (.exprs s)) (Expr :kind E-NUM :name "" :num (cast i64 n) :first 0 :count 0 :line (.line tok) :col (.col tok)))
+          (- (len (.exprs s)) 1))
+      :else
+        (let [name (t/name! (mut c) "an expression")]
+          (if (t/accept! (mut c) "(")
+              (let [(mut args) (ArrayList::new [i64] (malloc-allocator))]
+                (when (= (op-shape name) "?") (t/die (mut c) tok "no such operation"))
+                (unless (t/accept! (mut c) ")")
+                  (loop
+                    (push! (mut args) (expr! (mut c) (mut s) params))
+                    (when (t/accept! (mut c) ")") (break))
+                    (t/expect! (mut c) ",")))
+                (unless (or (= name "do") (= (len args) (len (op-shape name))))
+                  (t/die (mut c) tok "the wrong number of arguments for this operation"))
+                (let [first (len (.kids s))]
+                  (for x args (push! (mut (.kids s)) x))
+                  (push! (mut (.exprs s)) (Expr :kind E-CALL :name name :num 0 :first first :count (len args) :line (.line tok) :col (.col tok)))
+                  (- (len (.exprs s)) 1)))
+              (let [kind (cond (>= (t/index-of params name) 0) E-PARAM
+                               (upper? name) E-CONST
+                               :else (t/die (mut c) tok "not a parameter or a constant"))]
+                (push! (mut (.exprs s)) (Expr :kind kind :name name :num 0 :first 0 :count 0 :line (.line tok) :col (.col tok)))
+                (- (len (.exprs s)) 1)))))))
+
+(defn parse [(src (slice u8)) (path (slice u8))] (-> Spec)
+  (let [a (malloc-allocator)
+        (mut c) (t/cursor src path)
+        (mut s) (Spec :runtime "" :prims (ArrayList::new [Prim] a) :exprs (ArrayList::new [Expr] a)
+                      :kids (ArrayList::new [i64] a) :path path)]
+    (while (not (t/eof? (mut c)))
+      (let [tok (t/peek (mut c))
+            word (t/name! (mut c) "runtime or prim")]
+        (cond
+          (= word "runtime")
+            (let [(mut name) (t/name! (mut c) "a module")]
+              (while (t/accept! (mut c) ".") (set! name (t/cat3 name "." (t/name! (mut c) "a module"))))
+              (set! (.runtime s) name))
+          (= word "prim")
+            (let [ntok (t/advance! (mut c))]
+              (unless (= (.kind ntok) t/T-STR) (t/die (mut c) ntok "a primitive's name is a string"))
+              (let [(mut params) (ArrayList::new [(slice u8)] a)
+                    (mut cases) (ArrayList::new [Case] a)
+                    (mut slow) ""]
+                (t/expect! (mut c) "(")
+                (while (not (t/accept! (mut c) ")")) (push! (mut params) (t/name! (mut c) "a parameter")))
+                (when (t/accept! (mut c) "slow") (set! slow (t/name! (mut c) "a routine")))
+                (while (t/accept! (mut c) "case")
+                  (let [(mut guards) (ArrayList::new [i64] a)]
+                    (while (not (t/accept! (mut c) "=>")) (push! (mut guards) (expr! (mut c) (mut s) params)))
+                    (push! (mut cases) (Case :guards guards :result (expr! (mut c) (mut s) params)))))
+                (when (and (= (len cases) 0) (= slow "")) (t/die (mut c) tok "a primitive needs a case or a slow path"))
+                (when (and (= slow "") (> (len (.guards (get cases (- (len cases) 1)))) 0))
+                  (t/die (mut c) tok "a primitive with no slow path must end with a case that has no guards"))
+                (push! (mut (.prims s)) (Prim :name (.text ntok) :params params :slow slow :cases cases :line (.line tok)))))
+          :else (t/die (mut c) tok "expected runtime or prim"))))
+    (when (= (.runtime s) "") (t/fail-at path 1 1 "say which module the slow paths are in: runtime MODULE"))
+    s))
+
+(defn int [(n i64)] (-> (slice u8)) (t/int-text n))
+
+(defn cat [(parts (slice (slice u8)))] (-> (slice u8))
+  (let [(mut out) ""] (for p parts (set! out (t/cat2 out p))) out))
+
+;;; The Coil for expression `i` as a value (or, `immediate`, as a number
+;;; known when the compiler runs).
+(defn code [(s (ptr Spec)) (i i64) (immediate bool)] (-> (slice u8))
+  (let [e (get (.exprs s) i)
+        k (.kind e)]
+    (cond
+      (= k E-NUM) (if immediate (int (.num e)) (cat ["(e/k g " (int (.num e)) ")"]))
+      (= k E-CONST) (if immediate (cat ["o/" (.name e)]) (cat ["(e/ku g o/" (.name e) ")"]))
+      (= k E-PARAM) (if immediate (t/fail-at (.path s) (.line e) (.col e) "a parameter is not known when the compiler runs") (t/cat2 "p-" (.name e)))
+      (= (.name e) "do")
+        (let [(mut parts) (ArrayList::new [(slice u8)] (malloc-allocator))]
+          (push! (mut parts) "(do")
+          (for j (range 0 (.count e)) (push! (mut parts) (t/cat2 " " (code s (get (.kids s) (+ (.first e) j)) false))))
+          (push! (mut parts) ")")
+          (cat (slice parts)))
+      :else
+        (let [shape (op-shape (.name e))
+              (mut parts) (ArrayList::new [(slice u8)] (malloc-allocator))]
+          (when immediate (t/fail-at (.path s) (.line e) (.col e) "an operation's value is not known when the compiler runs"))
+          (push! (mut parts) (cat ["(e/" (.name e) " g"]))
+          (for j (range 0 (.count e))
+            (push! (mut parts) (t/cat2 " " (code s (get (.kids s) (+ (.first e) j)) (= (get shape j) #\i)))))
+          (push! (mut parts) ")")
+          (cat (slice parts))))))
+
+(defn table-text [(s Spec)] (-> (slice u8))
+  (let [(mut o) (t/out-new)
+        n (len (.prims s))]
+    (t/line! (mut o) (cat ["(const COUNT " (int n) ")"]))
+    (t/emit! (mut o) "(def NAMES [")
+    (for p (.prims s) (t/emit! (mut o) (cat ["\"" (.name p) "\" "])))
+    (t/line! (mut o) "])")
+    (t/emit! (mut o) "(def ARITIES [")
+    (for p (.prims s) (t/emit! (mut o) (cat [(int (len (.params p))) " "])))
+    (t/line! (mut o) "])")
+    (t/emit! (mut o) "(def SLOW [")
+    (for p (.prims s) (t/emit! (mut o) (if (= (.slow p) "") "false " "true ")))
+    (t/line! (mut o) "])")
+    (t/line! (mut o) "(defn name [(i i64)] (-> (slice u8)) (get NAMES i))")
+    (t/line! (mut o) "(defn arity [(i i64)] (-> i64) (get ARITIES i))")
+    (t/line! (mut o) "(defn takes? [(i i64) (n i64)] (-> bool) (= (get ARITIES i) n))")
+    (t/line! (mut o) ";;; Whether the primitive can collect or raise: whether it has a slow path.")
+    (t/line! (mut o) "(defn slow? [(i i64)] (-> bool) (get SLOW i))")
+    (t/line! (mut o) "(defn public? [(i i64)] (-> bool) true)")
+    (t/line! (mut o) "(defn lookup [(text (slice u8))] (-> i64)")
+    (t/line! (mut o) "  (block :found (for i (range 0 COUNT) (when (= (get NAMES i) text) (return-from :found i))) -1))")
+    (t/text-of (mut o))))
+
+(defn code-text [(s Spec)] (-> (slice u8))
+  (let [(mut o) (t/out-new)
+        (mut copy) s
+        sp (primitive/cast (ptr Spec) (mut copy))]
+    (t/line! (mut o) "(import \"scheme.objects\" :as o)")
+    (t/line! (mut o) "(import \"scheme.emit\" :as e)")
+    (t/line! (mut o) (cat ["(import \"" (.runtime s) "\" :as rt)"]))
+    (for i (range 0 (len (.prims s)))
+      (let [p (get (.prims s) i)]
+        (t/line! (mut o) (cat [";;; " (.name p)]))
+        (t/line! (mut o) (cat ["(defn emit-" (int i) " [(g (ptr e/Gen)) (args (slice u32))] (-> u32)"]))
+        (t/emit! (mut o) "  (let [")
+        (for j (range 0 (len (.params p))) (t/emit! (mut o) (cat ["p-" (get (.params p) j) " (get args " (int j) ") "])))
+        (t/line! (mut o) "]")
+        (t/line! (mut o) "    (e/prim-begin! g)")
+        (for cs (.cases p)
+          (t/line! (mut o) "    (e/case-begin! g)")
+          (for gd (.guards cs) (t/line! (mut o) (cat ["    (e/guard! g " (code sp gd false) ")"])))
+          (t/line! (mut o) (cat ["    (e/case-end! g " (code sp (.result cs) false) ")"])))
+        (if (= (.slow p) "")
+            (t/line! (mut o) "    (e/no-slow-case! g)")
+            (t/line! (mut o) (cat ["    (e/slow-case! g (primitive/cast (ptr i8) (fnptr-of rt/" (.slow p) ")) args)"])))
+        (t/line! (mut o) "    (e/prim-end! g)))")))
+    (t/line! (mut o) "(defn emit! [(g (ptr e/Gen)) (i i64) (args (slice u32))] (-> u32)")
+    (t/emit! (mut o) "  (cond")
+    (for i (range 0 (len (.prims s))) (t/emit! (mut o) (cat [" (= i " (int i) ") (emit-" (int i) " g args)"])))
+    (t/line! (mut o) " :else (panic \"no primitive numbered {}\" i)))")
+    (t/line! (mut o) "(import \"coil.primitive\" :as primitive)")
+    (t/text-of (mut o))))
+
+(defn module-text [(src (slice u8)) (path (slice u8))] (-> (slice u8))
+  (let [s (parse src path)]
+    (if (t/ends-with path ".primcode") (code-text s) (table-text s))))

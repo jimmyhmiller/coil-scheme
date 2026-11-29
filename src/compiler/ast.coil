@@ -1,0 +1,172 @@
+;;; The compiler's world: the tree the expander makes of a program, the
+;;; variables and procedures in it, and the environments names are looked up
+;;; in. Everything is in flat lists of plain structs, by index, and lasts as
+;;; long as the program: compiled code refers to the globals' cells, and a
+;;; later `eval` can see what an earlier one defined.
+(module scheme.ast)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as primitive)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+
+;;; ---- the tree ----
+
+(const N-CONST 0)      ; value
+(const N-LOCAL 1)      ; a: var
+(const N-GLOBAL 2)     ; value: cell
+(const N-SET-LOCAL 3)  ; a: var, b: expr
+(const N-SET-GLOBAL 4) ; value: cell, b: expr
+(const N-DEFINE 5)     ; value: cell, b: expr
+(const N-IF 6)         ; a b c
+(const N-LAMBDA 7)     ; a: lam
+(const N-SEQ 8)        ; kids: exprs
+(const N-CALL 9)       ; a: operator, kids: operands
+(const N-PRIM 10)      ; a: prim, kids: operands
+(const N-LET 11)       ; kids: var, init, var, init…; b: body
+(const N-LETREC 12)    ; the same, the vars in scope for the inits, inits run in order
+
+(defstruct Node [(kind i64) (a i64) (b i64) (c i64) (value u64) (first i64) (count i64)])
+
+(defstruct Var
+  [(name u64)
+   (lam i64)          ; the procedure whose frame it is in
+   (mutated bool)
+   (captured bool)
+   (slot i64)])
+
+;;; One clause of a procedure: its parameters (kids from `first`), a rest
+;;; parameter or -1, and its body.
+(defstruct Clause [(first i64) (count i64) (rest i64) (body i64)])
+
+(defstruct Lam
+  [(parent i64)
+   (name u64)
+   (clauses (ArrayList i64))
+   ; Its free variables, in the order its closure holds them.
+   (free (ArrayList i64))])
+
+;;; ---- environments ----
+
+(const B-SPECIAL 0)   ; a: which special form
+(const B-MACRO 1)     ; a: which macro
+(const B-LOCAL 2)     ; a: var
+(const B-GLOBAL 3)    ; value: cell
+(const B-PRIM 4)      ; a: prim, value: the cell holding it as a procedure
+
+(defstruct Binding [(kind i64) (a i64) (value u64)])
+
+(defstruct Entry [(id u64) (prev i64) (binding Binding)])
+
+;;; A frame of names; one with parent -1 is the top of its environment, and
+;;; looks the names it does not have up in `globals`.
+(defstruct Frame [(parent i64) (last i64) (globals i64) (lam i64)])
+
+(defstruct Globals [(table (HashMap u64 Binding)) (name (slice u8))])
+
+(defstruct World
+  [(ctx (ptr h/Ctx))
+   (nodes (ArrayList Node))
+   (kids (ArrayList i64))
+   (vars (ArrayList Var))
+   (clauses (ArrayList Clause))
+   (lams (ArrayList (ptr Lam)))
+   (frames (ArrayList Frame))
+   (entries (ArrayList Entry))
+   (globals (ArrayList (ptr Globals)))])
+
+(defn world-new [(ctx (ptr h/Ctx))] (-> (ptr World))
+  (let [a (malloc-allocator)]
+    (alloc/box! a World
+                (World :ctx ctx :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [i64] a)
+                       :vars (ArrayList::new [Var] a) :clauses (ArrayList::new [Clause] a)
+                       :lams (ArrayList::new [(ptr Lam)] a) :frames (ArrayList::new [Frame] a)
+                       :entries (ArrayList::new [Entry] a) :globals (ArrayList::new [(ptr Globals)] a)))))
+
+(defn node [(w (ptr World)) (i i64)] (-> Node) (get (.nodes w) i))
+(defn kid [(w (ptr World)) (n Node) (i i64)] (-> i64) (get (.kids w) (+ (.first n) i)))
+(defn var [(w (ptr World)) (i i64)] (-> (ptr Var)) (elem (mut (.vars w)) i))
+(defn lam [(w (ptr World)) (i i64)] (-> (ptr Lam)) (get (.lams w) i))
+(defn clause [(w (ptr World)) (i i64)] (-> Clause) (get (.clauses w) i))
+
+(defn add-node! [(w (ptr World)) (n Node)] (-> i64)
+  (push! (mut (.nodes w)) n)
+  (- (len (.nodes w)) 1))
+
+(defn simple [(kind i64) (a i64) (b i64) (c i64) (value u64)] (-> Node)
+  (Node :kind kind :a a :b b :c c :value value :first 0 :count 0))
+
+(defn const! [(w (ptr World)) (v u64)] (-> i64) (add-node! w (simple N-CONST 0 0 0 v)))
+
+;;; A node with children: `xs` become its kids.
+(defn with-kids! [(w (ptr World)) (kind i64) (a i64) (b i64) (xs (slice i64))] (-> i64)
+  (let [first (len (.kids w))]
+    (for x xs (push! (mut (.kids w)) x))
+    (add-node! w (Node :kind kind :a a :b b :c 0 :value 0 :first first :count (len xs)))))
+
+(defn var! [(w (ptr World)) (name u64) (lam i64)] (-> i64)
+  (push! (mut (.vars w)) (Var :name name :lam lam :mutated false :captured false :slot -1))
+  (- (len (.vars w)) 1))
+
+(defn lam! [(w (ptr World)) (parent i64) (name u64)] (-> i64)
+  (let [a (malloc-allocator)]
+    (push! (mut (.lams w)) (alloc/box! a Lam (Lam :parent parent :name name :clauses (ArrayList::new [i64] a)
+                                                  :free (ArrayList::new [i64] a))))
+    (- (len (.lams w)) 1)))
+
+(defn clause! [(w (ptr World)) (l i64) (params (slice i64)) (rest i64) (body i64)] (-> i64)
+  (let [first (len (.kids w))]
+    (for p params (push! (mut (.kids w)) p))
+    (push! (mut (.clauses w)) (Clause :first first :count (len params) :rest rest :body body))
+    (let [c (- (len (.clauses w)) 1)]
+      (push! (mut (.clauses (lam w l))) c)
+      c)))
+
+(defn set-body! [(w (ptr World)) (c i64) (body i64)] (-> void)
+  (set! (.body (elem (mut (.clauses w)) c)) body))
+
+;;; ---- environments ----
+
+(defn globals! [(w (ptr World)) (name (slice u8))] (-> i64)
+  (push! (mut (.globals w)) (alloc/box! (malloc-allocator) Globals
+                                        (Globals :table (HashMap::new-scalar [u64 Binding] (malloc-allocator)) :name name)))
+  (- (len (.globals w)) 1))
+
+(defn frame! [(w (ptr World)) (parent i64) (globals i64) (lam i64)] (-> i64)
+  (push! (mut (.frames w)) (Frame :parent parent :last -1 :globals globals :lam lam))
+  (- (len (.frames w)) 1))
+
+(defn frame [(w (ptr World)) (i i64)] (-> Frame) (get (.frames w) i))
+
+(defn bind! [(w (ptr World)) (f i64) (id u64) (b Binding)] (-> void)
+  (let [fr (elem (mut (.frames w)) f)]
+    (push! (mut (.entries w)) (Entry :id id :prev (.last fr) :binding b))
+    (set! (.last fr) (- (len (.entries w)) 1))))
+
+(defn global-table [(w (ptr World)) (g i64)] (-> (ptr Globals)) (get (.globals w) g))
+
+(defn bind-global! [(w (ptr World)) (g i64) (sym u64) (b Binding)] (-> void)
+  (set! (mut (.table (global-table w g))) sym b))
+
+(defn lookup-global [(w (ptr World)) (g i64) (sym u64)] (-> (Option Binding))
+  (get (.table (global-table w g)) sym))
+
+;;; The binding `id` has in frame `f`'s own entries, if any.
+(defn own-binding [(w (ptr World)) (f i64) (id u64)] (-> (Option Binding))
+  (let [(mut e) (.last (frame w f))]
+    (block :found
+      (while (>= e 0)
+        (let [entry (get (.entries w) e)]
+          (when (= (.id entry) id) (return-from :found (Some (.binding entry))))
+          (set! e (.prev entry))))
+      (None))))
+
+;;; The globals at the top of frame `f`'s environment.
+(defn top-globals [(w (ptr World)) (f i64)] (-> i64)
+  (let [(mut x) f]
+    (while (>= (.parent (frame w x)) 0) (set! x (.parent (frame w x))))
+    (.globals (frame w x))))
+
+;;; The procedure frame `f` is in (-1 at the top level).
+(defn frame-lam [(w (ptr World)) (f i64)] (-> i64) (.lam (frame w f)))
