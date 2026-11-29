@@ -364,7 +364,8 @@
                         stack-words (+ words 2)
                         mark (h/root-mark ctx)
                         rs (h/protect! ctx (h/object! ctx o/KIND-VECTOR stack-words 0))
-                        rn (h/protect! ctx (h/object! ctx o/KIND-BYTEVECTOR (+ (+ 512 24) native-bytes) 0))
+                        ; Every byte of it is written below, so it is not cleared first.
+                        rn (h/protect! ctx (h/raw-object! ctx o/KIND-BYTEVECTOR (+ (+ 512 24) native-bytes) 0))
                         k (h/object! ctx o/KIND-CONTINUATION 0 0)
                         base (.stack-base ctx)
                         stack (h/protected ctx rs)

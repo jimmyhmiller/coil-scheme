@@ -163,6 +163,15 @@
     (when (.stress ctx) (set! (.limit ctx) (.hp ctx)))
     p))
 
+;;; A new object of a kind that holds no values, its words left as they are
+;;; (the collector never reads them): for one the caller fills completely.
+(defn raw-object! [(ctx (ptr Ctx)) (kind i64) (length i64) (flags u64)] (-> u64)
+  (let [h (o/header kind length flags)]
+    (when (!= (o/value-words h) 0) (panic "scheme: raw-object! of a kind that holds values"))
+    (let [p (heap-words! ctx (o/words-of kind length))]
+      (store! p h)
+      (o/object-value p))))
+
 ;;; A new object, its values unspecified and its raw words zero.
 (defn object! [(ctx (ptr Ctx)) (kind i64) (length i64) (flags u64)] (-> u64)
   (let [h (o/header kind length flags)

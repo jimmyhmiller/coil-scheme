@@ -235,9 +235,14 @@
   (%call/cc
    (lambda (k)
      (let ((saved %winders))
-       (f (lambda results
-            (if (not (eq? %winders saved)) (%wind-to saved))
-            (apply k results)))))))
+       ; One value, the usual case, without making a list of the values.
+       (f (case-lambda
+            ((result)
+             (if (not (eq? %winders saved)) (%wind-to saved))
+             (k result))
+            (results
+             (if (not (eq? %winders saved)) (%wind-to saved))
+             (apply k results))))))))
 (define call/cc call-with-current-continuation)
 
 ;;; ---- exceptions ----
