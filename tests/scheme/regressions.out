@@ -8,3 +8,6 @@
 ((lt strict lt) (ge no ge) (ge no ge) (lt strict lt))
 (2 1 a null not)
 (raised <: not a number)
+(1)
+(b (a . 1))
+3

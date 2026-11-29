@@ -31,6 +31,8 @@
 (import "coil.fs" :as fs)
 (import "coil.result" :use [err?])
 (import "coil.os" :as os)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [var-static])
 
 (defstruct Compiler
   [(w (ptr a/World))
@@ -115,6 +117,9 @@
    ; What is evaluated after the expression being compiled, innermost last:
    ; nodes whose variables are therefore still needed.
    (after (ArrayList i64))
+   ; Variables (SELF for the closure) needed after it for themselves, not
+   ; for a node: the box an assignment stores into, read after its value.
+   (after-ids (ArrayList i64))
    ; By node: the variables of this procedure it refers to (SELF for any it
    ; reaches through the closure), each once.
    (uses (HashMap i64 (ptr (ArrayList i64))))])
@@ -167,7 +172,8 @@
     (clear! (mut (.live gg)))
     (set! (.live-all gg) false)
     (for i (.after p)
-      (for id (load (uses p i)) (set! (mut (.live gg)) id true)))))
+      (for id (load (uses p i)) (set! (mut (.live gg)) id true)))
+    (for id (.after-ids p) (set! (mut (.live gg)) id true))))
 
 (defn after-push! [(p (ptr Proc)) (i i64)] (-> void) (push! (mut (.after p)) i))
 (defn after-mark [(p (ptr Proc))] (-> i64) (len (.after p)))
@@ -279,8 +285,15 @@
       (= k a/N-LOCAL) (var-value p (.a n))
       (= k a/N-GLOBAL) (global-value p (.value n))
       (= k a/N-SET-LOCAL)
-        (let [x (value p (.b n))
-              v (.a n)]
+        (let [v (.a n)
+              ; A boxed variable's box (or the closure it is reached through)
+              ; is read after the value, which may collect.
+              x (if (boxed? w v)
+                    (do (push! (mut (.after-ids p)) (if (own? p v) v e/SELF))
+                        (let [x (value p (.b n))]
+                          (pop! (mut (.after-ids p)))
+                          x))
+                    (value p (.b n)))]
           (if (boxed? w v)
               (e/st! gg (raw-var p v) o/BOX-VALUE x)
               (let [cv (get-or (.vars p) v)]
@@ -542,6 +555,7 @@
                       :inits (ArrayList::new [u32] (malloc-allocator)) :init-from (ArrayList::new [i64] (malloc-allocator))
                       :init-next (ArrayList::new [u32] (malloc-allocator))
                       :after (ArrayList::new [i64] (malloc-allocator))
+                      :after-ids (ArrayList::new [i64] (malloc-allocator))
                       :uses (HashMap::new-scalar [i64 (ptr (ArrayList i64))] (malloc-allocator)))
         pp (primitive/cast (ptr Proc) (mut p))]
     (cir/reset! fp "scheme")
@@ -589,9 +603,13 @@
             (push! (mut (.init-from p)) (+ e/ARGS (+ nreq (if (>= (.rest cl) 0) 1 0))))
             (push! (mut (.init-next p)) body)
             (e/at! gg body)
-            (for j (range 0 nreq)
-              (bind-param! pp (get (.kids w) (+ (.first cl) j)) (+ e/ARGS j)))
-            (when (>= (.rest cl) 0) (bind-param! pp (.rest cl) (+ e/ARGS nreq)))
+            ; A boxed parameter's box is made here: what the body uses is needed after.
+            (let [amark (after-mark pp)]
+              (after-push! pp (.body cl))
+              (for j (range 0 nreq)
+                (bind-param! pp (get (.kids w) (+ (.first cl) j)) (+ e/ARGS j)))
+              (when (>= (.rest cl) 0) (bind-param! pp (.rest cl) (+ e/ARGS nreq)))
+              (after-pop! pp amark))
             (tail! pp (.body cl))
             (e/scope-pop! gg mark)
             (set! (.slots gen) (if (> (.slots gen) saved-slots) (.slots gen) saved-slots)))
@@ -628,7 +646,6 @@
   (let [gg (g p)
         cv (e/var! gg)
         x (e/ld gg (e/frame gg) (* 8 slot))]
-    (set! (.live-all gg) true)
     (e/def! gg cv (if (boxed? (world p) v) (make-box p x) x))
     (set! (mut (.vars p)) v (cast i64 cv))
     (set! (mut (.slots p)) v slot)
@@ -641,7 +658,7 @@
 ;;; The function in `(.func c)` through the backend and into the code arena; its address.
 ;;; With SCHEME_DUMP_CODE set to a directory, each procedure's machine code is
 ;;; also written there, as `N-NAME.bin`, to be read with a disassembler.
-(defn backend! [(c (ptr Compiler)) (name u64)] (-> u64)
+(defn backend! [(c (ptr Compiler)) (name (slice u8))] (-> u64)
   (let [fp (.func c)
         out (if (< (.level c) 2)
                 (do (machine/compile-quick! (.work c) fp (field c ta) false) (field (.work c) out))
@@ -652,16 +669,37 @@
       (fail "the backend's code for a procedure has relocations; this compiler places only code that needs none"))
     (set! (.cir-insts c) (+ (.cir-insts c) (len (.insts fp))))
     (let [at (code/place! (.arena c) (.code out))]
-      (dump-code! c name (slice (.code out)))
+      (dump-code! c name at (slice (.code out)))
       at)))
 
-(defn dump-code! [(c (ptr Compiler)) (name u64) (bytes (slice u8))] (-> void)
+(def DUMPED (var-static i64 0))
+(def DUMP-INDEX (var-static i32 -1))
+(extern write :cc (cc/C) [i32 (ptr u8) u64] (-> i64))
+
+;;; Also appends `N address size name` to DIR/index, to find a procedure from an address in it.
+(defn dump-code! [(c (ptr Compiler)) (name (slice u8)) (at u64) (bytes (slice u8))] (-> void)
   (let [dir (os/getenv c"SCHEME_DUMP_CODE")]
     (unless (= (primitive/cast u64 dir) 0)
+      (when (< (get DUMP-INDEX) 0)
+        (let [(mut ip) (str/StrBuf::new (malloc-allocator))]
+          (str/format! (mut ip) "{}/index" (str/from-cstr dir))
+          (let [ipath (str/to-cstr (malloc-allocator) (finish! (mut ip)))
+                ; O_WRONLY | O_CREAT | O_TRUNC
+                fd (os/open ipath (os/os-pick (: 577 i32) (: 1537 i32) (: 577 i32)) (: 420 i32))]
+            (when (< fd 0) (panic "scheme: cannot write {}/index" (str/from-cstr dir)))
+            (set DUMP-INDEX fd))))
+      (let [(mut line) (str/StrBuf::new (malloc-allocator))]
+        (str/format! (mut line) "{} 0x{:x} {} {}\n" (get DUMPED) at (len bytes) name)
+        (let [text (finish! (mut line))]
+          (let [(mut buf) (ArrayList::new [u8] (malloc-allocator))]
+            (for b text (push! (mut buf) b))
+            (write (get DUMP-INDEX) (primitive/cast (ptr u8) (.data buf)) (cast u64 (len buf)))
+            (free! (mut buf)))))
       (let [(mut path) (str/StrBuf::new (malloc-allocator))]
-        (str/format! (mut path) "{}/{}-" (str/from-cstr dir) (.compiled c))
+        (str/format! (mut path) "{}/{}-" (str/from-cstr dir) (get DUMPED))
+        (set DUMPED (+ (get DUMPED) 1))
         ; The name, with what a file name cannot hold made `_`.
-        (for b (if (o/symbol? name) (d/utf8-of (o/symbol-name name)) "anonymous")
+        (for b name
           (push! (mut path) (if (or (= b #\/) (= b 0)) #\_ b)))
         (push-str! (mut path) ".bin")
         (let [p (finish! (mut path))]
@@ -671,7 +709,8 @@
 (defn compile-proc! [(c (ptr Compiler)) (l i64)] (-> void)
   (let [started (clock/now)]
     (proc-cir! c l)
-    (set! (mut (.code-of c)) l (backend! c (.name (a/lam (.w c) l))))
+    (set! (mut (.code-of c)) l (backend! c (let [name (.name (a/lam (.w c) l))]
+                                             (if (o/symbol? name) (d/utf8-of (o/symbol-name name)) "anonymous"))))
     (set! (.compiled c) (+ (.compiled c) 1))
     (set! (.ns c) (+ (.ns c) (- (clock/now) started)))))
 
@@ -754,4 +793,5 @@
       (raise-pending! gg (.raise-cell c))
       (cir/finish! fp))
     (e/gen-free! gg)
-    (backend! c o/FALSE)))
+    (backend! c (cond (= which STUB-APPLY) "stub-apply" (= which STUB-CALLCC) "stub-call/cc"
+                      (= which STUB-REINSTATE) "stub-reinstate" :else "stub-uncaught"))))
