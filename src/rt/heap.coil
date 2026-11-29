@@ -144,6 +144,8 @@
     (collect! ctx n))
   (let [p (.hp ctx)]
     (set! (.hp ctx) (index p n))
+    ; Under stress no room is left, so compiled code's next allocation collects too.
+    (when (.stress ctx) (set! (.limit ctx) (.hp ctx)))
     p))
 
 ;;; A new object, its values unspecified and its raw words zero.

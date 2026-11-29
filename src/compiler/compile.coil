@@ -468,7 +468,7 @@
           (e/at! gg yes)
           (let [mark (e/scope-mark gg)
                 saved-slots (.slots gen)]
-            (set! (.slots gen) 3)
+            (set! (.slots gen) (+ 3 (+ nreq (if (>= (.rest cl) 0) 1 0))))
             (when (>= (.rest cl) 0)
               (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-rest)) [(e/frame gg) (e/k gg (+ 3 nreq)) (.nv gen)]))
             (e/br! gg init)
