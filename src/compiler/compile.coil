@@ -93,6 +93,8 @@
                 ; A letrec variable set by something other than a procedure is assigned after it may be captured.
                 (when (and (= k a/N-LETREC) (!= (.kind (a/node w init)) a/N-LAMBDA))
                   (set! (.mutated (a/var w v)) true))
+                (when (= (.kind (a/node w init)) a/N-LAMBDA)
+                  (set! (.known (a/var w v)) (.a (a/node w init))))
                 (analyze! w init cur)))
             (analyze! w (.b n) cur))
       :else (do))))
@@ -150,7 +152,10 @@
       (= k a/N-LAMBDA)
         (for f (.free (a/lam w (.a n))) (add-use! (mut out) (if (own? p f) f e/SELF)))
       (or (= k a/N-SEQ) (= k a/N-PRIM)) (for j (range 0 (.count n)) (uses-into! p (a/kid w n j) (mut out)))
-      (= k a/N-CALL) (do (uses-into! p (.a n) (mut out)) (for j (range 0 (.count n)) (uses-into! p (a/kid w n j) (mut out))))
+      (= k a/N-CALL) (do (uses-into! p (.a n) (mut out))
+                         ; A call of this procedure through a global compares the global with the closure.
+                         (when (self-global? p (.a n)) (add-use! (mut out) e/SELF))
+                         (for j (range 0 (.count n)) (uses-into! p (a/kid w n j) (mut out))))
       (or (= k a/N-LET) (= k a/N-LETREC))
         (do (for j (range 0 (/ (.count n) 2)) (uses-into! p (a/kid w n (+ (* j 2) 1)) (mut out)))
             (uses-into! p (.b n) (mut out)))
@@ -220,7 +225,7 @@
 ;;; invalidate is held in a temporary.
 (defstruct Held [(value u32) (temp bool)])
 
-(defn evaluate-all [(p (ptr Proc)) (xs (slice i64))] (-> (ArrayList Held))
+(defn evaluate-all [(p (ptr Proc)) (xs (slice i64)) (operator bool)] (-> (ArrayList Held))
   (let [w (world p)
         (mut out) (ArrayList::new [Held] (malloc-allocator))
         (mut later) (ArrayList::new [bool] (malloc-allocator))]
@@ -233,7 +238,7 @@
     (for i (range 0 (len xs))
       (let [mark (after-mark p)]
         (for j (range (+ i 1) (len xs)) (after-push! p (get xs j)))
-        (let [v (value p (get xs i))]
+        (let [v (if (and operator (= i 0)) (operator-value p (get xs i)) (value p (get xs i)))]
           (after-pop! p mark)
           (if (get later i)
               (push! (mut out) (Held :value (e/temp! (g p) v) :temp true))
@@ -338,7 +343,7 @@
         (mut kids) (ArrayList::new [i64] (malloc-allocator))]
     (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
     (let [mark (e/scope-mark gg)
-          held (evaluate-all p (slice kids))
+          held (evaluate-all p (slice kids) false)
           (mut args) (ArrayList::new [u32] (malloc-allocator))]
       (for h held (push! (mut args) (held-value p h)))
       (e/scope-pop! gg mark)
@@ -492,20 +497,61 @@
             (e/st! gg cl (+ o/CLOSURE-DATA (* 8 f)) (raw-var p fv)))))
       cl)))
 
-;;; Raises unless `f` is a procedure.
-(defn check-procedure! [(p (ptr Proc)) (f u32)] (-> void)
+;;; Raises unless `f` is a procedure. `same` (0 if none) is a closure that,
+;;; if `f` is it, makes `f` one without looking further. `cell` (0 if none)
+;;; is the global `f` came from unchecked: if it has no value yet, that is the error.
+(defn check-procedure! [(p (ptr Proc)) (f u32) (same u32) (cell u64)] (-> void)
   (let [gg (g p)
         bad (e/block! gg)
         is-object (e/block! gg)
         ok (e/block! gg)]
+    (when (!= same 0)
+      (let [look (e/block! gg)]
+        (e/branch! gg (e/eq gg f same) ok look)
+        (e/at! gg look)))
     (e/branch! gg (e/object? gg f) is-object bad)
     (e/at! gg is-object)
     (e/branch! gg (e/kind-is gg f o/KIND-CLOSURE) ok bad)
     (e/at! gg bad)
     (nothing-live! p)
-    (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure)) [f])
+    (if (= cell 0)
+        (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure)) [f])
+        (let [unbound (e/block! gg)
+              other (e/block! gg)]
+          (e/branch! gg (e/eq gg f (e/ku gg o/UNDEFINED)) unbound other)
+          (e/at! gg unbound)
+          (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound)) [(e/ku gg cell)])
+          (cir/unreachable! (.fp gg))
+          (e/at! gg other)
+          (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure)) [f])))
     (cir/unreachable! (.fp gg))
     (e/at! gg ok)))
+
+;;; Whether node `i` is the global this procedure is named for: a call of it
+;;; is most likely a call of this procedure.
+(defn self-global? [(p (ptr Proc)) (i i64)] (-> bool)
+  (let [w (world p)
+        n (a/node w i)
+        name (.name (a/lam w (.lam p)))]
+    (and (= (.kind n) a/N-GLOBAL) (o/symbol? name) (= (o/cell-name (.value n)) name))))
+
+;;; The procedure node `i` is known to be (a variable never assigned, bound
+;;; to a lambda), or -1.
+(defn known-procedure [(p (ptr Proc)) (i i64)] (-> i64)
+  (let [w (world p)
+        n (a/node w i)]
+    (if (= (.kind n) a/N-LOCAL)
+        (let [v (a/var w (.a n))]
+          (if (.mutated v) -1 (.known v)))
+        -1)))
+
+;;; The operator's value: a global is read without the check that it has a
+;;; value, which the check that it is a procedure covers.
+(defn operator-value [(p (ptr Proc)) (i i64)] (-> u32)
+  (let [n (a/node (world p) i)]
+    (if (= (.kind n) a/N-GLOBAL)
+        (e/ld (g p) (e/ku (g p) (.value n)) o/CELL-VALUE)
+        (value p i))))
 
 ;;; A call: in tail position a native tail call from this frame; otherwise a
 ;;; native call with the callee's frame just above this one, what is still
@@ -517,18 +563,24 @@
     (push! (mut kids) (.a n))
     (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
     (let [mark (e/scope-mark gg)
-          held (evaluate-all p (slice kids))
+          op (a/node w (.a n))
+          held (evaluate-all p (slice kids) true)
           f (held-value p (get held 0))
           nargs (.count n)
+          known (known-procedure p (.a n))
           (mut args) (ArrayList::new [u32] (malloc-allocator))]
       (for j (range 0 nargs) (push! (mut args) (held-value p (get held (+ j 1)))))
       (e/scope-pop! gg mark)
-      (check-procedure! p f)
+      (cond
+        (>= known 0) (do)
+        (self-global? p (.a n)) (check-procedure! p f (e/use gg (.self p)) (.value op))
+        (= (.kind op) a/N-GLOBAL) (check-procedure! p f 0 (.value op))
+        :else (check-procedure! p f 0 0))
       (if tail
           (let [fr (e/frame gg)]
             (e/st! gg fr (* 8 e/SELF-SLOT) f)
             (for j (range 0 nargs) (e/st! gg fr (* 8 (+ j e/ARGS)) (get args j)))
-            (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gg) fr f (e/k gg nargs)] true)
+            (e/c-call! gg (code-of-callee p f known) [(.ctxv gg) fr f (e/k gg nargs)] true)
             0)
           (do
             (mark-live! p)
@@ -537,9 +589,15 @@
                   callee (e/add gg fr (.frame-bytes gg))]
               (e/st! gg callee (* 8 e/SELF-SLOT) f)
               (for j (range 0 nargs) (e/st! gg callee (* 8 (+ j e/ARGS)) (get args j)))
-              (let [r (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gg) callee f (e/k gg nargs)] false)]
+              (let [r (e/c-call! gg (code-of-callee p f known) [(.ctxv gg) callee f (e/k gg nargs)] false)]
                 (e/reload! gg)
                 r)))))))
+
+;;; Where a call of closure `f` goes: if it is known to be procedure `known`
+;;; and that is compiled, its code, else the code `f` holds.
+(defn code-of-callee [(p (ptr Proc)) (f u32) (known i64)] (-> u32)
+  (let [address (if (>= known 0) (get (.code-of (.c p)) known) 0)]
+    (if (!= address 0) (e/ku (g p) address) (e/ld (g p) f o/CLOSURE-CODE))))
 
 ;;; ---- a procedure's CIR ----
 

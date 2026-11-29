@@ -34,7 +34,10 @@
    (lam i64)          ; the procedure whose frame it is in
    (mutated bool)
    (captured bool)
-   (slot i64)])
+   (slot i64)
+   ; The procedure it is bound to (a let or letrec of a lambda), or -1: if it
+   ; is never assigned, it always holds that procedure's closure.
+   (known i64)])
 
 ;;; One clause of a procedure: its parameters (kids from `first`), a rest
 ;;; parameter or -1, and its body.
@@ -106,7 +109,7 @@
     (add-node! w (Node :kind kind :a a :b b :c 0 :value 0 :first first :count (len xs)))))
 
 (defn var! [(w (ptr World)) (name u64) (lam i64)] (-> i64)
-  (push! (mut (.vars w)) (Var :name name :lam lam :mutated false :captured false :slot -1))
+  (push! (mut (.vars w)) (Var :name name :lam lam :mutated false :captured false :slot -1 :known -1))
   (- (len (.vars w)) 1))
 
 (defn lam! [(w (ptr World)) (parent i64) (name u64)] (-> i64)

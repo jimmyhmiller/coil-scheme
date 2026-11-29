@@ -131,8 +131,12 @@
 (defn length [(g (ptr Gen)) (v u32)] (-> u32) (shr g (header g v) (k g 16)))
 (defn kind-is [(g (ptr Gen)) (v u32) (kind i64)] (-> u32)
   (eq g (band g (header g v) (k g 0xff00)) (k g (<< kind 8))))
+;;; Whether a and b are both fixnums; a constant one is known.
 (defn both-fixnums? [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
-  (eq g (band g (bor g a b) (ku g o/FIXNUM-MASK)) (ku g o/FIXNUM-TAG)))
+  (cond
+    (and (constant? g b) (= (& (primitive/cast u64 (constant g b)) o/FIXNUM-MASK) o/FIXNUM-TAG)) (fixnum? g a)
+    (and (constant? g a) (= (& (primitive/cast u64 (constant g a)) o/FIXNUM-MASK) o/FIXNUM-TAG)) (fixnum? g b)
+    :else (eq g (band g (bor g a b) (ku g o/FIXNUM-MASK)) (ku g o/FIXNUM-TAG))))
 (defn mutable-kind-is [(g (ptr Gen)) (v u32) (kind i64)] (-> u32)
   (eq g (band g (header g v) (ku g (| (: 0xff00 u64) o/FLAG-IMMUTABLE))) (k g (<< kind 8))))
 (defn ctx [(g (ptr Gen))] (-> u32) (.ctxv g))
@@ -321,13 +325,29 @@
           (do (cir/unreachable! (.fp g)) 0)
           (use g r)))))
 
+;;; Whether `x` is a constant, and which.
+(defn constant? [(g (ptr Gen)) (x u32)] (-> bool) (= (cast i64 (.op (cir/val (.fp g) x))) cop/OP-CONST))
+(defn constant [(g (ptr Gen)) (x u32)] (-> i64) (.imm (cir/val (.fp g) x)))
+
+;;; a + c for a constant c, the sum wrapping: it overflowed if it moved the wrong way.
+(defn add-constant [(g (ptr Gen)) (a u32) (c i64)] (-> u32)
+  (let [r (add g a (k g c))]
+    (when (!= c 0) (guard! g (if (> c 0) (gt g r a) (lt g r a))))
+    r))
+
 ;;; a + b, a - b on fixnums as they are tagged; on overflow the case fails.
 (defn addo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
-  (guard! g (eq g (cir/op2! (.fp g) cop/OP-ADDO cop/T-I64 a b 64 1) (k g 0)))
-  (add g a b))
+  (cond
+    (constant? g b) (add-constant g a (constant g b))
+    (constant? g a) (add-constant g b (constant g a))
+    :else (do (guard! g (eq g (cir/op2! (.fp g) cop/OP-ADDO cop/T-I64 a b 64 1) (k g 0)))
+              (add g a b))))
 (defn subo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
-  (guard! g (eq g (cir/op2! (.fp g) cop/OP-SUBO cop/T-I64 a b 64 1) (k g 0)))
-  (sub g a b))
+  (if (and (constant? g b) (> (constant g b) (- 0 9223372036854775807)))
+      ; a - c is a + (-c), which overflows the same way (c is not the least word).
+      (add-constant g a (- 0 (constant g b)))
+      (do (guard! g (eq g (cir/op2! (.fp g) cop/OP-SUBO cop/T-I64 a b 64 1) (k g 0)))
+          (sub g a b))))
 ;;; a * b on raw words; on overflow the case fails.
 (defn mulo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
   (guard! g (eq g (cir/op2! (.fp g) cop/OP-MULO cop/T-I64 a b 64 1) (k g 0)))

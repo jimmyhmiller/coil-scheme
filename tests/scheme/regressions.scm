@@ -40,3 +40,24 @@
     (call-it (lambda () (if (< n 3) (set! c #t))))
     (if c (loop #f (+ n 1)) n)))
 (display (boxed-param-loop)) (newline)
+; Adding and subtracting constants at the fixnum limits.
+(define big (- (expt 2 61) 1))
+(define small (- (expt 2 61)))
+(define (inc x) (+ x 1)) (define (dec x) (- x 1)) (define (inc2 x) (+ 1 x)) (define (dec-neg x) (- x -1))
+(display (list (inc big) (dec small) (inc2 big) (dec-neg big) (inc (- big 1)) (dec (+ small 1)) (- small 1) (+ small -1))) (newline)
+; Known procedures: named let, internal define, let-bound lambda.
+(define (known n)
+  (define (sq x) (* x x))
+  (let ((twice (lambda (f x) (f (f x)))))
+    (let loop ((i 0) (acc '()))
+      (if (= i n) (reverse acc) (loop (+ i 1) (cons (twice sq i) acc))))))
+(display (known 4)) (newline)
+; A procedure named for a global that now holds another procedure.
+(define (self-named n) (if (= n 0) 'done (self-named (- n 1))))
+(define original self-named)
+(set! self-named (lambda (n) (list 'replaced n)))
+(display (original 3)) (newline)
+; Calling an unbound global and a global that is not a procedure.
+(display (guard (e (#t (error-object-message e))) (no-such-procedure 1))) (newline)
+(define not-a-procedure 5)
+(display (guard (e (#t (error-object-message e))) (not-a-procedure 1))) (newline)
