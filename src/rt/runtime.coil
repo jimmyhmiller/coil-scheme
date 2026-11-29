@@ -245,10 +245,11 @@
     (h/release! ctx mark)
     b))
 
-;;; The arguments from slot `from` to the `n`th, as a list, stored in slot `from`.
+;;; The arguments from slot `from` on, as a list, stored in slot `from`
+;;; (the frame holds `n` arguments from slot 1).
 (defn rt-rest :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (from u64) (n u64)] (-> u64)
   (let [first (primitive/cast i64 from)
-        last (+ 3 (primitive/cast i64 n))]
+        last (+ 1 (primitive/cast i64 n))]
     (set! (.top ctx) (index fp (if (> last first) last first)))
     (let [mark (h/root-mark ctx)
           acc (h/protect! ctx o/NULL)
@@ -261,21 +262,20 @@
       o/UNSPECIFIED)))
 
 (defn rt-arity :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
-  (set! (.top ctx) (index fp (+ 3 (primitive/cast i64 n))))
+  (set! (.top ctx) (index fp (+ 1 (primitive/cast i64 n))))
   (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
     (str/format! (mut sb) "a procedure was called with {} arguments, which it does not take" n)
-    (err/raise! ctx (err/message-irritant ctx "apply" (finish! (mut sb)) (load (index fp 2))))))
+    (err/raise! ctx (err/message-irritant ctx "apply" (finish! (mut sb)) (load fp)))))
+
+(defn rt-stack-overflow :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64))] (-> u64)
+  (set! (.top ctx) fp)
+  (err/raise! ctx (err/message ctx "the stack overflowed: recursion too deep")))
 
 (defn rt-not-procedure :cc (cc/C) [(ctx (ptr h/Ctx)) (f u64)] (-> u64)
   (wrong ctx "apply" "not a procedure" f))
 
 (defn rt-unbound :cc (cc/C) [(ctx (ptr h/Ctx)) (cell u64)] (-> u64)
   (wrong ctx "variable" "used before it was defined" (o/cell-name cell)))
-
-;;; The stack grown; returns the frame `fp` was, where it is now.
-(defn rt-grow-stack :cc (cc/C) [(ctx (ptr h/Ctx)) (fp u64)] (-> u64)
-  (let [delta (h/grow-stack! ctx)]
-    (primitive/cast u64 (+ (primitive/cast i64 fp) delta))))
 
 ;;; ---- output, until there are ports ----
 
@@ -299,41 +299,35 @@
 
 ;;; ---- control ----
 
-;;; Whether a frame of `words` words at `fp` fits, the stack grown until it
-;;; does; returns where the frame is now.
-(defn room! [(ctx (ptr h/Ctx)) (fp (ptr u64)) (words i64)] (-> (ptr u64))
-  (let [(mut f) fp]
-    (while (> (primitive/cast u64 (index f words)) (primitive/cast u64 (.stack-limit ctx)))
-      (set! f (primitive/cast (ptr u64) (+ (primitive/cast i64 f) (h/grow-stack! ctx)))))
-    f))
+;;; Whether a frame of `words` words at `fp` fits on the stack.
+(defn fits? [(ctx (ptr h/Ctx)) (fp (ptr u64)) (words i64)] (-> bool)
+  (<= (primitive/cast u64 (index fp words)) (primitive/cast u64 (.stack-limit ctx))))
 
-;;; (apply f a … list) with its n arguments at fp[3…]: the frame made the
-;;; call of f on a … and the list's elements. Returns how many there are now,
-;;; the frame's place (if the stack grew) in `(.aux ctx)`.
+;;; (apply f a … list) with its n arguments at fp[1…]: the frame made the
+;;; call of f on a … and the list's elements, f in the self slot. Returns how
+;;; many there are now, as a fixnum (a raw count could look like ERROR).
 (defn rt-spread :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
   (let [count (primitive/cast i64 n)]
-    (set! (.top ctx) (index fp (+ 3 count)))
+    (set! (.top ctx) (index fp (+ 1 count)))
     (if (< count 2)
         (wrong ctx "apply" "needs a procedure and a list" (o/fixnum count))
-        (let [f (load (index fp 3))
-              l (load (index fp (+ 3 (- count 1))))
+        (let [f (load (index fp 1))
+              l (load (index fp count))
               items (d/list-length l)
               (mut tail) l]
           (while (o/pair? tail) (set! tail (o/cdr tail)))
           (cond
             (not (o/closure? f)) (wrong ctx "apply" "not a procedure" f)
             (!= tail o/NULL) (wrong ctx "apply" "its last argument is not a list" l)
+            (not (fits? ctx fp (+ 1 (+ (- count 2) items)))) (rt-stack-overflow ctx fp)
             :else
-              (let [total (+ (- count 2) items)
-                    frame (room! ctx fp (+ 3 total))]
-                (store! (index frame 2) f)
-                (for i (range 0 (- count 2)) (store! (index frame (+ 3 i)) (load (index frame (+ 4 i)))))
-                (let [(mut p) (load (index frame (+ 3 (- count 1))))]
+              (let [total (+ (- count 2) items)]
+                (store! fp f)
+                (for i (range 0 (- count 2)) (store! (index fp (+ 1 i)) (load (index fp (+ 2 i)))))
+                (let [(mut p) l]
                   (for i (range 0 items)
-                    (store! (index frame (+ 3 (+ (- count 2) i))) (o/car p))
+                    (store! (index fp (+ 1 (+ (- count 2) i))) (o/car p))
                     (set! p (o/cdr p))))
-                (set! (.aux ctx) (primitive/cast u64 frame))
-                ; As a fixnum: a raw count could look like ERROR.
                 (o/fixnum total)))))))
 
 ;;; The code continuations run: set when the runtime starts.
@@ -341,44 +335,116 @@
 
 (defn set-reinstate-code! [(code u64)] (-> void) (set REINSTATE code))
 
-;;; (call/cc f), its frame at fp: the stack up to this frame's return copied
-;;; into a continuation, and a procedure that goes back to it.
+;;; How far below the deepest frame copied the copy reaches, for what the
+;;; frames below save there.
+(const NATIVE-MARGIN 1024)
+
+;;; (call/cc f), its frame at fp: [self, f]. The Scheme stack up to this
+;;; frame, the native stack from here up to where Scheme was entered, and
+;;; the registers (setjmp's) kept in a continuation, and a procedure that
+;;; goes back to it returned. That procedure, when called, puts both stacks
+;;; back and longjmps here, so this returns again: with the value, and
+;;; `(.aux ctx)` set to 1 to say so.
 (defn rt-capture :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64))] (-> u64)
-  (set! (.top ctx) (index fp 4))
-  (let [f (load (index fp 3))]
+  (set! (.top ctx) (index fp 2))
+  (set! (.aux ctx) 0)
+  (let [f (load (index fp 1))]
     (if (not (o/closure? f))
         (wrong ctx "call-with-current-continuation" "not a procedure" f)
-        (let [words (+ (/ (- (primitive/cast i64 fp) (primitive/cast i64 (.stack-base ctx))) 8) 2)
-              k (h/object! ctx o/KIND-CONTINUATION words 0)
-              base (.stack-base ctx)]
-          (for i (range 0 words) (o/continuation-set! k i (load (index base i))))
-          (let [mark (h/root-mark ctx)
-                kr (h/protect! ctx k)
-                proc (h/object! ctx o/KIND-CLOSURE 1 0)]
-            (o/set-closure-code! proc (get REINSTATE))
-            (o/closure-set! proc 0 (h/protected ctx kr))
-            (h/release! ctx mark)
-            proc)))))
+        (let [jump (primitive/alloc-stack-bytes (: 512 u64))]
+          (if (!= (esc/setjmp (primitive/cast (ptr u8) jump)) 0)
+              (let [c (primitive/cast (ptr h/Ctx) (load-volatile-ctx))]
+                (set! (.aux c) 1)
+                (.scratch c))
+              (do (save-ctx! ctx)
+                  (let [low (- (stack-address) NATIVE-MARGIN)
+                        high (.native-base ctx)
+                        native-bytes (cast i64 (- high low))
+                        words (/ (- (primitive/cast i64 fp) (primitive/cast i64 (.stack-base ctx))) 8)
+                        stack-words (+ words 2)
+                        mark (h/root-mark ctx)
+                        rs (h/protect! ctx (h/object! ctx o/KIND-VECTOR stack-words 0))
+                        rn (h/protect! ctx (h/object! ctx o/KIND-BYTEVECTOR (+ (+ 512 24) native-bytes) 0))
+                        k (h/object! ctx o/KIND-CONTINUATION 0 0)
+                        base (.stack-base ctx)
+                        stack (h/protected ctx rs)
+                        native (h/protected ctx rn)]
+                    (for i (range 0 stack-words) (o/vector-set! stack i (load (index base i))))
+                    ; The bytevector: low, high, jump buffer, then the native stack.
+                    (let [data (o/bytevector-data native)]
+                      (store! (primitive/cast (ptr u64) data) low)
+                      (store! (primitive/cast (ptr u64) (primitive/index data 8)) high)
+                      (store! (primitive/cast (ptr u64) (primitive/index data 16)) (cast u64 stack-words))
+                      (for i (range 0 512) (set! (index data (+ 24 i)) (load (primitive/index (primitive/cast (ptr u8) jump) i))))
+                      (h/copy-bytes! (primitive/index data (+ 24 512)) (primitive/cast (ptr u8) low) native-bytes))
+                    (o/set-continuation-stack! k stack)
+                    (o/set-continuation-native! k native)
+                    (let [rk (h/protect! ctx k)
+                          proc (h/object! ctx o/KIND-CLOSURE 1 0)]
+                      (o/set-closure-code! proc (get REINSTATE))
+                      (o/closure-set! proc 0 (h/protected ctx rk))
+                      (h/release! ctx mark)
+                      proc))))))))
 
-;;; A continuation procedure called with its n values at fp[3…]: the
-;;; captured stack put back, the frame to return to in `(.aux ctx)`, and the
-;;; value (one, or several as a values object) returned.
+;;; The context, for code that runs again after a longjmp (whose locals are not to be trusted).
+(def SAVED-CTX (var-static u64 0))
+(defn save-ctx! [(ctx (ptr h/Ctx))] (-> void) (set SAVED-CTX (primitive/cast u64 ctx)))
+(defn load-volatile-ctx [] (-> u64) (get SAVED-CTX))
+
+;;; A continuation procedure called with its n values at fp[1…]: the value
+;;; (one, or several as a values object) put in `(.scratch ctx)`, the Scheme
+;;; stack put back, then the native stack, and a longjmp to the capture.
 (defn rt-reinstate :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
   (let [count (primitive/cast i64 n)]
-    (set! (.top ctx) (index fp (+ 3 count)))
-    (let [value (if (= count 1)
-                    (load (index fp 3))
-                    (let [mv (h/object! ctx o/KIND-VALUES count 0)]
-                      (for i (range 0 count) (o/values-set! mv i (load (index fp (+ 3 i)))))
-                      mv))
-          k (o/closure-ref (load (index fp 2)) 0)
-          words (o/continuation-length k)]
-      (room! ctx (.stack-base ctx) (+ words 8))
-      (let [base (.stack-base ctx)]
-        (for i (range 0 words) (store! (index base i) (o/continuation-ref k i)))
-        (set! (.aux ctx) (primitive/cast u64 (index base (- words 2))))
-        (set! (.top ctx) (index base words))
-        value))))
+    (set! (.top ctx) (index fp (+ 1 count)))
+    (set! (.scratch ctx)
+          (if (= count 1)
+              (load (index fp 1))
+              (let [mv (h/object! ctx o/KIND-VALUES count 0)]
+                (for i (range 0 count) (o/values-set! mv i (load (index fp (+ 1 i)))))
+                mv)))
+    (let [k (o/closure-ref (load fp) 0)
+          stack (o/continuation-stack k)
+          native (o/continuation-native k)
+          base (.stack-base ctx)
+          words (o/vector-length stack)]
+      (for i (range 0 words) (store! (index base i) (o/vector-ref stack i)))
+      (set! (.top ctx) (index base words))
+      (save-ctx! ctx)
+      (restore-native! native)
+      o/UNSPECIFIED)))
+
+;;; Where the native stack is now: the address of a local in a frame of its
+;;; own, below its caller's.
+(defn stack-address :inline (Never) [] (-> u64)
+  (let [(mut marker) (: 0 u64)]
+    (primitive/volatile-store! (primitive/cast (ptr u64) (mut marker)) 1)
+    (primitive/cast u64 (primitive/cast (ptr u64) (mut marker)))))
+
+;;; Copies a continuation's native stack back where it was, from below it,
+;;; and jumps into it: frames of a page each are made until one is below
+;;; the region to copy over, and the copy made from there.
+(defn restore-native! :inline (Never) [(native u64)] (-> void)
+  (let [(mut pad) (zeroed (array u8 4096))
+        here (primitive/cast u64 (primitive/cast (ptr u8) (mut pad)))
+        low (load (primitive/cast (ptr u64) (o/bytevector-data native)))]
+    (primitive/volatile-store! (primitive/cast (ptr u8) (mut pad)) (: 1 u8))
+    (if (> here (- low 8192))
+        (do (restore-native! native)
+            ; Not a tail call: each level must keep its frame.
+            (panic "scheme: a continuation returned to the code reinstating it"))
+        (copy-and-jump! native))))
+
+(defn copy-and-jump! :inline (Never) [(native u64)] (-> void)
+  (let [data (o/bytevector-data native)
+        low (load (primitive/cast (ptr u64) data))
+        high (load (primitive/cast (ptr u64) (primitive/index data 8)))
+        jump (primitive/alloc-stack-bytes (: 512 u64))]
+    (when (> (primitive/cast u64 jump) low) (panic "scheme: a continuation's stack would be copied over the code copying it"))
+    ; The jump buffer first, out of the bytevector (which the copy does not touch).
+    (for i (range 0 512) (set! (index (primitive/cast (ptr u8) jump) i) (load (primitive/index data (+ 24 i)))))
+    (h/copy-bytes! (primitive/cast (ptr u8) low) (primitive/index data (+ 24 512)) (cast i64 (- high low)))
+    (esc/longjmp (primitive/cast (ptr u8) jump) 1)))
 
 ;;; ---- values ----
 

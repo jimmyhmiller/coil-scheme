@@ -44,7 +44,8 @@ kind box { value }
 kind cell { value name }
 kind record { type } [value]
 kind record-type { name fields }
-kind continuation { winders } [value]
+# A continuation: the Scheme stack (a vector) and the native stack and registers (a bytevector) as they were.
+kind continuation { stack native }
 kind values [value]
 kind promise { done value }
 kind parameter { value converter }

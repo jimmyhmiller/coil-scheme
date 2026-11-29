@@ -32,63 +32,32 @@
    (w (ptr a/World))
    (x (ptr ex/Expander))
    (compiler (ptr comp/Compiler))
-   (halt u64)])
+   (unused u64)])
 
 (defn closure! [(ctx (ptr h/Ctx)) (code u64)] (-> u64)
   (let [c (h/immortal-object! ctx o/KIND-CLOSURE 0 0)]
     (o/set-closure-code! c code)
     c))
 
-(defn tail-call! [(fp (ptr cir/Func)) (target u32) (args (slice u32))] (-> void)
-  (let [(mut xs) (ArrayList::new [u32] (malloc-allocator))
-        (mut flags) (ArrayList::new [u32] (malloc-allocator))
-        (mut types) (ArrayList::new [u8] (malloc-allocator))]
-    (for x args (push! (mut xs) x) (push! (mut flags) 0))
-    (push! (mut types) (cast u8 cop/T-I64))
-    (cir/call! fp (cir/none) target (primitive/cast (ptr (ArrayList u32)) (mut xs))
-               (primitive/cast (ptr (ArrayList u32)) (mut flags)) (primitive/cast (ptr (ArrayList u8)) (mut types)) false)
-    (do)))
+(defn clip [(s (slice u8))] (-> (slice u8)) (if (> (len s) 300) (subslice s 0 300) s))
 
-;;; The code a stub's body writes, with its five arguments.
-(defn stub! [(c (ptr comp/Compiler)) (which i64)] (-> u64)
-  (let [fp (.func c)]
-    (cir/reset! fp "stub")
-    (cir/set-block! fp (cir/new-block! fp))
-    (let [ctx (cir/arg! fp cop/T-I64 false)
-          frame (cir/arg! fp cop/T-I64 false)
-          x (cir/arg! fp cop/T-I64 false)
-          n (cir/arg! fp cop/T-I64 false)
-          k (cir/arg! fp cop/T-I64 false)]
-      (if (= which 0)
-          ; halt: the end of the stack, where the first frame returns to: back to Coil.
-          (cir/ret1! fp x)
-          ; uncaught: the raise handler's first value. Its argument is in the frame.
-          (do (tail-call! fp (cir/iconst! fp (primitive/cast i64 (primitive/cast (ptr i8) (fnptr-of rt/rt-uncaught))))
-                          [ctx (cir/load-mem! fp cop/T-I64 frame 24 8 false)])
-              (cir/ret1! fp x))))
-    (cir/finish! fp)
-    (backend! c)))
-
-(defn backend! [(c (ptr comp/Compiler))] (-> u64)
-  (comp/backend! c))
-
-;;; Runs `closure` (of no arguments) on an empty stack: its frame at the
-;;; stack's base, returning to halt.
+;;; Runs `closure` (of no arguments) with its frame at the top of the Scheme
+;;; stack: a native call, its value returned.
 (defn call-closure [(vm (ptr Vm)) (closure u64)] (-> u64)
   (let [ctx (.ctx vm)
-        base (.top ctx)]
-    (store! base (.halt vm))
-    (store! (index base 1) 0)
-    (store! (index base 2) closure)
-    (set! (.top ctx) (index base 3))
-    (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))
-          offset (- (primitive/cast i64 base) (primitive/cast i64 (.stack-base ctx)))
-          v (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 base) closure 0 0)]
-      ; The stack may have grown, and moved, meanwhile.
-      (set! (.top ctx) (primitive/cast (ptr u64) (+ (primitive/cast i64 (.stack-base ctx)) offset)))
+        base (.top ctx)
+        saved-native (.native-base ctx)
+        (mut marker) (: 0 u64)]
+    (store! base closure)
+    (set! (.top ctx) (index base 1))
+    ; Continuations copy the native stack from where they are captured up to here.
+    (primitive/volatile-store! (primitive/cast (ptr u64) (mut marker)) 1)
+    (when (= saved-native 0) (set! (.native-base ctx) (primitive/cast u64 (primitive/cast (ptr u64) (mut marker)))))
+    (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))
+          v (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 base) closure 0)]
+      (set! (.top ctx) base)
+      (set! (.native-base ctx) saved-native)
       v)))
-
-(defn clip [(s (slice u8))] (-> (slice u8)) (if (> (len s) 300) (subslice s 0 300) s))
 
 ;;; Compiles and runs a top-level form in the environment `globals`; a
 ;;; syntax error is reported and the form skipped.
@@ -193,16 +162,15 @@
     g))
 
 (defn boot [(level i64)] (-> (ptr Vm))
-  (let [ctx (h/ctx-new 1048576 1048576)
+  (let [ctx (h/ctx-new 1048576 67108864)
         w (a/world-new ctx)
         x (ex/expander-new w)
         raise-cell (ex/global-cell! x (d/intern! ctx "%raise") 0)
         c (comp/compiler-new w level raise-cell)
-        vm (alloc/box! (malloc-allocator) Vm (Vm :ctx ctx :w w :x x :compiler c :halt 0))]
+        vm (alloc/box! (malloc-allocator) Vm (Vm :ctx ctx :w w :x x :compiler c :unused 0))]
     (set VM (primitive/cast u64 vm))
     (code/begin-batch! (.arena c))
-    (set! (.halt vm) (stub! c 0))
-    (o/set-cell-value! raise-cell (closure! ctx (stub! c 1)))
+    (o/set-cell-value! raise-cell (closure! ctx (comp/stub! c comp/STUB-UNCAUGHT)))
     (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "apply") 0) (closure! ctx (comp/stub! c comp/STUB-APPLY)))
     (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "%call/cc") 0) (closure! ctx (comp/stub! c comp/STUB-CALLCC)))
     (rt/set-reinstate-code! (comp/stub! c comp/STUB-REINSTATE))

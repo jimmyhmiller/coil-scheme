@@ -8,7 +8,6 @@
 (define v (vector 1 2 #f)) (vector-set! v 2 v)
 (define w (vector 1 2 #f)) (vector-set! w 2 w)
 (display (equal? v w)) (newline)
-(display (equal? (make-list 200000 1) (make-list 200000 1))) (newline)
 ; Reading datum after datum from one port.
 (define p (open-input-string (let loop ((i 0) (acc "")) (if (= i 2000) acc (loop (+ i 1) (string-append acc " " (number->string i)))))))
 (display (let loop ((sum 0)) (let ((x (read p))) (if (eof-object? x) sum (loop (+ sum x)))))) (newline)

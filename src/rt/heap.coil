@@ -37,10 +37,13 @@
    (pending u64)             ; an object runtime code raised, for compiled code to raise
    (scratch u64)             ; a value runtime code hands to compiled code
    (space (ptr u64))         ; the current space and its size in words
-   (aux u64)                 ; a raw word runtime code hands to compiled code (a frame pointer)
+   (aux u64)                 ; a raw word runtime code hands to compiled code
+   (native-base u64)         ; where on the native stack Scheme was entered: what a continuation copies up to
    ; The rest is the runtime's own.
    (stack-words i64)
    (space-words i64)
+   (spare (ptr u64))         ; the other semispace, collected into next, and its size in words
+   (spare-words i64)
    (roots (ArrayList u64))
    (cells (ArrayList u64))
    (symbols (HashMap (slice u8) u64))
@@ -68,15 +71,25 @@
     (when (= (primitive/cast u64 p) 0) (panic "scheme: out of memory ({} words)" n))
     (primitive/cast (ptr u64) p)))
 
+;;; The Scheme stack: one reservation, never moved (compiled code keeps
+;;; frame addresses in registers across calls), its pages made as they are
+;;; touched.
+(defn reserve-stack [(words i64)] (-> (ptr u64))
+  (let [p (mmap (primitive/cast (ptr u8) 0) (* words 8) 3 (os/os-pick (: 0x4022 i32) (: 0x1002 i32) (: 0x22 i32)) -1 0)]
+    (when (= (primitive/cast i64 p) -1) (panic "scheme: cannot reserve the stack ({} words)" words))
+    (primitive/cast (ptr u64) p)))
+
+(extern mmap :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+
 (defn ctx-new [(heap-words i64) (stack-words i64)] (-> (ptr Ctx))
   (let [a (malloc-allocator)
         space (words heap-words)
-        stack (words stack-words)]
+        stack (reserve-stack stack-words)]
     (alloc/box! a Ctx
                 (Ctx :hp space :limit (index space heap-words) :top stack
                      :stack-base stack :stack-limit (index stack (- stack-words STACK-SLACK))
-                     :pending o/FALSE :scratch o/FALSE :space space :aux 0 :stack-words stack-words
-                     :space-words heap-words
+                     :pending o/FALSE :scratch o/FALSE :space space :aux 0 :native-base 0 :stack-words stack-words
+                     :space-words heap-words :spare (words heap-words) :spare-words heap-words
                      :roots (ArrayList::new [u64] a) :cells (ArrayList::new [u64] a)
                      :symbols (HashMap::new [(slice u8) u64] a (keyops))
                      :immortal-hp (primitive/cast (ptr u64) 0) :immortal-end (primitive/cast (ptr u64) 0)
@@ -209,14 +222,15 @@
                       (store! slot moved)))))))
       :else (do))))
 
-;;; Copies everything live into a new space with room for `need` more words.
+;;; Copies everything live into the spare space, which is made big enough for
+;;; it and `need` more words; the old space becomes the spare.
 (defn collect! [(ctx (ptr Ctx)) (need i64)] (-> void)
   (let [old (.space ctx)
         old-words (.space-words ctx)
         used (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 old)) 8)
         ; Room for everything there might be, and what is asked for, twice over.
-        size (let [want (* 2 (+ used need))] (if (> want old-words) want old-words))
-        new (words size)
+        size (take-spare! ctx (let [want (* 2 (+ used need))] (if (> want old-words) want old-words)))
+        new (.spare ctx)
         lo (primitive/cast u64 old)
         hi (primitive/cast u64 (index old old-words))]
     (set! (.hp ctx) new)
@@ -245,14 +259,15 @@
     (let [live (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 new)) 8)]
       (set! (.collections ctx) (+ (.collections ctx) 1))
       (set! (.copied-words ctx) (+ (.copied-words ctx) live))
-      (free (primitive/cast (ptr i8) old))
+      (set! (.spare ctx) old)
+      (set! (.spare-words ctx) old-words)
       (set! (.space ctx) new)
       (set! (.space-words ctx) size)
       (set! (.limit ctx) (index new size))
       ; A space at least four times what is live, so collections stay rare.
       (when (> (* 4 (+ live need)) size)
-        (let [bigger (* 4 (+ live need))
-              (mut fresh) (words bigger)]
+        (let [bigger (take-spare! ctx (* 4 (+ live need)))
+              fresh (.spare ctx)]
           (set! (.hp ctx) fresh)
           (set! (.space ctx) fresh)
           (set! (.space-words ctx) bigger)
@@ -260,7 +275,7 @@
           (copy-again! ctx new size))))))
 
 ;;; Everything in the space at `from` (of `size` words, just collected into)
-;;; copied into the current space, which is bigger.
+;;; copied into the current space, which is bigger; `from` becomes the spare.
 (defn copy-again! [(ctx (ptr Ctx)) (from (ptr u64)) (size i64)] (-> void)
   (let [lo (primitive/cast u64 from)
         hi (primitive/cast u64 (index from size))
@@ -285,20 +300,19 @@
               (do (forward! ctx lo hi scan)
                   (forward! ctx lo hi (index scan 1))
                   (set! scan (index scan 2)))))))
-    (free (primitive/cast (ptr i8) from))))
+    (set! (.spare ctx) from)
+    (set! (.spare-words ctx) size)))
 
-;;; ---- the Scheme stack ----
+;;; The spare semispace made at least `want` words, replaced if it is smaller;
+;;; returns its size.
+(defn take-spare! [(ctx (ptr Ctx)) (want i64)] (-> i64)
+  (when (< (.spare-words ctx) want)
+    (free (primitive/cast (ptr i8) (.spare ctx)))
+    (set! (.spare ctx) (words want))
+    (set! (.spare-words ctx) want))
+  (.spare-words ctx))
 
-;;; The stack made bigger, its frames moved with it. Frames hold no addresses
-;;; of the stack, so moving them is a copy. Returns how far it moved, in bytes.
-(defn grow-stack! [(ctx (ptr Ctx))] (-> i64)
-  (let [old (.stack-base ctx)
-        words (* 2 (.stack-words ctx))
-        new (primitive/cast (ptr u64) (realloc (primitive/cast (ptr i8) old) (cast u64 (* words 8))))
-        delta (- (primitive/cast i64 new) (primitive/cast i64 old))]
-    (when (= (primitive/cast u64 new) 0) (panic "scheme: out of memory for the stack ({} words)" words))
-    (set! (.stack-base ctx) new)
-    (set! (.stack-words ctx) words)
-    (set! (.stack-limit ctx) (index new (- words STACK-SLACK)))
-    (set! (.top ctx) (primitive/cast (ptr u64) (+ (primitive/cast i64 (.top ctx)) delta)))
-    delta))
+
+(defn copy-bytes! [(to (ptr u8)) (from (ptr u8)) (n i64)] (-> void)
+  (memcpy (primitive/cast (ptr i8) to) (primitive/cast (ptr i8) from) (cast u64 n))
+  (do))

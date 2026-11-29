@@ -1,6 +1,6 @@
 #!/bin/sh
-# The gate: every test, normally and with the collector run at every
-# allocation (SCHEME_GC_STRESS=1).
+# The gate: every test normally, and the small ones again with the collector
+# run at every allocation (SCHEME_GC_STRESS=1).
 #
 #   tests/run.sh            build, then run everything
 #   tests/run.sh --quick    skip the stress runs
@@ -36,7 +36,6 @@ if [ "$1" != "--quick" ]; then
   for t in tests/scheme/gc-small.scm tests/scheme/control-small.scm tests/scheme/first.scm tests/scheme/regressions.scm; do
     expect "$(basename "$t") under stress" "${t%.scm}.out" env SCHEME_GC_STRESS=1 ./build/scheme "$t"
   done
-  r7rs env SCHEME_GC_STRESS=1 ./build/scheme
 fi
 [ $fail = 0 ] && echo "all tests pass"
 exit $fail

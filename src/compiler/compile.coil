@@ -106,13 +106,68 @@
    ; Per clause: the block that fills its slots, filled once the frame's size is known.
    (inits (ArrayList u32))
    (init-from (ArrayList i64))
-   (init-next (ArrayList u32))])
+   (init-next (ArrayList u32))
+   ; What is evaluated after the expression being compiled, innermost last:
+   ; nodes whose variables are therefore still needed.
+   (after (ArrayList i64))
+   ; By node: the variables of this procedure it refers to (SELF for any it
+   ; reaches through the closure), each once.
+   (uses (HashMap i64 (ptr (ArrayList i64))))])
 
 (defn world [(p (ptr Proc))] (-> (ptr a/World)) (.w (.c p)))
 (defn g [(p (ptr Proc))] (-> (ptr e/Gen)) (.g p))
 
 (defn get-or [(m (HashMap i64 i64)) (key i64)] (-> i64)
   (match (get m key) (Some [v] v) (None [] -1)))
+
+;;; ---- liveness ----
+
+(defn own? [(p (ptr Proc)) (v i64)] (-> bool) (= (.lam (a/var (world p) v)) (.lam p)))
+
+(defn add-use! [(out (mut (ArrayList i64))) (id i64)] (-> void)
+  (unless (block :has (for x out (when (= x id) (return-from :has true))) false) (push! (mut out) id)))
+
+(defn uses-into! [(p (ptr Proc)) (i i64) (out (mut (ArrayList i64)))] (-> void)
+  (let [w (world p)
+        n (a/node w i)
+        k (.kind n)]
+    (cond
+      (or (= k a/N-LOCAL) (= k a/N-SET-LOCAL))
+        (do (add-use! (mut out) (if (own? p (.a n)) (.a n) e/SELF))
+            (when (= k a/N-SET-LOCAL) (uses-into! p (.b n) (mut out))))
+      (or (= k a/N-SET-GLOBAL) (= k a/N-DEFINE)) (uses-into! p (.b n) (mut out))
+      (= k a/N-IF) (do (uses-into! p (.a n) (mut out)) (uses-into! p (.b n) (mut out)) (uses-into! p (.c n) (mut out)))
+      (= k a/N-LAMBDA)
+        (for f (.free (a/lam w (.a n))) (add-use! (mut out) (if (own? p f) f e/SELF)))
+      (or (= k a/N-SEQ) (= k a/N-PRIM)) (for j (range 0 (.count n)) (uses-into! p (a/kid w n j) (mut out)))
+      (= k a/N-CALL) (do (uses-into! p (.a n) (mut out)) (for j (range 0 (.count n)) (uses-into! p (a/kid w n j) (mut out))))
+      (or (= k a/N-LET) (= k a/N-LETREC))
+        (do (for j (range 0 (/ (.count n) 2)) (uses-into! p (a/kid w n (+ (* j 2) 1)) (mut out)))
+            (uses-into! p (.b n) (mut out)))
+      :else (do))))
+
+(defn uses [(p (ptr Proc)) (i i64)] (-> (ptr (ArrayList i64)))
+  (match (get (.uses p) i)
+    (Some [l] l)
+    (None [] (let [(mut out) (ArrayList::new [i64] (malloc-allocator))]
+               (uses-into! p i (mut out))
+               (let [l (alloc/box! (malloc-allocator) (ArrayList i64) out)]
+                 (set! (mut (.uses p)) i l)
+                 l)))))
+
+;;; Tells the safepoint about to be written what is needed after it: what
+;;; the nodes still to be evaluated refer to.
+(defn mark-live! [(p (ptr Proc))] (-> void)
+  (let [gg (g p)]
+    (clear! (mut (.live gg)))
+    (set! (.live-all gg) false)
+    (for i (.after p)
+      (for id (load (uses p i)) (set! (mut (.live gg)) id true)))))
+
+(defn after-push! [(p (ptr Proc)) (i i64)] (-> void) (push! (mut (.after p)) i))
+(defn after-mark [(p (ptr Proc))] (-> i64) (len (.after p)))
+(defn after-pop! [(p (ptr Proc)) (mark i64)] (-> void)
+  (while (> (len (.after p)) mark) (pop! (mut (.after p)))))
 
 ;;; Binds Scheme variable `v` to a new CIR variable with a slot, in scope, holding `x`.
 (defn bind! [(p (ptr Proc)) (v i64) (x u32)] (-> void)
@@ -121,7 +176,7 @@
     (e/def! (g p) cv x)
     (set! (mut (.vars p)) v (cast i64 cv))
     (set! (mut (.slots p)) v slot)
-    (e/scope-push! (g p) cv slot)))
+    (e/scope-push! (g p) cv slot v)))
 
 ;;; What variable `v` holds where it is: its box, if it is boxed.
 (defn raw-var [(p (ptr Proc)) (v i64)] (-> u32)
@@ -136,8 +191,8 @@
   (let [x (raw-var p v)]
     (if (boxed? (world p) v) (e/ld (g p) x o/BOX-VALUE) x)))
 
-;;; Whether evaluating node `i` can collect (or return here through a call):
-;;; a value computed before it and used after must then be a temporary.
+;;; Whether evaluating node `i` can collect: a value computed before it and
+;;; used after must then be a temporary.
 (defn may-collect? [(w (ptr a/World)) (i i64)] (-> bool)
   (let [n (a/node w i)
         k (.kind n)]
@@ -151,15 +206,13 @@
       :else true)))
 
 ;;; The values of nodes `xs`, in order; each one that a later one could
-;;; invalidate is held in a temporary. Returns the CIR variables (temporaries)
-;;; or values, and which are which.
+;;; invalidate is held in a temporary.
 (defstruct Held [(value u32) (temp bool)])
 
 (defn evaluate-all [(p (ptr Proc)) (xs (slice i64))] (-> (ArrayList Held))
   (let [w (world p)
         (mut out) (ArrayList::new [Held] (malloc-allocator))
         (mut later) (ArrayList::new [bool] (malloc-allocator))]
-    ; later[i]: whether something after xs[i] may collect.
     (for _ xs (push! (mut later) false))
     (let [(mut any) false (mut i) (- (len xs) 1)]
       (while (>= i 0)
@@ -167,10 +220,13 @@
         (when (may-collect? w (get xs i)) (set! any true))
         (set! i (- i 1))))
     (for i (range 0 (len xs))
-      (let [v (value p (get xs i))]
-        (if (get later i)
-            (push! (mut out) (Held :value (e/temp! (g p) v) :temp true))
-            (push! (mut out) (Held :value v :temp false)))))
+      (let [mark (after-mark p)]
+        (for j (range (+ i 1) (len xs)) (after-push! p (get xs j)))
+        (let [v (value p (get xs i))]
+          (after-pop! p mark)
+          (if (get later i)
+              (push! (mut out) (Held :value (e/temp! (g p) v) :temp true))
+              (push! (mut out) (Held :value v :temp false))))))
     (free! (mut later))
     out))
 
@@ -185,15 +241,14 @@
 ;;; Node `i` in tail position: its value returned, or a tail call made.
 (defn tail! [(p (ptr Proc)) (i i64)] (-> void)
   (let [v (expr p i true)]
-    (unless (e/terminated? (g p)) (return! p v))))
-
-(defn return! [(p (ptr Proc)) (v u32)] (-> void)
-  (let [gg (g p)
-        fr (e/frame gg)]
-    (e/c-call! gg (e/ld gg fr 0) [(.ctxv gg) fr v (e/k gg 1) (e/ld gg fr 8)] true)
-    (do)))
+    (unless (e/terminated? (g p)) (cir/ret1! (.fp (g p)) v) (do))))
 
 (defn unspecified [(p (ptr Proc))] (-> u32) (e/ku (g p) o/UNSPECIFIED))
+
+;;; A safepoint that never returns here: nothing need be kept.
+(defn nothing-live! [(p (ptr Proc))] (-> void)
+  (clear! (mut (.live (g p))))
+  (set! (.live-all (g p)) false))
 
 ;;; The global in `cell`, raising if it has no value yet.
 (defn global-value [(p (ptr Proc)) (cell u64)] (-> u32)
@@ -203,6 +258,7 @@
         ok (e/block! gg)]
     (e/branch! gg (e/eq gg v (e/ku gg o/UNDEFINED)) bad ok)
     (e/at! gg bad)
+    (nothing-live! p)
     (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound)) [(e/ku gg cell)])
     (cir/unreachable! (.fp gg))
     (e/at! gg ok)
@@ -238,9 +294,19 @@
           (unspecified p))
       (= k a/N-IF) (if-expr p n tail)
       (= k a/N-SEQ)
-        (do (for j (range 0 (- (.count n) 1)) (value p (a/kid w n j)))
+        (do (for j (range 0 (- (.count n) 1))
+              (let [mark (after-mark p)]
+                (for m (range (+ j 1) (.count n)) (after-push! p (a/kid w n m)))
+                (value p (a/kid w n j))
+                (after-pop! p mark)))
             (expr p (a/kid w n (- (.count n) 1)) tail))
-      (= k a/N-LAMBDA) (closure p (.a n) (cast i64 -1) (ArrayList::new [i64] (malloc-allocator)))
+      (= k a/N-LAMBDA)
+        (let [mark (after-mark p)]
+          ; Its free variables are read after it is allocated.
+          (after-push! p i)
+          (let [c (closure p (.a n) (cast i64 -1) (ArrayList::new [i64] (malloc-allocator)))]
+            (after-pop! p mark)
+            c))
       (= k a/N-CALL) (call-expr p n tail)
       (= k a/N-PRIM)
         (let [(mut kids) (ArrayList::new [i64] (malloc-allocator))]
@@ -250,6 +316,7 @@
                 (mut args) (ArrayList::new [u32] (malloc-allocator))]
             (for h held (push! (mut args) (held-value p h)))
             (e/scope-pop! gg mark)
+            (mark-live! p)
             (pc/emit! gg (.a n) (slice args))))
       (= k a/N-LET) (let-expr p n tail)
       (= k a/N-LETREC) (letrec-expr p n tail)
@@ -257,39 +324,49 @@
 
 (defn if-expr [(p (ptr Proc)) (n a/Node) (tail bool)] (-> u32)
   (let [gg (g p)
-        c (value p (.a n))
-        yes (e/block! gg)
-        no (e/block! gg)]
-    (e/branch! gg (e/truthy gg c) yes no)
-    (if tail
-        (do (e/at! gg yes) (tail! p (.b n))
-            (e/at! gg no) (tail! p (.c n))
-            0)
-        (let [result (e/var! gg)
-              join (e/block! gg)]
-          (e/at! gg yes)
-          (e/def! gg result (value p (.b n)))
-          (e/br! gg join)
-          (e/at! gg no)
-          (e/def! gg result (value p (.c n)))
-          (e/br! gg join)
-          (e/at! gg join)
-          (e/use gg result)))))
+        mark (after-mark p)]
+    (after-push! p (.b n))
+    (after-push! p (.c n))
+    (let [c (value p (.a n))
+          yes (e/block! gg)
+          no (e/block! gg)]
+      (after-pop! p mark)
+      (e/branch! gg (e/truthy gg c) yes no)
+      (if tail
+          (do (e/at! gg yes) (tail! p (.b n))
+              (e/at! gg no) (tail! p (.c n))
+              0)
+          (let [result (e/var! gg)
+                join (e/block! gg)]
+            (e/at! gg yes)
+            (e/def! gg result (value p (.b n)))
+            (e/br! gg join)
+            (e/at! gg no)
+            (e/def! gg result (value p (.c n)))
+            (e/br! gg join)
+            (e/at! gg join)
+            (e/use gg result))))))
 
 (defn let-expr [(p (ptr Proc)) (n a/Node) (tail bool)] (-> u32)
   (let [w (world p)
         gg (g p)
-        mark (e/scope-mark gg)]
-    (for j (range 0 (/ (.count n) 2))
+        mark (e/scope-mark gg)
+        count (/ (.count n) 2)]
+    (for j (range 0 count)
       (let [v (a/kid w n (* j 2))
-            x (value p (a/kid w n (+ (* j 2) 1)))]
-        (bind! p v (if (boxed? w v) (make-box p x) x))))
+            amark (after-mark p)]
+        (for m (range (+ j 1) count) (after-push! p (a/kid w n (+ (* m 2) 1))))
+        (after-push! p (.b n))
+        (let [x (value p (a/kid w n (+ (* j 2) 1)))]
+          (bind! p v (if (boxed? w v) (make-box p x) x))
+          (after-pop! p amark))))
     (let [r (expr p (.b n) tail)]
       (e/scope-pop! gg mark)
       r)))
 
 (defn make-box [(p (ptr Proc)) (x u32)] (-> u32)
   (let [gg (g p)]
+    (mark-live! p)
     (e/prim-begin! gg)
     (e/case-begin! gg)
     (e/case-end! gg (e/alloc-object gg o/KIND-BOX 0 [x]))
@@ -304,7 +381,11 @@
         gg (g p)
         mark (e/scope-mark gg)
         count (/ (.count n) 2)
+        amark (after-mark p)
         (mut lambdas) (ArrayList::new [i64] (malloc-allocator))]
+    ; Everything the letrec does may still need everything it refers to.
+    (for j (range 0 count) (after-push! p (a/kid w n (+ (* j 2) 1))))
+    (after-push! p (.b n))
     (for j (range 0 count)
       (let [v (a/kid w n (* j 2))]
         (bind! p v (if (boxed? w v) (make-box p (e/ku gg o/UNDEFINED)) (e/ku gg o/UNDEFINED)))))
@@ -314,7 +395,6 @@
         (when (and (= (.kind init) a/N-LAMBDA) (not (boxed? w v)))
           (push! (mut lambdas) v)
           (e/def! gg (cast u32 (get-or (.vars p) v)) (closure p (.a init) v lambdas)))))
-    ; Each closure's values that are the letrec's own procedures, now that they all exist.
     (for j (range 0 count)
       (let [v (a/kid w n (* j 2))
             init (a/node w (a/kid w n (+ (* j 2) 1)))]
@@ -333,6 +413,7 @@
             (if (boxed? w v)
                 (e/st! gg (raw-var p v) o/BOX-VALUE x)
                 (e/def! gg (cast u32 (get-or (.vars p) v)) x))))))
+    (after-pop! p amark)
     (let [r (expr p (.b n) tail)]
       (e/scope-pop! gg mark)
       r)))
@@ -346,6 +427,7 @@
         nfree (len (.free lam))
         code-address (get (.code-of (.c p)) l)]
     (when (= code-address 0) (fail "a procedure is made before its code is compiled"))
+    (mark-live! p)
     (e/prim-begin! gg)
     (e/case-begin! gg)
     (let [(mut fields) (ArrayList::new [u32] (malloc-allocator))]
@@ -354,7 +436,6 @@
       (e/case-end! gg (e/alloc-object gg o/KIND-CLOSURE nfree (slice fields))))
     (e/slow-case! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-closure)) [(e/ku gg code-address) (e/k gg nfree)])
     (let [cl (e/prim-end! gg)]
-      ; Its values: each free variable as it is here (a box for a boxed one).
       (for f (range 0 nfree)
         (let [fv (get (.free lam) f)]
           (unless (or (= fv self-var) (block :is (for x pending (when (= x fv) (return-from :is true))) false))
@@ -371,10 +452,14 @@
     (e/at! gg is-object)
     (e/branch! gg (e/kind-is gg f o/KIND-CLOSURE) ok bad)
     (e/at! gg bad)
+    (nothing-live! p)
     (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure)) [f])
     (cir/unreachable! (.fp gg))
     (e/at! gg ok)))
 
+;;; A call: in tail position a native tail call from this frame; otherwise a
+;;; native call with the callee's frame just above this one, what is still
+;;; needed stored around it.
 (defn call-expr [(p (ptr Proc)) (n a/Node) (tail bool)] (-> u32)
   (let [w (world p)
         gg (g p)
@@ -389,30 +474,22 @@
       (for j (range 0 nargs) (push! (mut args) (held-value p (get held (+ j 1)))))
       (e/scope-pop! gg mark)
       (check-procedure! p f)
-      (do
-        (if tail
-            (let [fr (e/frame gg)]
-              (e/st! gg fr 16 f)
-              (for j (range 0 nargs) (e/st! gg fr (* 8 (+ j 3)) (get args j)))
-              (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gg) fr f (e/k gg nargs) (e/k gg 0)] true)
-              0)
-            (do
-              (e/spill! gg)
-              (let [fr (e/frame gg)
-                    callee (e/add gg fr (.frame-bytes gg))
-                    ret (e/block! gg)
-                    rk (* 2 (+ (len (.returns gg)) 1))]
-                (push! (mut (.returns gg)) ret)
-                (e/st! gg callee 0 (e/ld gg (e/use gg (.self p)) o/CLOSURE-CODE))
-                (e/st! gg callee 8 (e/k gg rk))
-                (e/st! gg callee 16 f)
-                (for j (range 0 nargs) (e/st! gg callee (* 8 (+ j 3)) (get args j)))
-                (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gg) callee f (e/k gg nargs) (e/k gg 0)] true)
-                ; Where it returns to: the frame is below the callee's, the variables reloaded.
-                (e/at! gg ret)
-                (e/def! gg (.frame gg) (e/sub gg (.fpv gg) (.frame-bytes gg)))
+      (if tail
+          (let [fr (e/frame gg)]
+            (e/st! gg fr (* 8 e/SELF-SLOT) f)
+            (for j (range 0 nargs) (e/st! gg fr (* 8 (+ j e/ARGS)) (get args j)))
+            (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gg) fr f (e/k gg nargs)] true)
+            0)
+          (do
+            (mark-live! p)
+            (e/spill! gg)
+            (let [fr (e/frame gg)
+                  callee (e/add gg fr (.frame-bytes gg))]
+              (e/st! gg callee (* 8 e/SELF-SLOT) f)
+              (for j (range 0 nargs) (e/st! gg callee (* 8 (+ j e/ARGS)) (get args j)))
+              (let [r (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gg) callee f (e/k gg nargs)] false)]
                 (e/reload! gg)
-                (.xv gg))))))))
+                r)))))))
 
 ;;; ---- a procedure's CIR ----
 
@@ -426,37 +503,35 @@
                       :slots (HashMap::new-scalar [i64 i64] (malloc-allocator))
                       :free (HashMap::new-scalar [i64 i64] (malloc-allocator))
                       :inits (ArrayList::new [u32] (malloc-allocator)) :init-from (ArrayList::new [i64] (malloc-allocator))
-                      :init-next (ArrayList::new [u32] (malloc-allocator)))
+                      :init-next (ArrayList::new [u32] (malloc-allocator))
+                      :after (ArrayList::new [i64] (malloc-allocator))
+                      :uses (HashMap::new-scalar [i64 (ptr (ArrayList i64))] (malloc-allocator)))
         pp (primitive/cast (ptr Proc) (mut p))]
     (cir/reset! fp "scheme")
     (for i (range 0 (len (.free lam))) (set! (mut (.free p)) (get (.free lam) i) i))
     (let [b0 (cir/new-block! fp)
-          dispatch (cir/new-block! fp)
-          entry (cir/new-block! fp)
           raise (cir/new-block! fp)]
       (cir/set-block! fp b0)
       (set! (.ctxv gen) (cir/arg! fp cop/T-I64 false))
       (set! (.fpv gen) (cir/arg! fp cop/T-I64 false))
       (set! (.xv gen) (cir/arg! fp cop/T-I64 false))
       (set! (.nv gen) (cir/arg! fp cop/T-I64 false))
-      (set! (.kv gen) (cir/arg! fp cop/T-I64 false))
       (set! (.frame-bytes gen) (cir/const! fp cop/T-I64 0 0))
       (set! (.frame gen) (e/var! gg))
       (set! (.self p) (e/var! gg))
       (set! (.raise-block gen) raise)
-      (cir/br! fp dispatch)
-      ; Entering: the stack grown if the frame does not fit; then the clause the argument count picks.
-      (cir/set-block! fp entry)
       (e/def! gg (.frame gen) (.fpv gen))
-      (let [grow (e/block! gg)
+      ; The frame must fit in the stack: the stack does not move, so too deep is an error.
+      (let [over (e/block! gg)
             fits (e/block! gg)]
-        (e/branch! gg (e/ult gg (e/ld gg (.ctxv gen) h/CTX-STACK-LIMIT) (e/add gg (e/frame gg) (.frame-bytes gen))) grow fits)
-        (e/at! gg grow)
-        (e/def! gg (.frame gen) (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-grow-stack)) [(e/frame gg)]))
-        (e/br! gg fits)
+        (e/branch! gg (e/ult gg (e/ld gg (.ctxv gen) h/CTX-STACK-LIMIT) (e/add gg (e/frame gg) (.frame-bytes gen))) over fits)
+        (e/at! gg over)
+        (nothing-live! pp)
+        (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow)) [(e/frame gg)])
+        (cir/unreachable! fp)
         (e/at! gg fits))
       (e/def! gg (.self p) (.xv gen))
-      (e/scope-push! gg (.self p) 2)
+      (e/scope-push! gg (.self p) e/SELF-SLOT e/SELF)
       (for ci (.clauses lam)
         (let [cl (a/clause w ci)
               nreq (.count cl)
@@ -468,34 +543,30 @@
           (e/at! gg yes)
           (let [mark (e/scope-mark gg)
                 saved-slots (.slots gen)]
-            (set! (.slots gen) (+ 3 (+ nreq (if (>= (.rest cl) 0) 1 0))))
+            (set! (.slots gen) (+ e/ARGS (+ nreq (if (>= (.rest cl) 0) 1 0))))
             (when (>= (.rest cl) 0)
-              (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-rest)) [(e/frame gg) (e/k gg (+ 3 nreq)) (.nv gen)]))
+              (set! (.live-all gen) true)
+              (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-rest)) [(e/frame gg) (e/k gg (+ e/ARGS nreq)) (.nv gen)]))
             (e/br! gg init)
             (push! (mut (.inits p)) init)
-            (push! (mut (.init-from p)) (+ 3 (+ nreq (if (>= (.rest cl) 0) 1 0))))
+            (push! (mut (.init-from p)) (+ e/ARGS (+ nreq (if (>= (.rest cl) 0) 1 0))))
             (push! (mut (.init-next p)) body)
             (e/at! gg body)
-            ; The parameters, from the frame.
             (for j (range 0 nreq)
-              (let [v (get (.kids w) (+ (.first cl) j))]
-                (bind-param! pp v (+ 3 j))))
-            (when (>= (.rest cl) 0) (bind-param! pp (.rest cl) (+ 3 nreq)))
+              (bind-param! pp (get (.kids w) (+ (.first cl) j)) (+ e/ARGS j)))
+            (when (>= (.rest cl) 0) (bind-param! pp (.rest cl) (+ e/ARGS nreq)))
             (tail! pp (.body cl))
             (e/scope-pop! gg mark)
             (set! (.slots gen) (if (> (.slots gen) saved-slots) (.slots gen) saved-slots)))
           (e/at! gg no)))
       ; No clause takes this many arguments.
+      (nothing-live! pp)
       (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-arity)) [(e/frame gg) (.nv gen)])
       (cir/unreachable! fp)
       ; Raising what a routine left pending: a tail call of the raise handler.
       (e/at! gg raise)
-      (let [fr (e/frame gg)
-            handler (e/ld gg (e/ku gg (.raise-cell c)) o/CELL-VALUE)]
-        (e/st! gg fr 16 handler)
-        (e/st! gg fr 24 (e/ld gg (.ctxv gen) h/CTX-PENDING))
-        (e/c-call! gg (e/ld gg handler o/CLOSURE-CODE) [(.ctxv gen) fr handler (e/k gg 1) (e/k gg 0)] true))
-      ; The frame's size known: its slots filled on entry, and the dispatch on k.
+      (raise-pending! gg (.raise-cell c))
+      ; The frame's size known: its slots filled on entry.
       (let [slots (.slots gen)]
         (when (> slots (- h/STACK-SLACK 64)) (fail "a procedure needs more frame slots than the stack's slack"))
         (set! (.imm (cir/val fp (.frame-bytes gen))) (* 8 slots))
@@ -504,27 +575,27 @@
           (for s (range (get (.init-from p) i) slots)
             (e/st! gg (e/frame gg) (* 8 s) (e/ku gg o/UNSPECIFIED)))
           (cir/br! fp (get (.init-next p) i))))
-      (cir/set-block! fp dispatch)
-      (let [(mut values) (ArrayList::new [u64] (malloc-allocator))
-            (mut targets) (ArrayList::new [u32] (malloc-allocator))]
-        (push! (mut values) 0)
-        (push! (mut targets) entry)
-        (for i (range 0 (len (.returns gen)))
-          (push! (mut values) (cast u64 (* 2 (+ i 1))))
-          (push! (mut targets) (get (.returns gen) i)))
-        (cir/switch! fp (.kv gen) entry (primitive/cast (ptr (ArrayList u64)) (mut values))
-                     (primitive/cast (ptr (ArrayList u32)) (mut targets))))
       (cir/finish! fp))
     (e/gen-free! gg)))
+
+;;; A tail call of the raise handler with what is pending, from this frame.
+(defn raise-pending! [(gg (ptr e/Gen)) (raise-cell u64)] (-> void)
+  (let [fr (e/frame gg)
+        handler (e/ld gg (e/ku gg raise-cell) o/CELL-VALUE)]
+    (e/st! gg fr (* 8 e/SELF-SLOT) handler)
+    (e/st! gg fr (* 8 e/ARGS) (e/ld gg (.ctxv gg) h/CTX-PENDING))
+    (e/c-call! gg (e/ld gg handler o/CLOSURE-CODE) [(.ctxv gg) fr handler (e/k gg 1)] true)
+    (do)))
 
 (defn bind-param! [(p (ptr Proc)) (v i64) (slot i64)] (-> void)
   (let [gg (g p)
         cv (e/var! gg)
         x (e/ld gg (e/frame gg) (* 8 slot))]
+    (set! (.live-all gg) true)
     (e/def! gg cv (if (boxed? (world p) v) (make-box p x) x))
     (set! (mut (.vars p)) v (cast i64 cv))
     (set! (mut (.slots p)) v slot)
-    (e/scope-push! gg cv slot)
+    (e/scope-push! gg cv slot v)
     ; A boxed parameter's slot holds its box from now on.
     (when (boxed? (world p) v) (e/st! gg (e/frame gg) (* 8 slot) (e/use gg cv)))))
 
@@ -570,10 +641,11 @@
 (const STUB-APPLY 0)
 (const STUB-CALLCC 1)
 (const STUB-REINSTATE 2)
+(const STUB-UNCAUGHT 3)
 
-;;; One of the procedures that move frames about: `apply`, `call/cc`, and
-;;; the code of every continuation. Each calls a runtime routine that does
-;;; the moving and then tail-calls where the routine says.
+;;; One of the procedures that move frames about: `apply`, `call/cc`, the
+;;; code of every continuation, and the raise handler before the library has
+;;; one. Each calls a runtime routine that does the moving.
 (defn stub! [(c (ptr Compiler)) (which i64)] (-> u64)
   (let [fp (.func c)
         (mut gen) (e/gen-new (.ctx c) fp (.raise-cell c))
@@ -586,38 +658,46 @@
       (set! (.fpv gen) (cir/arg! fp cop/T-I64 false))
       (set! (.xv gen) (cir/arg! fp cop/T-I64 false))
       (set! (.nv gen) (cir/arg! fp cop/T-I64 false))
-      (set! (.kv gen) (cir/arg! fp cop/T-I64 false))
-      (set! (.frame-bytes gen) (cir/const! fp cop/T-I64 32 0))
+      (set! (.frame-bytes gen) (cir/const! fp cop/T-I64 16 0))
       (set! (.frame gen) (e/var! gg))
       (set! (.raise-block gen) raise)
+      (set! (.live-all gen) true)
       (e/def! gg (.frame gen) (.fpv gen))
       (cond
         (= which STUB-APPLY)
           (let [count (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-spread)) [(e/frame gg) (.nv gen)])]
             (e/raise-if-error! gg count)
-            (let [fr (e/ld gg (.ctxv gen) h/CTX-AUX)
-                  f (e/ld gg fr 16)
-                  n (e/sar gg count (e/k gg 1))]
-              (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gen) fr f n (e/k gg 0)] true)))
-        (= which STUB-CALLCC)
-          (let [k (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-capture)) [(e/frame gg)])]
-            (e/raise-if-error! gg k)
             (let [fr (e/frame gg)
-                  f (e/ld gg fr 24)]
-              (e/st! gg fr 16 f)
-              (e/st! gg fr 24 k)
-              (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gen) fr f (e/k gg 1) (e/k gg 0)] true)))
-        :else
+                  f (e/ld gg fr (* 8 e/SELF-SLOT))
+                  n (e/sar gg count (e/k gg 1))]
+              (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gen) fr f n] true)))
+        (= which STUB-CALLCC)
+          ; The capture returns twice: once with the continuation, which f is
+          ; called with; again, when the continuation is called, with its value,
+          ; which is call/cc's.
+          (let [k (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-capture)) [(e/frame gg)])
+                again (e/block! gg)
+                first (e/block! gg)]
+            (e/raise-if-error! gg k)
+            (e/branch! gg (e/ne gg (e/ld gg (.ctxv gen) h/CTX-AUX) (e/k gg 0)) again first)
+            (e/at! gg again)
+            (cir/ret1! fp k)
+            (e/at! gg first)
+            (let [fr (e/frame gg)
+                  f (e/ld gg fr (* 8 e/ARGS))]
+              (e/st! gg fr (* 8 e/SELF-SLOT) f)
+              (e/st! gg fr (* 8 e/ARGS) k)
+              (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gen) fr f (e/k gg 1)] true)))
+        (= which STUB-REINSTATE)
           (let [v (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-reinstate)) [(e/frame gg) (.nv gen)])]
+            ; It does not return unless it raised.
             (e/raise-if-error! gg v)
-            (let [fr (e/ld gg (.ctxv gen) h/CTX-AUX)]
-              (e/c-call! gg (e/ld gg fr 0) [(.ctxv gen) fr v (e/k gg 1) (e/ld gg fr 8)] true))))
+            (cir/unreachable! fp))
+        :else
+          (do (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-uncaught)) [(e/ld gg (e/frame gg) (* 8 e/ARGS))])
+              (cir/ret1! fp (e/ku gg o/UNSPECIFIED))))
       (e/at! gg raise)
-      (let [fr (e/frame gg)
-            handler (e/ld gg (e/ku gg (.raise-cell c)) o/CELL-VALUE)]
-        (e/st! gg fr 16 handler)
-        (e/st! gg fr 24 (e/ld gg (.ctxv gen) h/CTX-PENDING))
-        (e/c-call! gg (e/ld gg handler o/CLOSURE-CODE) [(.ctxv gen) fr handler (e/k gg 1) (e/k gg 0)] true))
+      (raise-pending! gg (.raise-cell c))
       (cir/finish! fp))
     (e/gen-free! gg)
     (backend! c)))

@@ -6,13 +6,13 @@ An R7RS-small Scheme written in Coil. Every top-level form is compiled as it is 
 coil build src/main.coil --release -O3 -o build/scheme
 build/scheme program.scm      # run a program
 build/scheme                  # a REPL
-tests/run.sh                  # the tests, normally and with the collector run at every allocation
+tests/run.sh                  # the tests (the small ones also with the collector run at every allocation)
 bench/r7rs.sh [NAME…]         # the r7rs-benchmarks suite, here and on Chez Scheme
 ```
 
 ## Standard conformance
 
-Chibi Scheme's R7RS test suite (`tests/r7rs/r7rs-tests.scm`) passes 1239 of its 1240 tests, with and without the collector stress mode. The one failure is a test that expects `(string->number "#x4000000000000001/3e1")` to be `#f`. In radix 16 `3e1` is the digits of 993, so by R7RS's grammar this is the ratio 4611686018427387905/993, which is what we return.
+Chibi Scheme's R7RS test suite (`tests/r7rs/r7rs-tests.scm`) passes 1239 of its 1240 tests. The one failure is a test that expects `(string->number "#x4000000000000001/3e1")` to be `#f`. In radix 16 `3e1` is the digits of 993, so by R7RS's grammar this is the ratio 4611686018427387905/993, which is what we return.
 
 Every standard library is provided: `(scheme base)`, `char`, `complex`, `cxr`, `eval`, `file`, `inexact`, `lazy`, `load`, `process-context`, `read`, `repl`, `time`, `write` and `r5rs`. The numeric tower is complete: fixnums, bignums, exact rationals, flonums and complex numbers. So are first-class re-entrant continuations with `dynamic-wind`, proper tail calls everywhere (through `apply` too), hygienic `syntax-rules`, `define-library` and `cond-expand`. Characters and strings are full Unicode, and case conversion uses the full mappings (`(string-upcase "ß")` is `"SS"`).
 
@@ -35,7 +35,7 @@ Every transfer of control is a tail call of `code(ctx, fp, x, n, k)`. Frames liv
 
 The collector is precise and copying (Cheney). Compiled code keeps Scheme values in CIR variables. Before anything that can collect, it stores the live ones to their frame slots, and after it, it loads them back. Values never have the low bits `111`, so a header word can always be told from a value. That lets the collector scan to-space linearly with pairs headerless, and a moved pair is recognised by its first word. Symbols, global cells and the program's literals live in an immortal space that is never moved.
 
-`SCHEME_GC_STRESS=1` collects at every allocation, compiled or runtime. The test runner uses it, and it found every collector bug so far.
+`SCHEME_GC_STRESS=1` collects at every allocation, compiled or runtime. The test runner uses it on the small tests, and it found every collector bug so far.
 
 ## Layout
 

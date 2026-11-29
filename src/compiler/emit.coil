@@ -2,17 +2,18 @@
 ;;; places where the collector can run, and the small operations primitives
 ;;; are written in.
 ;;;
-;;; Every transfer of control is a tail call of code(ctx, fp, x, n, k). A
-;;; procedure's frame at fp is [return code, return k, self, args…, locals…];
-;;; its CIR function switches on k: 0 enters it, an even k > 0 is the place a
-;;; call it made returns to, with x the value. Its Scheme variables live in
-;;; CIR variables, each with a home slot in the frame: before anything that
-;;; can collect (a call, or a runtime routine that allocates) they are all
-;;; stored home, and after it loaded back, since the collector may have moved
-;;; what they point to.
+;;; A procedure's code is code(ctx, fp, closure, n) -> value: a call is a
+;;; native call (so the machine predicts its return), a tail call a native
+;;; tail call. Its frame at fp, on the Scheme stack, is [self, args…,
+;;; locals…], and holds only values, which is all the collector sees. Its
+;;; Scheme variables live in CIR variables, each with a home slot: before
+;;; anything that can collect, the ones still needed after it are stored
+;;; home, and after it loaded back, since the collector may have moved what
+;;; they point to.
 (module scheme.emit)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
 (import "coil.primitive" :as primitive)
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
@@ -26,16 +27,19 @@
    (fpv u32)       ; the fp argument as it came
    (xv u32)
    (nv u32)
-   (kv u32)
    (frame u32)     ; the CIR variable holding this procedure's frame pointer
    ; The frame's size in bytes, a constant filled in once the frame is laid out.
    (frame-bytes u32)
    (slots i64)     ; slots in use so far
-   ; The variables now in scope, and their slots: what a safepoint stores and reloads.
+   ; The variables now in scope, their slots, and which Scheme variable each
+   ; is (TEMP for a temporary, SELF for the closure): what a safepoint stores and reloads.
    (scope-vars (ArrayList u32))
    (scope-slots (ArrayList i64))
-   ; By k / 2 - 1: the block each return point starts.
-   (returns (ArrayList u32))
+   (scope-ids (ArrayList i64))
+   ; What is still needed after the safepoint being written: those Scheme
+   ; variables (and SELF), or everything if `live-all`. Temporaries always are.
+   (live (HashMap i64 bool))
+   (live-all bool)
    (raise-block u32)
    (raise-cell u64)
    ; For the primitive being written: its result, where its cases end, where a failing case goes.
@@ -48,14 +52,14 @@
 
 (defn gen-new [(ctx (ptr h/Ctx)) (fp (ptr cir/Func)) (raise-cell u64)] (-> Gen)
   (let [a (malloc-allocator)]
-    (Gen :ctx ctx :fp fp :ctxv 0 :fpv 0 :xv 0 :nv 0 :kv 0 :frame 0 :frame-bytes 0 :slots 3
-         :scope-vars (ArrayList::new [u32] a) :scope-slots (ArrayList::new [i64] a)
-         :returns (ArrayList::new [u32] a) :raise-block 0 :raise-cell raise-cell
+    (Gen :ctx ctx :fp fp :ctxv 0 :fpv 0 :xv 0 :nv 0 :frame 0 :frame-bytes 0 :slots 1
+         :scope-vars (ArrayList::new [u32] a) :scope-slots (ArrayList::new [i64] a) :scope-ids (ArrayList::new [i64] a)
+         :live (HashMap::new-scalar [i64 bool] a) :live-all true :raise-block 0 :raise-cell raise-cell
          :prim-result (ArrayList::new [u32] a) :prim-join (ArrayList::new [u32] a) :prim-fail (ArrayList::new [u32] a)
          :cargs (ArrayList::new [u32] a) :cflags (ArrayList::new [u32] a) :ctypes (ArrayList::new [u8] a))))
 
 (defn gen-free! [(g (ptr Gen))] (-> void)
-  (free! (mut (.scope-vars g))) (free! (mut (.scope-slots g))) (free! (mut (.returns g)))
+  (free! (mut (.scope-vars g))) (free! (mut (.scope-slots g))) (free! (mut (.scope-ids g))) (free! (mut (.live g)))
   (free! (mut (.prim-result g))) (free! (mut (.prim-join g))) (free! (mut (.prim-fail g)))
   (free! (mut (.cargs g))) (free! (mut (.cflags g))) (free! (mut (.ctypes g))))
 
@@ -143,15 +147,29 @@
 
 (defn address [(f (ptr i8))] (-> i64) (primitive/cast i64 f))
 
-;;; Every variable in scope stored home.
+(const TEMP -1)
+(const SELF -2)
+(const SELF-SLOT 0)
+;;; The first argument's slot.
+(const ARGS 1)
+
+;;; Whether the scope's i-th variable is needed after the safepoint being written.
+(defn needed? [(g (ptr Gen)) (i i64)] (-> bool)
+  (let [id (get (.scope-ids g) i)]
+    (or (= id TEMP) (.live-all g)
+        (match (get (.live g) id) (Some [_] true) (None [] false)))))
+
+;;; Every variable in scope still needed, stored home.
 (defn spill! [(g (ptr Gen))] (-> void)
   (for i (range 0 (len (.scope-vars g)))
-    (st! g (frame g) (* 8 (get (.scope-slots g) i)) (use g (get (.scope-vars g) i)))))
+    (when (needed? g i)
+      (st! g (frame g) (* 8 (get (.scope-slots g) i)) (use g (get (.scope-vars g) i))))))
 
-;;; Every variable in scope loaded back from home.
+;;; The same variables loaded back from home.
 (defn reload! [(g (ptr Gen))] (-> void)
   (for i (range 0 (len (.scope-vars g)))
-    (def! g (get (.scope-vars g) i) (ld g (frame g) (* 8 (get (.scope-slots g) i))))))
+    (when (needed? g i)
+      (def! g (get (.scope-vars g) i) (ld g (frame g) (* 8 (get (.scope-slots g) i)))))))
 
 ;;; Tells the collector where the live part of the stack ends: this frame's end.
 (defn set-top! [(g (ptr Gen))] (-> void)
@@ -191,23 +209,25 @@
 (defn slot! [(g (ptr Gen))] (-> i64)
   (let [s (.slots g)] (set! (.slots g) (+ s 1)) s))
 
-(defn scope-push! [(g (ptr Gen)) (v u32) (slot i64)] (-> void)
+(defn scope-push! [(g (ptr Gen)) (v u32) (slot i64) (id i64)] (-> void)
   (push! (mut (.scope-vars g)) v)
-  (push! (mut (.scope-slots g)) slot))
+  (push! (mut (.scope-slots g)) slot)
+  (push! (mut (.scope-ids g)) id))
 
 (defn scope-mark [(g (ptr Gen))] (-> i64) (len (.scope-vars g)))
 
 (defn scope-pop! [(g (ptr Gen)) (mark i64)] (-> void)
   (while (> (len (.scope-vars g)) mark)
     (pop! (mut (.scope-vars g)))
-    (pop! (mut (.scope-slots g)))))
+    (pop! (mut (.scope-slots g)))
+    (pop! (mut (.scope-ids g)))))
 
 ;;; A temporary: a value kept in a variable of its own, in scope (so stored
 ;;; and reloaded around safepoints) until the scope is popped.
 (defn temp! [(g (ptr Gen)) (x u32)] (-> u32)
   (let [v (var! g)]
     (def! g v x)
-    (scope-push! g v (slot! g))
+    (scope-push! g v (slot! g) TEMP)
     v))
 
 ;;; ---- primitives ----
