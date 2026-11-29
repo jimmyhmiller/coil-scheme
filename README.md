@@ -29,13 +29,21 @@ The runtime and the compiler are written in Coil, and the facts that would other
 
 ### Calls and the stack
 
-Every transfer of control is a tail call of `code(ctx, fp, x, n, k)`. Frames live on a Scheme stack of their own: return code, return index, the closure, the arguments, then locals. A procedure's CIR function dispatches on `k`: 0 enters it, and an even `k` is the point its `k`-th call returns to. No native stack builds up, so tail calls are always proper. Frames hold no addresses of the stack, so the stack can grow by moving, and `call/cc` is a copy of it.
+A procedure's code is a native function, `code(ctx, fp, closure, n)`. A call that is not in tail position is a native call, so the processor predicts its return; a tail call is a native tail call, so tail calls are always proper. Scheme frames live on a Scheme stack of their own, a fixed reservation that never moves: the closure, the arguments, then the procedure's locals and temporaries. The native stack holds only what the backend saves there. Before a call, a procedure stores the variables it still needs after it in its frame, and loads them back after.
+
+`call/cc` copies the Scheme stack, the part of the native stack Scheme is running on, and the registers (with `_setjmp`). Calling the continuation copies both back and jumps there. This makes capturing cost as much as the stack is deep, which is the design's weak spot: see below.
 
 ### The collector
 
-The collector is precise and copying (Cheney). Compiled code keeps Scheme values in CIR variables. Before anything that can collect, it stores the live ones to their frame slots, and after it, it loads them back. Values never have the low bits `111`, so a header word can always be told from a value. That lets the collector scan to-space linearly with pairs headerless, and a moved pair is recognised by its first word. Symbols, global cells and the program's literals live in an immortal space that is never moved.
+The collector is precise and copying (Cheney), with two semispaces that it alternates between. Compiled code keeps Scheme values in CIR variables. Before anything that can collect, it stores the ones still needed after it to their frame slots, and after it, it loads them back. Values never have the low bits `111`, so a header word can always be told from a value. That lets the collector scan to-space linearly with pairs headerless, and a moved pair is recognised by its first word. Symbols, global cells and the program's literals live in an immortal space that is never moved.
 
 `SCHEME_GC_STRESS=1` collects at every allocation, compiled or runtime. The test runner uses it on the small tests, and it found every collector bug so far.
+
+## Performance
+
+`bench/r7rs.sh` runs the 57 programs of ecraven's r7rs-benchmarks here and on Chez Scheme 10 (`--optimize-level 2`), on an Apple M-series Mac. All 57 run correctly. By geometric mean of the time ratios, Chez is 4.4 times faster. We are faster on `string` (1.9x) and `mperm` (1.06x), and within 2x on `array1`, `equal` and `sum1`. The slowest are `ctak` (64x) and `fibc` (40x), which capture a continuation at nearly every call and so copy the stack each time. `fib(40)` alone takes 1.36 s here and 0.70 s on Chez.
+
+`SCHEME_DUMP_CODE=DIR` writes each procedure's machine code to `DIR`, with an index of addresses, for reading with a disassembler.
 
 ## Layout
 
