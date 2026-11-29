@@ -9,6 +9,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "coil.args" :as args)
+(import "coil.os" :as os)
 (import "coil.fs" :as fs)
 (import "coil.thread" :use [Thread ThreadConfig])
 (import "declarative.rt.clock" :as clock)
@@ -59,17 +60,28 @@
 
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (args/init! argc argv)
-  (let [path (if (and (> (args/count) 1) (!= (get (args/nth 1) 0) #\-)) (args/nth 1) "")
-        level (cond (args/has? "-O0") 0 (args/has? "-O2") 2 :else 1)
-        (mut job) (Job :path path :level level :stats (args/has? "--stats") :status 0)
-        (mut thread) (zeroed Thread)
-        (mut cl) (ArrayList::new [(slice u8)] (malloc-allocator))]
-    (for i (range 1 (args/count)) (push! (mut cl) (args/nth i)))
-    (rt/set-command-line! cl)
-    (do)
-    (unless (= (Thread::spawn-configured (mut thread) (fnptr-of run) (primitive/cast (ptr i8) (mut job))
-                                         (ThreadConfig::new STACK -1))
-               (: 0 i32))
-      (panic "scheme: cannot start a thread"))
-    (unless (= (Thread::join (mut thread)) (: 0 i32)) (panic "scheme: cannot wait for a thread"))
-    (.status job)))
+  ; Options for this program come before the file; what follows the file is the program's.
+  (let [(mut i) 1
+        (mut level) 1
+        (mut stats) false]
+    (while (and (< i (args/count)) (> (len (args/nth i)) 0) (= (get (args/nth i) 0) #\-))
+      (let [opt (args/nth i)]
+        (cond (= opt "-O0") (set! level 0)
+              (= opt "-O1") (set! level 1)
+              (= opt "-O2") (set! level 2)
+              (= opt "--stats") (set! stats true)
+              :else (do (eprintln "scheme: unknown option {} (the options are -O0, -O1, -O2 and --stats)" opt)
+                        (os/_exit 2))))
+      (set! i (+ i 1)))
+    (let [path (if (< i (args/count)) (args/nth i) "")
+          (mut job) (Job :path path :level level :stats stats :status 0)
+          (mut thread) (zeroed Thread)
+          (mut cl) (ArrayList::new [(slice u8)] (malloc-allocator))]
+      (for j (range i (args/count)) (push! (mut cl) (args/nth j)))
+      (rt/set-command-line! cl)
+      (unless (= (Thread::spawn-configured (mut thread) (fnptr-of run) (primitive/cast (ptr i8) (mut job))
+                                           (ThreadConfig::new STACK -1))
+                 (: 0 i32))
+        (panic "scheme: cannot start a thread"))
+      (unless (= (Thread::join (mut thread)) (: 0 i32)) (panic "scheme: cannot wait for a thread"))
+      (.status job))))

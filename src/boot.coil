@@ -64,7 +64,7 @@
 (defn run-top! [(vm (ptr Vm)) (datum u64) (globals i64)] (-> u64)
   (let [buffer (esc/push!)
         mark (h/root-mark (.ctx vm))]
-    (if (= (esc/setjmp buffer) 0)
+    (if (= (esc/_setjmp buffer) 0)
         (let [v (run-top-unguarded! vm datum globals)]
           (esc/pop!)
           v)
@@ -123,7 +123,7 @@
         frozen (d/freeze! ctx datum)
         buffer (esc/push!)
         mark (h/root-mark ctx)]
-    (if (= (esc/setjmp buffer) 0)
+    (if (= (esc/_setjmp buffer) 0)
         (let [w (.w vm)
               top (a/lam! w -1 (d/intern! ctx "eval"))
               clause (a/clause! w top [] -1 -1)
@@ -141,7 +141,7 @@
   (let [vm (the-vm)
         frozen (d/freeze! ctx specs)
         buffer (esc/push!)]
-    (if (= (esc/setjmp buffer) 0)
+    (if (= (esc/_setjmp buffer) 0)
         (let [g (a/globals! (.w vm) "environment")]
           (ex/import! (.x vm) frozen g)
           (esc/pop!)

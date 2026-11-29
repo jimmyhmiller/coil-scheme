@@ -46,6 +46,14 @@
    (prim-result (ArrayList u32))
    (prim-join (ArrayList u32))
    (prim-fail (ArrayList u32))
+   ; For each primitive being written, where it branches if it is an `if`'s
+   ; test (NO-TEST if it is not): its cases go to these blocks, not to a value.
+   (prim-yes (ArrayList u32))
+   (prim-no (ArrayList u32))
+   ; The test the next primitive begun is, if `test-pending`.
+   (test-yes u32)
+   (test-no u32)
+   (test-pending bool)
    (cargs (ArrayList u32))
    (cflags (ArrayList u32))
    (ctypes (ArrayList u8))])
@@ -56,11 +64,13 @@
          :scope-vars (ArrayList::new [u32] a) :scope-slots (ArrayList::new [i64] a) :scope-ids (ArrayList::new [i64] a)
          :live (HashMap::new-scalar [i64 bool] a) :live-all true :raise-block 0 :raise-cell raise-cell
          :prim-result (ArrayList::new [u32] a) :prim-join (ArrayList::new [u32] a) :prim-fail (ArrayList::new [u32] a)
+         :prim-yes (ArrayList::new [u32] a) :prim-no (ArrayList::new [u32] a) :test-yes 0 :test-no 0 :test-pending false
          :cargs (ArrayList::new [u32] a) :cflags (ArrayList::new [u32] a) :ctypes (ArrayList::new [u8] a))))
 
 (defn gen-free! [(g (ptr Gen))] (-> void)
   (free! (mut (.scope-vars g))) (free! (mut (.scope-slots g))) (free! (mut (.scope-ids g))) (free! (mut (.live g)))
   (free! (mut (.prim-result g))) (free! (mut (.prim-join g))) (free! (mut (.prim-fail g)))
+  (free! (mut (.prim-yes g))) (free! (mut (.prim-no g)))
   (free! (mut (.cargs g))) (free! (mut (.cflags g))) (free! (mut (.ctypes g))))
 
 ;;; ---- plain operations ----
@@ -232,10 +242,36 @@
 
 ;;; ---- primitives ----
 
+;;; No test: the primitive's value is wanted.
+(const NO-TEST 0xFFFFFFFF)
+
+;;; The next primitive begun is a test: it goes to `yes` or `no` instead of having a value.
+(defn test-next! [(g (ptr Gen)) (yes u32) (no u32)] (-> void)
+  (set! (.test-yes g) yes)
+  (set! (.test-no g) no)
+  (set! (.test-pending g) true))
+
+;;; Whether the next primitive's test was taken (by its prim-begin!).
+(defn test-taken? [(g (ptr Gen))] (-> bool) (not (.test-pending g)))
+
+;;; Whether the primitive being written is a test.
+(defn testing? [(g (ptr Gen))] (-> bool) (!= (top (.prim-yes g)) NO-TEST))
+
 ;;; Starts a primitive: where its result goes and where its cases end.
 (defn prim-begin! [(g (ptr Gen))] (-> void)
   (push! (mut (.prim-result g)) (var! g))
-  (push! (mut (.prim-join g)) (block! g)))
+  (push! (mut (.prim-join g)) (block! g))
+  (push! (mut (.prim-yes g)) (if (.test-pending g) (.test-yes g) NO-TEST))
+  (push! (mut (.prim-no g)) (if (.test-pending g) (.test-no g) NO-TEST))
+  (set! (.test-pending g) false))
+
+;;; The end of a case or of the slow path with value `v`: to the join, or,
+;;; for a test, to where `v` says.
+(defn deliver! [(g (ptr Gen)) (v u32)] (-> void)
+  (if (testing? g)
+      (branch! g (truthy g v) (top (.prim-yes g)) (top (.prim-no g)))
+      (do (def! g (top (.prim-result g)) v)
+          (br! g (top (.prim-join g))))))
 
 ;;; Starts a case: its failure goes to a block of its own (the next case, or the slow path).
 (defn case-begin! [(g (ptr Gen))] (-> void)
@@ -251,27 +287,39 @@
 
 ;;; Ends a case with its value: the next case starts where it fails.
 (defn case-end! [(g (ptr Gen)) (v u32)] (-> void)
-  (def! g (top (.prim-result g)) v)
-  (br! g (top (.prim-join g)))
+  (deliver! g v)
   (at! g (top (.prim-fail g)))
   (pop! (mut (.prim-fail g))))
 
+;;; Ends a case whose value is #t if `c`, else #f: for a test, a branch on `c`.
+(defn case-end-test! [(g (ptr Gen)) (c u32)] (-> void)
+  (if (testing? g)
+      (do (branch! g c (top (.prim-yes g)) (top (.prim-no g)))
+          (at! g (top (.prim-fail g)))
+          (pop! (mut (.prim-fail g))))
+      (case-end! g (bool g c))))
+
 ;;; The last case: no case matched, so the slow path, which does everything.
 (defn slow-case! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> void)
-  (def! g (top (.prim-result g)) (slow-call! g routine args))
-  (br! g (top (.prim-join g))))
+  (deliver! g (slow-call! g routine args)))
 
 ;;; A primitive whose cases cover everything: what follows the last is unreachable.
 (defn no-slow-case! [(g (ptr Gen))] (-> void)
   (cir/unreachable! (.fp g))
   (do))
 
+;;; The primitive's value; for a test, which has none, 0, and what follows is unreachable.
 (defn prim-end! [(g (ptr Gen))] (-> u32)
-  (at! g (top (.prim-join g)))
-  (pop! (mut (.prim-join g)))
-  (let [r (top (.prim-result g))]
-    (pop! (mut (.prim-result g)))
-    (use g r)))
+  (let [testing (testing? g)]
+    (at! g (top (.prim-join g)))
+    (pop! (mut (.prim-join g)))
+    (pop! (mut (.prim-yes g)))
+    (pop! (mut (.prim-no g)))
+    (let [r (top (.prim-result g))]
+      (pop! (mut (.prim-result g)))
+      (if testing
+          (do (cir/unreachable! (.fp g)) 0)
+          (use g r)))))
 
 ;;; a + b, a - b on fixnums as they are tagged; on overflow the case fails.
 (defn addo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)

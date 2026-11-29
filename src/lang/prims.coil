@@ -226,7 +226,11 @@
         (for cs (.cases p)
           (t/line! (mut o) "    (e/case-begin! g)")
           (for gd (.guards cs) (t/line! (mut o) (cat ["    (e/guard! g " (code sp gd false) ")"])))
-          (t/line! (mut o) (cat ["    (e/case-end! g " (code sp (.result cs) false) ")"])))
+          ; A result #t-or-#f, bool(c), can be a branch on c.
+          (let [r (get (.exprs sp) (.result cs))]
+            (if (and (= (.kind r) E-CALL) (= (.name r) "bool") (= (.count r) 1))
+                (t/line! (mut o) (cat ["    (e/case-end-test! g " (code sp (get (.kids sp) (.first r)) false) ")"]))
+                (t/line! (mut o) (cat ["    (e/case-end! g " (code sp (.result cs) false) ")"])))))
         (if (= (.slow p) "")
             (t/line! (mut o) "    (e/no-slow-case! g)")
             (t/line! (mut o) (cat ["    (e/slow-case! g (primitive/cast (ptr i8) (fnptr-of rt/" (.slow p) ")) args)"])))

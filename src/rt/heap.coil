@@ -227,9 +227,9 @@
 (defn collect! [(ctx (ptr Ctx)) (need i64)] (-> void)
   (let [old (.space ctx)
         old-words (.space-words ctx)
-        used (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 old)) 8)
-        ; Room for everything there might be, and what is asked for, twice over.
-        size (take-spare! ctx (let [want (* 2 (+ used need))] (if (> want old-words) want old-words)))
+        ; Room for everything that might be live: all of this space. Room for
+        ; what is asked for is made after, if what is live leaves too little.
+        size (take-spare! ctx old-words)
         new (.spare ctx)
         lo (primitive/cast u64 old)
         hi (primitive/cast u64 (index old old-words))]

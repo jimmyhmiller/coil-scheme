@@ -26,6 +26,11 @@
 (import "scheme.prim-code" :as pc)
 (import "scheme.runtime" :as rt)
 (import "scheme.code" :as code)
+(import "scheme.data" :as d)
+(import "coil.str" :as str)
+(import "coil.fs" :as fs)
+(import "coil.result" :use [err?])
+(import "coil.os" :as os)
 
 (defstruct Compiler
   [(w (ptr a/World))
@@ -308,30 +313,62 @@
             (after-pop! p mark)
             c))
       (= k a/N-CALL) (call-expr p n tail)
-      (= k a/N-PRIM)
-        (let [(mut kids) (ArrayList::new [i64] (malloc-allocator))]
-          (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
-          (let [mark (e/scope-mark gg)
-                held (evaluate-all p (slice kids))
-                (mut args) (ArrayList::new [u32] (malloc-allocator))]
-            (for h held (push! (mut args) (held-value p h)))
-            (e/scope-pop! gg mark)
-            (mark-live! p)
-            (pc/emit! gg (.a n) (slice args))))
+      (= k a/N-PRIM) (prim-expr p n false 0 0)
       (= k a/N-LET) (let-expr p n tail)
       (= k a/N-LETREC) (letrec-expr p n tail)
       :else (fail "a node of a kind the compiler does not know"))))
 
+;;; A primitive's value; or, `test`, a branch to `yes` if it is true and `no` if not.
+(defn prim-expr [(p (ptr Proc)) (n a/Node) (test bool) (yes u32) (no u32)] (-> u32)
+  (let [w (world p)
+        gg (g p)
+        (mut kids) (ArrayList::new [i64] (malloc-allocator))]
+    (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
+    (let [mark (e/scope-mark gg)
+          held (evaluate-all p (slice kids))
+          (mut args) (ArrayList::new [u32] (malloc-allocator))]
+      (for h held (push! (mut args) (held-value p h)))
+      (e/scope-pop! gg mark)
+      (mark-live! p)
+      (when test (e/test-next! gg yes no))
+      (let [r (pc/emit! gg (.a n) (slice args))]
+        (when (and test (not (e/test-taken? gg))) (fail "a primitive's code did not begin as a primitive"))
+        r))))
+
+;;; Node `i` as a test: a branch to `yes` if its value is true and `no` if not,
+;;; without making the value when it is a comparison, a constant or an `if`.
+(defn test! [(p (ptr Proc)) (i i64) (yes u32) (no u32)] (-> void)
+  (let [w (world p)
+        n (a/node w i)
+        k (.kind n)
+        gg (g p)]
+    (cond
+      (= k a/N-CONST) (e/br! gg (if (= (.value n) o/FALSE) no yes))
+      (= k a/N-PRIM) (do (prim-expr p n true yes no) (do))
+      (= k a/N-IF)
+        (let [mark (after-mark p)
+              then (e/block! gg)
+              else (e/block! gg)]
+          (after-push! p (.b n))
+          (after-push! p (.c n))
+          (test! p (.a n) then else)
+          (after-pop! p mark)
+          (e/at! gg then)
+          (test! p (.b n) yes no)
+          (e/at! gg else)
+          (test! p (.c n) yes no))
+      :else (e/branch! gg (e/truthy gg (value p i)) yes no))))
+
 (defn if-expr [(p (ptr Proc)) (n a/Node) (tail bool)] (-> u32)
   (let [gg (g p)
-        mark (after-mark p)]
+        mark (after-mark p)
+        yes (e/block! gg)
+        no (e/block! gg)]
     (after-push! p (.b n))
     (after-push! p (.c n))
-    (let [c (value p (.a n))
-          yes (e/block! gg)
-          no (e/block! gg)]
-      (after-pop! p mark)
-      (e/branch! gg (e/truthy gg c) yes no)
+    (test! p (.a n) yes no)
+    (after-pop! p mark)
+    (do
       (if tail
           (do (e/at! gg yes) (tail! p (.b n))
               (e/at! gg no) (tail! p (.c n))
@@ -602,7 +639,9 @@
 ;;; ---- the backend ----
 
 ;;; The function in `(.func c)` through the backend and into the code arena; its address.
-(defn backend! [(c (ptr Compiler))] (-> u64)
+;;; With SCHEME_DUMP_CODE set to a directory, each procedure's machine code is
+;;; also written there, as `N-NAME.bin`, to be read with a disassembler.
+(defn backend! [(c (ptr Compiler)) (name u64)] (-> u64)
   (let [fp (.func c)
         out (if (< (.level c) 2)
                 (do (machine/compile-quick! (.work c) fp (field c ta) false) (field (.work c) out))
@@ -612,12 +651,27 @@
     (unless (= (len (.reloc-at out)) 0)
       (fail "the backend's code for a procedure has relocations; this compiler places only code that needs none"))
     (set! (.cir-insts c) (+ (.cir-insts c) (len (.insts fp))))
-    (code/place! (.arena c) (.code out))))
+    (let [at (code/place! (.arena c) (.code out))]
+      (dump-code! c name (slice (.code out)))
+      at)))
+
+(defn dump-code! [(c (ptr Compiler)) (name u64) (bytes (slice u8))] (-> void)
+  (let [dir (os/getenv c"SCHEME_DUMP_CODE")]
+    (unless (= (primitive/cast u64 dir) 0)
+      (let [(mut path) (str/StrBuf::new (malloc-allocator))]
+        (str/format! (mut path) "{}/{}-" (str/from-cstr dir) (.compiled c))
+        ; The name, with what a file name cannot hold made `_`.
+        (for b (if (o/symbol? name) (d/utf8-of (o/symbol-name name)) "anonymous")
+          (push! (mut path) (if (or (= b #\/) (= b 0)) #\_ b)))
+        (push-str! (mut path) ".bin")
+        (let [p (finish! (mut path))]
+          (when (err? (fs/write-file (malloc-allocator) p bytes))
+            (panic "scheme: cannot write {}" p)))))))
 
 (defn compile-proc! [(c (ptr Compiler)) (l i64)] (-> void)
   (let [started (clock/now)]
     (proc-cir! c l)
-    (set! (mut (.code-of c)) l (backend! c))
+    (set! (mut (.code-of c)) l (backend! c (.name (a/lam (.w c) l))))
     (set! (.compiled c) (+ (.compiled c) 1))
     (set! (.ns c) (+ (.ns c) (- (clock/now) started)))))
 
@@ -700,4 +754,4 @@
       (raise-pending! gg (.raise-cell c))
       (cir/finish! fp))
     (e/gen-free! gg)
-    (backend! c)))
+    (backend! c o/FALSE)))

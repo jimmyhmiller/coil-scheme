@@ -8,8 +8,8 @@
 (import "coil.cc" :as cc)
 (import "coil.var" :use [var-static])
 
-(extern setjmp :cc (cc/C) [(ptr u8)] (-> i32))
-(extern longjmp :cc (cc/C) [(ptr u8) i32] (-> void))
+(extern _setjmp :cc (cc/C) [(ptr u8)] (-> i32))
+(extern _longjmp :cc (cc/C) [(ptr u8) i32] (-> void))
 
 ;;; Enough room for any platform's jmp_buf.
 (const BUFFER 512)
@@ -44,5 +44,5 @@
     (if (= (.depth s) 0)
         (panic "scheme: {}" text)
         (do (set! (.message s) text)
-            (longjmp (primitive/index (.buffers s) (* (- (.depth s) 1) BUFFER)) 1)
+            (_longjmp (primitive/index (.buffers s) (* (- (.depth s) 1) BUFFER)) 1)
             (panic "scheme: longjmp returned")))))

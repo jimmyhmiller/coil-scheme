@@ -13,3 +13,9 @@
 (display (let loop ((sum 0)) (let ((x (read p))) (if (eof-object? x) sum (loop (+ sum x)))))) (newline)
 (define q (open-input-string "(a) b \"c\" #\\d"))
 (display (list (read q) (read-char q) (read q) (read q) (read q) (read q))) (newline)
+; Tests compiled as branches: fast and slow cases, and/or/not, constants.
+(define (classify a b)
+  (list (if (< a b) 'lt 'ge) (if (and (<= a b) (not (= a b))) 'strict 'no) (if (or (> a b) (eqv? a b)) 'ge 'lt)))
+(display (list (classify 1 2) (classify 2.5 1) (classify 3/2 3/2) (classify (expt 10 30) (expt 10 31)))) (newline)
+(display (list (if #f 1 2) (if '() 1 2) (if (if #f #f #t) 'a 'b) (if (null? '()) 'null 'not) (if (pair? 5) 'pair 'not))) (newline)
+(display (guard (e (#t (list 'raised (error-object-message e)))) (if (< 1 'x) 'yes 'no))) (newline)

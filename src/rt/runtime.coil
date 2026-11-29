@@ -352,7 +352,7 @@
     (if (not (o/closure? f))
         (wrong ctx "call-with-current-continuation" "not a procedure" f)
         (let [jump (primitive/alloc-stack-bytes (: 512 u64))]
-          (if (!= (esc/setjmp (primitive/cast (ptr u8) jump)) 0)
+          (if (!= (esc/_setjmp (primitive/cast (ptr u8) jump)) 0)
               (let [c (primitive/cast (ptr h/Ctx) (load-volatile-ctx))]
                 (set! (.aux c) 1)
                 (.scratch c))
@@ -375,7 +375,7 @@
                       (store! (primitive/cast (ptr u64) data) low)
                       (store! (primitive/cast (ptr u64) (primitive/index data 8)) high)
                       (store! (primitive/cast (ptr u64) (primitive/index data 16)) (cast u64 stack-words))
-                      (for i (range 0 512) (set! (index data (+ 24 i)) (load (primitive/index (primitive/cast (ptr u8) jump) i))))
+                      (h/copy-bytes! (primitive/index data 24) (primitive/cast (ptr u8) jump) 512)
                       (h/copy-bytes! (primitive/index data (+ 24 512)) (primitive/cast (ptr u8) low) native-bytes))
                     (o/set-continuation-stack! k stack)
                     (o/set-continuation-native! k native)
@@ -425,10 +425,11 @@
 ;;; and jumps into it: frames of a page each are made until one is below
 ;;; the region to copy over, and the copy made from there.
 (defn restore-native! :inline (Never) [(native u64)] (-> void)
-  (let [(mut pad) (zeroed (array u8 4096))
-        here (primitive/cast u64 (primitive/cast (ptr u8) (mut pad)))
+  ; The pad only takes up room: it is never read, so it is not cleared.
+  (let [pad (primitive/alloc-stack-bytes (: 4096 u64))
+        here (primitive/cast u64 pad)
         low (load (primitive/cast (ptr u64) (o/bytevector-data native)))]
-    (primitive/volatile-store! (primitive/cast (ptr u8) (mut pad)) (: 1 u8))
+    (primitive/volatile-store! (primitive/cast (ptr u8) pad) (: 1 u8))
     (if (> here (- low 8192))
         (do (restore-native! native)
             ; Not a tail call: each level must keep its frame.
@@ -442,9 +443,9 @@
         jump (primitive/alloc-stack-bytes (: 512 u64))]
     (when (> (primitive/cast u64 jump) low) (panic "scheme: a continuation's stack would be copied over the code copying it"))
     ; The jump buffer first, out of the bytevector (which the copy does not touch).
-    (for i (range 0 512) (set! (index (primitive/cast (ptr u8) jump) i) (load (primitive/index data (+ 24 i)))))
+    (h/copy-bytes! (primitive/cast (ptr u8) jump) (primitive/index data 24) 512)
     (h/copy-bytes! (primitive/cast (ptr u8) low) (primitive/index data (+ 24 512)) (cast i64 (- high low)))
-    (esc/longjmp (primitive/cast (ptr u8) jump) 1)))
+    (esc/_longjmp (primitive/cast (ptr u8) jump) 1)))
 
 ;;; ---- values ----
 
@@ -977,7 +978,7 @@
             mark (h/root-mark ctx)
             (mut r) (let [(mut r0) (rd/reader-new text "read")] (set! (.at r0) (.start rest)) r0)
             buffer (esc/push!)]
-        (if (= (esc/setjmp buffer) 0)
+        (if (= (esc/_setjmp buffer) 0)
             (if (rd/more? (mut r))
                 (let [node (rd/read-node! (mut r))
                       (mut labels) (rd/Labels :numbers (ArrayList::new [i64] (malloc-allocator)) :values (ArrayList::new [i64] (malloc-allocator)))

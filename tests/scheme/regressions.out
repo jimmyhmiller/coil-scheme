@@ -5,3 +5,6 @@
 #t
 1999000
 ((a)   b c d #<eof>)
+((lt strict lt) (ge no ge) (ge no ge) (lt strict lt))
+(2 1 a null not)
+(raised <: not a number)
