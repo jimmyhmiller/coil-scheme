@@ -20,6 +20,8 @@
 (import "scheme.prelude" :as prelude)
 (import "scheme.code" :as code)
 (import "scheme.escape" :as esc)
+(import "scheme.errors" :as err)
+(import "coil.var" :as var :use [var-static])
 (import "coil.io" :as io)
 (import "scheme.write" :as wr)
 (import "coil.slice" :use [subslice])
@@ -74,13 +76,15 @@
 ;;; stack's base, returning to halt.
 (defn call-closure [(vm (ptr Vm)) (closure u64)] (-> u64)
   (let [ctx (.ctx vm)
-        base (.stack-base ctx)]
+        base (.top ctx)]
     (store! base (.halt vm))
     (store! (index base 1) 0)
     (store! (index base 2) closure)
     (set! (.top ctx) (index base 3))
-    (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))]
-      (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 base) closure 0 0))))
+    (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))
+          v (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 base) closure 0 0)]
+      (set! (.top ctx) base)
+      v)))
 
 (defn clip [(s (slice u8))] (-> (slice u8)) (if (> (len s) 300) (subslice s 0 300) s))
 
@@ -131,6 +135,48 @@
             (Some [b] (o/set-cell-value! (.value b) (closure! (.ctx vm) code)))
             (None [] (panic "scheme: the primitive {} has no binding" (prims/name p)))))))))
 
+;;; ---- eval ----
+
+(def VM (var-static u64 0))
+(defn the-vm [] (-> (ptr Vm)) (primitive/cast (ptr Vm) (get VM)))
+
+(defn environment-object! [(ctx (ptr h/Ctx)) (globals i64)] (-> u64)
+  (let [e (h/immortal-object! ctx o/KIND-ENVIRONMENT 0 0)]
+    (o/set-environment-table! e (o/fixnum globals))
+    e))
+
+;;; `datum` compiled in environment `env` as a procedure of no arguments; a
+;;; syntax error raised as an error.
+(defn compile-datum :cc (cc/C) [(ctx (ptr h/Ctx)) (datum u64) (env u64)] (-> u64)
+  (let [vm (the-vm)
+        frozen (d/freeze! ctx datum)
+        buffer (esc/push!)
+        mark (h/root-mark ctx)]
+    (if (= (esc/setjmp buffer) 0)
+        (let [w (.w vm)
+              top (a/lam! w -1 (d/intern! ctx "eval"))
+              clause (a/clause! w top [] -1 -1)
+              body (ex/expand-top (.x vm) frozen (o/fixnum-value (o/environment-table env)) top)]
+          (a/set-body! w clause body)
+          (let [code (comp/compile-top! (.compiler vm) top body)]
+            (esc/pop!)
+            (closure! ctx code)))
+        (do (esc/pop!)
+            (h/release! ctx mark)
+            (err/raise! ctx (err/message ctx (esc/message)))))))
+
+;;; An environment importing `specs`, a list of import sets.
+(defn make-environment :cc (cc/C) [(ctx (ptr h/Ctx)) (specs u64)] (-> u64)
+  (let [vm (the-vm)
+        frozen (d/freeze! ctx specs)
+        buffer (esc/push!)]
+    (if (= (esc/setjmp buffer) 0)
+        (let [g (a/globals! (.w vm) "environment")]
+          (ex/import! (.x vm) frozen g)
+          (esc/pop!)
+          (environment-object! ctx g))
+        (do (esc/pop!) (err/raise! ctx (err/message ctx (esc/message)))))))
+
 ;;; A new environment importing everything the base library binds.
 (defn program-env [(vm (ptr Vm))] (-> i64)
   (let [w (.w vm)
@@ -140,6 +186,8 @@
       (match (get (.table base) sym)
         (Some [b] (a/bind-global! w g sym b))
         (None [] (do))))
+    (rt/set-evaluator! (primitive/cast (ptr i8) (fnptr-of compile-datum)) (primitive/cast (ptr i8) (fnptr-of make-environment))
+                       (environment-object! (.ctx vm) g))
     g))
 
 (defn boot [(level i64)] (-> (ptr Vm))
@@ -149,6 +197,7 @@
         raise-cell (ex/global-cell! x (d/intern! ctx "%raise") 0)
         c (comp/compiler-new w level raise-cell)
         vm (alloc/box! (malloc-allocator) Vm (Vm :ctx ctx :w w :x x :compiler c :halt 0))]
+    (set VM (primitive/cast u64 vm))
     (code/begin-batch! (.arena c))
     (set! (.halt vm) (stub! c 0))
     (o/set-cell-value! raise-cell (closure! ctx (stub! c 1)))

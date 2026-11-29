@@ -149,3 +149,24 @@
       (h/set-protected! ctx acc (pair! ctx immortal (h/protected ctx (+ acc 1 i)) (h/protected ctx acc)))
       (set! i (- i 1)))
     (let [l (h/protected ctx acc)] (h/release! ctx mark) l)))
+
+;;; An immortal copy of heap data, for the compiler (which keeps what it is
+;;; given for as long as the program runs).
+(defn freeze! [(ctx (ptr h/Ctx)) (v u64)] (-> u64)
+  (cond
+    (not (or (o/pair? v) (o/object? v))) v
+    (immortal? ctx v) v
+    (o/pair? v) (let [a (freeze! ctx (o/car v)) dd (freeze! ctx (o/cdr v))] (h/immortal-pair! ctx a dd))
+    (o/vector? v)
+      (let [out (h/immortal-object! ctx o/KIND-VECTOR (o/vector-length v) o/FLAG-IMMUTABLE)]
+        (for i (range 0 (o/vector-length v)) (o/vector-set! out i (freeze! ctx (o/vector-ref v i))))
+        out)
+    :else
+      ; Anything else (strings, numbers, bytevectors…) copied word for word.
+      (let [h (o/header-of v)
+            n (o/object-words h)
+            p (h/immortal-words! ctx n)
+            src (o/object-address v)]
+        (for i (range 0 n) (store! (index p i) (load (index src i))))
+        (store! p (| h o/FLAG-IMMUTABLE))
+        (o/object-value p))))

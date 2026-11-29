@@ -14,6 +14,7 @@
 (import "scheme.heap" :as h)
 (import "scheme.read" :as rd)
 (import "scheme.boot" :as boot)
+(import "scheme.runtime" :as rt)
 
 (defstruct Job [(path (slice u8)) (level i64) (stats bool) (status i64)])
 
@@ -28,6 +29,7 @@
         program (boot/program-env vm)]
     (for datum (rd/read-all (.ctx vm) src (.path job))
       (boot/run-top! vm datum program))
+    (rt/flush-all!)
     (when (.stats job)
       (let [c (.compiler vm)
             ctx (.ctx vm)
@@ -48,8 +50,12 @@
   (let [path (args/nth 1)
         level (cond (args/has? "-O0") 0 (args/has? "-O2") 2 :else 1)
         (mut job) (Job :path path :level level :stats (args/has? "--stats") :status 0)
-        (mut thread) (zeroed Thread)]
+        (mut thread) (zeroed Thread)
+        (mut cl) (ArrayList::new [(slice u8)] (malloc-allocator))]
+    (for i (range 1 (args/count)) (push! (mut cl) (args/nth i)))
+    (rt/set-command-line! cl)
     (when (= (len path) 0) (panic "usage: scheme FILE [-O0|-O1|-O2] [--stats]"))
+    (do)
     (unless (= (Thread::spawn-configured (mut thread) (fnptr-of run) (primitive/cast (ptr i8) (mut job))
                                          (ThreadConfig::new STACK -1))
                (: 0 i32))

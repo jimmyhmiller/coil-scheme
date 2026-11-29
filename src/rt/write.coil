@@ -101,19 +101,23 @@
                     :else (d/encode! (mut (.sb p)) cp))))
           (push! (mut (.sb p)) #\"))))
 
-;;; Whether a symbol's name must be written between bars to read back as it.
+;;; Whether a symbol's name must be written between bars to read back as
+;;; it: it is empty, holds a delimiter, or could be read as a number.
 (defn needs-bars? [(text (slice u8))] (-> bool)
   (or (= (len text) 0)
       (block :check
         (for c text
-          (when (or (<= c 32) (= c #\() (= c #\)) (= c #\") (= c #\;) (= c #\|) (= c #\') (= c #\`) (= c #\,))
+          (when (or (<= c 32) (= c #\() (= c #\)) (= c #\") (= c #\;) (= c #\|) (= c #\') (= c #\`) (= c #\,) (= c #\\))
             (return-from :check true)))
         (let [c (get text 0)]
           (or (= c #\#)
               (and (>= c #\0) (<= c #\9))
+              (= text ".")
+              ; A sign or dot that a number might start with.
               (and (or (= c #\+) (= c #\-) (= c #\.)) (> (len text) 1)
-                   (let [c2 (get text 1)] (or (and (>= c2 #\0) (<= c2 #\9)) (and (= c #\.) (= c2 #\.) (!= text "...")))))
-              (= text "."))))))
+                   (let [c2 (get text 1)]
+                     (or (and (>= c2 #\0) (<= c2 #\9)) (and (= c2 #\.) (!= text "...")) (= c2 #\i) (= c2 #\I) (= c2 #\n) (= c2 #\N))))
+              (num/number-syntax? text))))))
 
 (defn write-symbol! [(p (ptr Printer)) (sym u64)] (-> void)
   (let [text (d/symbol-text sym)]

@@ -226,3 +226,42 @@ prim "real-part" (z) slow rt-real-part
   case fixnum?(z) => z
 prim "imag-part" (z) slow rt-imag-part
   case fixnum?(z) => 0
+
+# ---- ports ----
+
+prim "%open-file" (path mode) slow rt-open-file
+prim "open-input-string" (s) slow rt-open-input-string
+prim "open-input-bytevector" (b) slow rt-open-input-bytevector
+prim "%open-output-memory" (binary) slow rt-open-output-memory
+prim "%standard-port" (which) slow rt-standard-port
+prim "get-output-string" (port) slow rt-get-output-string
+prim "get-output-bytevector" (port) slow rt-get-output-bytevector
+prim "%read-char" (port peek) slow rt-read-char
+prim "%read-line" (port) slow rt-read-line
+prim "%read-string" (k port) slow rt-read-string
+prim "%char-ready?" (port) slow rt-char-ready
+prim "%read-u8" (port peek) slow rt-read-u8
+prim "%read-bytevector" (k port) slow rt-read-bytevector
+prim "%write-char" (c port) slow rt-write-char
+prim "%write-string" (s port start end) slow rt-write-string
+prim "%write-u8" (b port) slow rt-write-u8
+prim "%write-bytevector" (bv port start end) slow rt-write-bytevector
+prim "%put" (x port mode) slow rt-put
+prim "%flush" (port) slow rt-flush
+prim "%close" (port which) slow rt-close
+prim "%port-query" (x which) slow rt-port-query
+prim "%read" (port) slow rt-read
+
+# ---- the system ----
+
+prim "file-exists?" (path) slow rt-file-exists
+prim "delete-file" (path) slow rt-delete-file
+prim "%exit" (code) slow rt-exit
+prim "current-second" () slow rt-current-second
+prim "current-jiffy" () slow rt-current-jiffy
+prim "%getenv" (name) slow rt-getenv
+prim "command-line" () slow rt-command-line
+prim "get-environment-variables" () slow rt-environment-variables
+prim "%compile" (datum env) slow rt-compile
+prim "%environment" (specs) slow rt-environment
+prim "interaction-environment" () slow rt-interaction-environment

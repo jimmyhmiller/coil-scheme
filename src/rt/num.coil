@@ -10,6 +10,7 @@
 (import "coil.slice" :use [subslice])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as primitive)
+(import "coil.var" :use [var-static])
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
@@ -33,11 +34,30 @@
 (defn yes [(v u64)] (-> Parsed) (Parsed :ok true :value v))
 
 ;;; An exact integer from digits in `radix`, with its sign.
+;;; Set while text is only being checked for whether it is a number: nothing is made.
+(def CHECKING (var-static bool false))
+(defn checking? [] (-> bool) (get CHECKING))
+
+;;; Whether `text` is a number's external representation (in radix 10). Allocates nothing.
+(defn number-syntax? [(text (slice u8))] (-> bool)
+  (set CHECKING true)
+  (let [p (parse (primitive/cast (ptr h/Ctx) 0) text 10 false)]
+    (set CHECKING false)
+    (.ok p)))
+
 (defn integer-value [(ctx (ptr h/Ctx)) (digits (slice u8)) (radix i64) (negative bool) (immortal bool)] (-> u64)
-  (ar/integer! ctx (big/from-digits digits radix negative) immortal))
+  (if (checking?) o/FALSE (ar/integer! ctx (big/from-digits digits radix negative) immortal)))
 
 (defn all-digits? [(s (slice u8)) (radix i64)] (-> bool)
   (and (> (len s) 0) (block :done (for c s (when (< (digit-value c radix) 0) (return-from :done false))) true)))
+
+(defn exponent-marker? [(c u8)] (-> bool)
+  (or (= c #\e) (= c #\E) (= c #\s) (= c #\S) (= c #\f) (= c #\F) (= c #\d) (= c #\D) (= c #\l) (= c #\L)))
+
+(defn lower [(s (slice u8))] (-> (slice u8))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (for c s (push! (mut sb) (if (and (>= c #\A) (<= c #\Z)) (+ c 32) c)))
+    (finish! (mut sb))))
 
 ;;; A decimal: digits with at most one point, at least one digit, then
 ;;; perhaps e, a sign and digits.
@@ -48,20 +68,21 @@
       (set! i (+ i 1)))
     (and (> digits 0) (<= points 1)
          (or (= i n)
-             (and (or (= (get s i) #\e) (= (get s i) #\E))
+             (and (exponent-marker? (get s i))
                   (let [(mut j) (+ i 1)]
                     (when (and (< j n) (or (= (get s j) #\+) (= (get s j) #\-))) (set! j (+ j 1)))
                     (all-digits? (subslice s j n) 10)))))))
 
 (defn float-of [(s (slice u8))] (-> f64)
   (let [(mut buf) (ArrayList::new [u8] (malloc-allocator))]
-    (for c s (push! (mut buf) c))
+    (for c s (push! (mut buf) (if (exponent-marker? c) #\e c)))
     (push! (mut buf) 0)
     (let [x (strtod (primitive/cast (ptr i8) (.data buf)) (primitive/cast (ptr (ptr i8)) 0))]
       (free! (mut buf))
       x)))
 
-(defn inexact-number [(ctx (ptr h/Ctx)) (immortal bool) (x f64)] (-> Parsed) (yes (d/flonum! ctx immortal x)))
+(defn inexact-number [(ctx (ptr h/Ctx)) (immortal bool) (x f64)] (-> Parsed)
+  (if (checking?) (yes o/FALSE) (yes (d/flonum! ctx immortal x))))
 
 ;;; The number `text` denotes, if it is one. `radix` is the default radix.
 (defn parse [(ctx (ptr h/Ctx)) (text (slice u8)) (default-radix i64) (immortal bool)] (-> Parsed)
@@ -93,12 +114,14 @@
       (>= at 0)
         (let [mag (parse-real ctx (subslice body 0 at) radix exactness false)
               ang (parse-real ctx (subslice body (+ at 1) m) radix exactness false)]
+          (if (and (.ok mag) (.ok ang) (checking?))
+              (yes o/FALSE)
           (if (and (.ok mag) (.ok ang))
               (let [r (ar/to-double (.value mag)) t (ar/to-double (.value ang))]
                 (if (and (ar/exact-zero? (.value ang)))
                     mag
                     (yes (ar/complex! ctx (d/flonum! ctx false (* r (math/cos t))) (d/flonum! ctx false (* r (math/sin t)))))))
-              (no)))
+              (no))))
       (and (> m 0) (lower-i? (get body (- m 1))) (not (= body "i")))
         ; The split: the last sign that is not the first character or an exponent's.
         (let [split (block :find
@@ -118,6 +141,8 @@
                        (and (> (len im-text) 0) (or (= (get im-text 0) #\+) (= (get im-text 0) #\-)))
                          (parse-real ctx im-text radix exactness false)
                        :else (no))]
+          (if (and (.ok re) (.ok im) (checking?))
+              (yes o/FALSE)
           (if (and (.ok re) (.ok im))
               (let [mark (h/root-mark ctx)
                     rr (h/protect! ctx (.value re))
@@ -127,18 +152,19 @@
                     z (ar/complex! ctx (h/protected ctx re2) (h/protected ctx im2))]
                 (h/release! ctx mark)
                 (yes z))
-              (no)))
+              (no))))
       :else (parse-real ctx body radix exactness immortal))))
 
 (defn parse-real [(ctx (ptr h/Ctx)) (body (slice u8)) (radix i64) (exactness u8) (immortal bool)] (-> Parsed)
     (let [m (len body)]
       (cond
         (= m 0) (no)
-        (or (= body "+inf.0") (= body "-inf.0") (= body "+nan.0") (= body "-nan.0"))
+        (let [l (lower body)] (or (= l "+inf.0") (= l "-inf.0") (= l "+nan.0") (= l "-nan.0")))
           (if (= exactness #\e)
               (no)
-              (inexact-number ctx immortal (cond (= body "+inf.0") (/ 1.0 0.0) (= body "-inf.0") (/ -1.0 0.0)
-                                                 :else (/ 0.0 0.0))))
+              (let [l (lower body)]
+                (inexact-number ctx immortal (cond (= l "+inf.0") (/ 1.0 0.0) (= l "-inf.0") (/ -1.0 0.0)
+                                                   :else (/ 0.0 0.0)))))
         :else
           (let [negative (= (get body 0) #\-)
                 signed (or negative (= (get body 0) #\+))
@@ -147,18 +173,19 @@
             (cond
               (all-digits? digits radix)
                 (if (= exactness #\i)
-                    (inexact-number ctx immortal (ar/to-double (integer-value ctx digits radix negative false)))
+                    (if (checking?) (yes o/FALSE) (inexact-number ctx immortal (ar/to-double (integer-value ctx digits radix negative false))))
                     (yes (integer-value ctx digits radix negative immortal)))
               (and (>= slash 0) (all-digits? (subslice digits 0 slash) radix)
                    (all-digits? (subslice digits (+ slash 1) (len digits)) radix))
                 (let [n (big/from-digits (subslice digits 0 slash) radix negative)
                       dd (big/from-digits (subslice digits (+ slash 1) (len digits)) radix false)]
-                  (cond (big/zero? dd) (if (= exactness #\i) (inexact-number ctx immortal (if (big/zero? n) (/ 0.0 0.0) (if negative (/ -1.0 0.0) (/ 1.0 0.0)))) (no))
+                  (cond (checking?) (if (and (big/zero? dd) (!= exactness #\i)) (no) (yes o/FALSE))
+                        (big/zero? dd) (if (= exactness #\i) (inexact-number ctx immortal (if (big/zero? n) (/ 0.0 0.0) (if negative (/ -1.0 0.0) (/ 1.0 0.0)))) (no))
                         (= exactness #\i) (inexact-number ctx immortal (big/ratio-to-f64 n dd))
                         :else (yes (ar/ratio! ctx n dd immortal))))
               (and (= radix 10) (decimal? digits))
                 (if (= exactness #\e)
-                    (yes (exact-decimal ctx digits negative immortal))
+                    (yes (if (checking?) o/FALSE (exact-decimal ctx digits negative immortal)))
                     (inexact-number ctx immortal (float-of body)))
               :else (no))))))
 
@@ -169,7 +196,7 @@
         (mut seen-point) false
         (mut i) 0
         n (len text)]
-    (while (and (< i n) (!= (get text i) #\e) (!= (get text i) #\E))
+    (while (and (< i n) (not (exponent-marker? (get text i))))
       (let [c (get text i)]
         (if (= c #\.) (set! seen-point true) (do (push! (mut digits) c) (when seen-point (set! scale (+ scale 1))))))
       (set! i (+ i 1)))
@@ -191,7 +218,13 @@
   (cond (!= x x) (push-str! (mut sb) "+nan.0")
         (= x (/ 1.0 0.0)) (push-str! (mut sb) "+inf.0")
         (= x (/ -1.0 0.0)) (push-str! (mut sb) "-inf.0")
-        :else (str/format! (mut sb) "{:?}" x)))
+        :else (let [(mut t) (str/StrBuf::new (malloc-allocator))]
+                (str/format! (mut t) "{:?}" x)
+                (let [text (finish! (mut t))]
+                  (for i (range 0 (len text))
+                    (push! (mut sb) (get text i))
+                    (when (and (= (get text i) #\e) (< (+ i 1) (len text)) (!= (get text (+ i 1)) #\-))
+                      (push! (mut sb) #\+)))))))
 
 (defn write-fixnum! [(sb (mut str/StrBuf)) (n i64) (radix i64)] (-> void)
   (if (= radix 10)

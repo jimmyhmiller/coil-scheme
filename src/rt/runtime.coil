@@ -6,7 +6,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "coil.str" :as str)
-(import "coil.alloc" :use [malloc-allocator])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
@@ -23,6 +23,11 @@
 (import "scheme.num" :as num)
 (import "scheme.big" :as big)
 (import "scheme.casing" :as casing)
+(import "scheme.ports" :as pt)
+(import "scheme.read" :as rd)
+(import "scheme.escape" :as esc)
+(import "declarative.rt.clock" :as clock)
+(import "coil.slice" :use [subslice])
 
 (defn bool [(b bool)] (-> u64) (if b o/TRUE o/FALSE))
 
@@ -668,3 +673,311 @@
           (for i (range 0 (len text)) (o/bytevector-set! b i (get text i)))
           b))
       (wrong ctx "string->utf8" "not a string" s)))
+
+;;; ---- ports ----
+
+;;; Output ports on files, flushed when the program exits.
+(def FILE-OUTPUTS (var-static u64 0))
+
+(defstruct Outputs [(ports (ArrayList (ptr pt/Port)))])
+
+(defn file-outputs [] (-> (ptr Outputs))
+  (when (= (get FILE-OUTPUTS) 0)
+    (set FILE-OUTPUTS (primitive/cast u64 (alloc/box! (malloc-allocator) Outputs (Outputs :ports (ArrayList::new [(ptr pt/Port)] (malloc-allocator)))))))
+  (primitive/cast (ptr Outputs) (get FILE-OUTPUTS)))
+
+(defn track-output! [(port u64)] (-> u64)
+  (when (and (o/port? port) (.output (pt/info port)) (>= (.fd (pt/info port)) 0))
+    (push! (mut (.ports (file-outputs))) (pt/info port)))
+  port)
+
+(defn flush-all! [] (-> void)
+  (for p (.ports (file-outputs)) (pt/flush! p)))
+
+(defn rt-open-file :cc (cc/C) [(ctx (ptr h/Ctx)) (path u64) (mode u64)] (-> u64)
+  ; mode: 0 input, 1 output, 2 binary input, 3 binary output
+  (let [m (o/fixnum-value mode)]
+    (track-output! (pt/open-file ctx path (or (= m 1) (= m 3)) (>= m 2)))))
+
+(defn rt-open-input-string :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64)] (-> u64)
+  (if (o/string? s) (pt/string-input ctx s) (wrong ctx "open-input-string" "not a string" s)))
+(defn rt-open-input-bytevector :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64)] (-> u64)
+  (if (o/bytevector? b) (pt/bytevector-input ctx b) (wrong ctx "open-input-bytevector" "not a bytevector" b)))
+(defn rt-open-output-memory :cc (cc/C) [(ctx (ptr h/Ctx)) (binary u64)] (-> u64)
+  (pt/memory-output ctx (!= binary o/FALSE)))
+
+(defn rt-standard-port :cc (cc/C) [(ctx (ptr h/Ctx)) (which u64)] (-> u64)
+  (let [w (o/fixnum-value which)]
+    (track-output! (pt/fd-port ctx (cast i32 w) (> w 0) (cond (= w 0) "stdin" (= w 1) "stdout" :else "stderr")))))
+
+(defn port-of [(port u64)] (-> (ptr pt/Port)) (pt/info port))
+
+;;; The port, if it is an open port of the kind asked for (textual or binary input or output).
+(defn usable? [(port u64) (output bool) (binary bool)] (-> bool)
+  (and (o/port? port)
+       (let [p (pt/info port)]
+         (and (.open p) (if output (.output p) (.input p)) (= (.binary p) binary)))))
+
+(defn bad-port [(ctx (ptr h/Ctx)) (who (slice u8)) (port u64)] (-> u64)
+  (wrong ctx who "not an open port of the right kind" port))
+
+(defn rt-get-output-string :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
+  (if (and (o/port? port) (.output (pt/info port)) (not (.binary (pt/info port))) (< (.fd (pt/info port)) 0))
+      (d/string-of-codes! ctx false (slice (.chars (pt/info port))))
+      (bad-port ctx "get-output-string" port)))
+
+(defn rt-get-output-bytevector :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
+  (if (and (o/port? port) (.output (pt/info port)) (.binary (pt/info port)) (< (.fd (pt/info port)) 0))
+      (let [p (pt/info port)
+            n (len (.bytes p))
+            b (h/object! ctx o/KIND-BYTEVECTOR n 0)
+            p2 (pt/info port)]
+        (for i (range 0 n) (o/bytevector-set! b i (get (.bytes p2) i)))
+        b)
+      (bad-port ctx "get-output-bytevector" port)))
+
+(defn char-or-eof [(c i64)] (-> u64) (if (< c 0) o/EOF (o/char c)))
+
+(defn rt-read-char :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64) (peek u64)] (-> u64)
+  (if (usable? port false false)
+      (char-or-eof (pt/next-char (port-of port) (!= peek o/FALSE)))
+      (bad-port ctx "read-char" port)))
+
+(defn rt-read-line :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
+  (if (usable? port false false)
+      (let [p (port-of port)
+            (mut out) (ArrayList::new [u32] (malloc-allocator))
+            (mut any) false]
+        (loop
+          (let [c (pt/next-char p false)]
+            (cond (< c 0) (break)
+                  (= c 10) (do (set! any true) (break))
+                  :else (do (set! any true) (push! (mut out) (cast u32 c))))))
+        (if (and (not any) (= (len out) 0))
+            o/EOF
+            (let [n (len out)]
+              ; A \r before the \n is part of the line ending.
+              (when (and (> n 0) (= (get out (- n 1)) 13)) (pop! (mut out)))
+              (d/string-of-codes! ctx false (slice out)))))
+      (bad-port ctx "read-line" port)))
+
+(defn rt-read-string :cc (cc/C) [(ctx (ptr h/Ctx)) (k u64) (port u64)] (-> u64)
+  (cond (not (usable? port false false)) (bad-port ctx "read-string" port)
+        (not (length-ok? k)) (wrong ctx "read-string" "not a length" k)
+        :else
+          (let [p (port-of port)
+                (mut out) (ArrayList::new [u32] (malloc-allocator))]
+            (for _ (range 0 (o/fixnum-value k))
+              (let [c (pt/next-char p false)] (when (>= c 0) (push! (mut out) (cast u32 c)))))
+            (if (and (= (len out) 0) (> (o/fixnum-value k) 0))
+                o/EOF
+                (d/string-of-codes! ctx false (slice out))))))
+
+(defn rt-char-ready :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
+  (if (o/port? port) o/TRUE (bad-port ctx "char-ready?" port)))
+
+(defn rt-read-u8 :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64) (peek u64)] (-> u64)
+  (if (usable? port false true)
+      (let [b (pt/next-byte (port-of port) (!= peek o/FALSE))] (if (< b 0) o/EOF (o/fixnum b)))
+      (bad-port ctx "read-u8" port)))
+
+(defn rt-read-bytevector :cc (cc/C) [(ctx (ptr h/Ctx)) (k u64) (port u64)] (-> u64)
+  (cond (not (usable? port false true)) (bad-port ctx "read-bytevector" port)
+        (not (length-ok? k)) (wrong ctx "read-bytevector" "not a length" k)
+        :else
+          (let [p (port-of port)
+                (mut out) (ArrayList::new [u8] (malloc-allocator))]
+            (for _ (range 0 (o/fixnum-value k))
+              (let [b (pt/next-byte p false)] (when (>= b 0) (push! (mut out) (cast u8 b)))))
+            (if (and (= (len out) 0) (> (o/fixnum-value k) 0))
+                o/EOF
+                (let [bv (h/object! ctx o/KIND-BYTEVECTOR (len out) 0)]
+                  (for i (range 0 (len out)) (o/bytevector-set! bv i (get out i)))
+                  bv)))))
+
+(defn rt-write-char :cc (cc/C) [(ctx (ptr h/Ctx)) (c u64) (port u64)] (-> u64)
+  (cond (not (o/char? c)) (wrong ctx "write-char" "not a character" c)
+        (not (usable? port true false)) (bad-port ctx "write-char" port)
+        :else (do (pt/put-char! (port-of port) (o/char-payload c)) o/UNSPECIFIED)))
+
+(defn rt-write-string :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (port u64) (start u64) (end u64)] (-> u64)
+  (cond (not (o/string? s)) (wrong ctx "write-string" "not a string" s)
+        (not (usable? port true false)) (bad-port ctx "write-string" port)
+        :else (let [p (port-of port)]
+                (for i (range (o/fixnum-value start) (o/fixnum-value end)) (pt/put-char! p (cast i64 (o/string-ref s i))))
+                o/UNSPECIFIED)))
+
+(defn rt-write-u8 :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64) (port u64)] (-> u64)
+  (cond (not (and (o/fixnum? b) (>= (o/fixnum-value b) 0) (< (o/fixnum-value b) 256))) (wrong ctx "write-u8" "not a byte" b)
+        (not (usable? port true true)) (bad-port ctx "write-u8" port)
+        :else (do (pt/put-byte! (port-of port) (cast u8 (o/fixnum-value b))) o/UNSPECIFIED)))
+
+(defn rt-write-bytevector :cc (cc/C) [(ctx (ptr h/Ctx)) (bv u64) (port u64) (start u64) (end u64)] (-> u64)
+  (cond (not (o/bytevector? bv)) (wrong ctx "write-bytevector" "not a bytevector" bv)
+        (not (usable? port true true)) (bad-port ctx "write-bytevector" port)
+        :else (let [p (port-of port)]
+                (for i (range (o/fixnum-value start) (o/fixnum-value end)) (pt/put-byte! p (o/bytevector-ref bv i)))
+                o/UNSPECIFIED)))
+
+;;; display (0), write (1), write-shared (2), write-simple (3) of `x` to `port`.
+(defn rt-put :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (port u64) (mode u64)] (-> u64)
+  (if (usable? port true false)
+      (let [m (o/fixnum-value mode)]
+        (pt/put-utf8! (port-of port) (w/text-of x (cond (= m 0) w/MODE-DISPLAY (= m 1) w/MODE-WRITE (= m 2) w/MODE-SHARED :else w/MODE-SIMPLE)))
+        o/UNSPECIFIED)
+      (bad-port ctx "write" port)))
+
+(defn rt-flush :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
+  (if (and (o/port? port) (.output (port-of port)))
+      (do (pt/flush! (port-of port)) o/UNSPECIFIED)
+      (bad-port ctx "flush-output-port" port)))
+
+;;; close-port (0), close-input-port (1), close-output-port (2).
+(defn rt-close :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64) (which u64)] (-> u64)
+  (if (o/port? port)
+      (let [p (port-of port) w (o/fixnum-value which)]
+        (cond (and (= w 1) (not (.input p))) (bad-port ctx "close-input-port" port)
+              (and (= w 2) (not (.output p))) (bad-port ctx "close-output-port" port)
+              :else (do (pt/close! p) o/UNSPECIFIED)))
+      (bad-port ctx "close-port" port)))
+
+;;; 0 port? 1 input-port? 2 output-port? 3 textual-port? 4 binary-port? 5 input-port-open? 6 output-port-open?
+(defn rt-port-query :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (which u64)] (-> u64)
+  (let [w (o/fixnum-value which)]
+    (if (not (o/port? x))
+        (if (< w 5) o/FALSE (bad-port ctx "port query" x))
+        (let [p (port-of x)]
+          (bool (cond (= w 0) true (= w 1) (.input p) (= w 2) (.output p) (= w 3) (not (.binary p)) (= w 4) (.binary p)
+                      (= w 5) (and (.input p) (.open p)) :else (and (.output p) (.open p))))))))
+
+;;; The next datum from a textual input port, or the end-of-file object. A
+;;; syntax error is raised as a read error.
+(defn rt-read :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
+  (if (not (usable? port false false))
+      (bad-port ctx "read" port)
+      (let [p (port-of port)
+            text (pt/rest-utf8 p)
+            mark (h/root-mark ctx)
+            (mut r) (rd/reader-new text "read")
+            buffer (esc/push!)]
+        (if (= (esc/setjmp buffer) 0)
+            (if (rd/more? (mut r))
+                (let [node (rd/read-node! (mut r))
+                      (mut labels) (rd/Labels :numbers (ArrayList::new [i64] (malloc-allocator)) :values (ArrayList::new [i64] (malloc-allocator)))
+                      v (rd/make! ctx (mut r) node false (mut labels))]
+                  (esc/pop!)
+                  (pt/advance-utf8! p text (.at r))
+                  (h/release! ctx mark)
+                  v)
+                (do (esc/pop!) (pt/advance-utf8! p text (.at r)) o/EOF))
+            (do (esc/pop!)
+                (h/release! ctx mark)
+                (pt/advance-utf8! p text (len text))
+                (err/raise! ctx (err/of-kind ctx err/READ (esc/message) o/NULL)))))))
+
+;;; ---- the system ----
+
+(defn rt-file-exists :cc (cc/C) [(ctx (ptr h/Ctx)) (path u64)] (-> u64)
+  (if (o/string? path)
+      (let [(mut c) (pt/c-path path)
+            r (access (primitive/cast (ptr i8) (.data c)) (: 0 i32))]
+        (free! (mut c))
+        (bool (= r 0)))
+      (wrong ctx "file-exists?" "not a string" path)))
+
+(defn rt-delete-file :cc (cc/C) [(ctx (ptr h/Ctx)) (path u64)] (-> u64)
+  (if (o/string? path)
+      (let [(mut c) (pt/c-path path)
+            r (unlink (primitive/cast (ptr i8) (.data c)))]
+        (free! (mut c))
+        (if (= r 0) o/UNSPECIFIED (err/raise! ctx (err/of-kind ctx err/FILE "delete-file: cannot delete the file" path))))
+      (wrong ctx "delete-file" "not a string" path)))
+
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+(extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
+(extern time :cc (cc/C) [(ptr i64)] (-> i64))
+
+(defn rt-exit :cc (cc/C) [(ctx (ptr h/Ctx)) (code u64)] (-> u64)
+  (flush-all!)
+  (os/exit (cast i32 (cond (= code o/TRUE) 0 (= code o/FALSE) 1 (o/fixnum? code) (o/fixnum-value code) :else 0)))
+  o/UNSPECIFIED)
+
+(defn rt-current-second :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
+  (flo ctx (/ (cast f64 (clock/now)) 1000000000.0)))
+
+(defn rt-current-jiffy :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
+  (o/fixnum (/ (clock/now) 1000)))
+
+(defn rt-getenv :cc (cc/C) [(ctx (ptr h/Ctx)) (name u64)] (-> u64)
+  (if (o/string? name)
+      (let [(mut c) (pt/c-path name)
+            v (os/getenv (primitive/cast (ptr i8) (.data c)))]
+        (free! (mut c))
+        (if (= (primitive/cast u64 v) 0) o/FALSE (d/string-from-utf8! ctx false (str/from-cstr v))))
+      (wrong ctx "get-environment-variable" "not a string" name)))
+
+;;; The command line: set when the program starts.
+(def ARGS (var-static u64 0))
+(defstruct Args [(args (ArrayList (slice u8)))])
+(defn set-command-line! [(args (ArrayList (slice u8)))] (-> void)
+  (set ARGS (primitive/cast u64 (alloc/box! (malloc-allocator) Args (Args :args args)))))
+
+(defn rt-command-line :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
+  (let [mark (h/root-mark ctx)
+        acc (h/protect! ctx o/NULL)]
+    (when (!= (get ARGS) 0)
+      (let [args (.args (primitive/cast (ptr Args) (get ARGS)))
+            (mut i) (- (len args) 1)]
+        (while (>= i 0)
+          (let [s (d/string-from-utf8! ctx false (get args i))]
+            (h/set-protected! ctx acc (h/cons! ctx s (h/protected ctx acc))))
+          (set! i (- i 1)))))
+    (let [l (h/protected ctx acc)] (h/release! ctx mark) l)))
+
+(defn rt-environment-variables :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
+  (let [mark (h/root-mark ctx)
+        acc (h/protect! ctx o/NULL)
+        envp (environ-pointer)]
+    (let [(mut i) 0]
+      (while (!= (primitive/cast u64 (load (index envp i))) 0)
+        (let [entry (str/from-cstr (load (index envp i)))
+              eq (block :find (for j (range 0 (len entry)) (when (= (get entry j) #\=) (return-from :find j))) (len entry))
+              k (h/protect! ctx (d/string-from-utf8! ctx false (subslice entry 0 eq)))
+              v (h/protect! ctx (d/string-from-utf8! ctx false (if (< eq (len entry)) (subslice entry (+ eq 1) (len entry)) "")))
+              pair (h/cons! ctx (h/protected ctx k) (h/protected ctx v))]
+          (h/set-protected! ctx acc (h/cons! ctx pair (h/protected ctx acc))))
+        (set! i (+ i 1))))
+    (let [l (h/protected ctx acc)] (h/release! ctx mark) l)))
+
+(os/os-pick
+  (extern environ :cc (cc/C) [] (-> (ptr (ptr i8))) :as "__environ_pointer_not_used")
+  (extern _NSGetEnviron :cc (cc/C) [] (-> (ptr (ptr (ptr i8)))))
+  (do))
+
+(defn environ-pointer [] (-> (ptr (ptr i8)))
+  (os/os-pick (load (primitive/cast (ptr (ptr (ptr i8))) (os/dlsym (primitive/cast (ptr i8) 0) c"environ")))
+              (load (_NSGetEnviron))
+              (primitive/cast (ptr (ptr i8)) 0)))
+
+;;; ---- evaluation ----
+
+;;; What the compiler lends the runtime: (ctx, datum, environment) -> a
+;;; closure of no arguments, or ERROR; (ctx, import sets) -> an environment.
+(def COMPILE (var-static u64 0))
+(def ENVIRONMENT (var-static u64 0))
+(def INTERACTION (var-static u64 0))
+
+(defn set-evaluator! [(compile (ptr i8)) (environment (ptr i8)) (interaction u64)] (-> void)
+  (set COMPILE (primitive/cast u64 compile))
+  (set ENVIRONMENT (primitive/cast u64 environment))
+  (set INTERACTION interaction))
+
+(defn rt-compile :cc (cc/C) [(ctx (ptr h/Ctx)) (datum u64) (env u64)] (-> u64)
+  (if (o/environment? env)
+      (call-ptr (primitive/cast (fnptr (cc/C) [(ptr h/Ctx) u64 u64] u64) (primitive/cast (ptr i8) (get COMPILE))) ctx datum env)
+      (wrong ctx "eval" "not an environment" env)))
+
+(defn rt-environment :cc (cc/C) [(ctx (ptr h/Ctx)) (specs u64)] (-> u64)
+  (call-ptr (primitive/cast (fnptr (cc/C) [(ptr h/Ctx) u64] u64) (primitive/cast (ptr i8) (get ENVIRONMENT))) ctx specs))
+
+(defn rt-interaction-environment :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64) (get INTERACTION))

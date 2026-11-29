@@ -271,6 +271,7 @@
       (= c 35) (read-hash! r line)
       :else
         (let [word (token! r)]
+          (when (= word ".") (fail r "a dot where a datum should be"))
           (if (number-start? word)
               (simple r D-NUMBER 0 word line)
               (simple r D-SYMBOL 0 (if (.fold r) (fold-symbol word) word) line))))))
@@ -280,7 +281,7 @@
   (let [c (get word 0)]
     (or (and (>= c #\0) (<= c #\9))
         (and (or (= c #\+) (= c #\-) (= c #\.)) (> (len word) 1)
-             (let [c2 (get word 1)] (or (and (>= c2 #\0) (<= c2 #\9)) (= c2 #\.) (= c2 #\i) (= c2 #\n)))))))
+             (let [c2 (get word 1)] (or (and (>= c2 #\0) (<= c2 #\9)) (= c2 #\.) (= c2 #\i) (= c2 #\n) (= c2 #\I) (= c2 #\N)))))))
 
 (defn fold-symbol [(word (slice u8))] (-> (slice u8)) (lower-ascii word))
 
@@ -288,6 +289,17 @@
 (defn more? [(r (ptr Reader))] (-> bool)
   (skip! r)
   (>= (peek r) 0))
+
+(defn number-message [(text (slice u8))] (-> (slice u8))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (str/format! (mut sb) "not a number: {}" text)
+    (finish! (mut sb))))
+
+;;; A read error at node `n`.
+(defn fail-at [(r (ptr Reader)) (n Node) (what (slice u8))] (-> never)
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (str/format! (mut sb) "{}:{}: read error: {}" (.path r) (.line n) what)
+    (esc/fail! (finish! (mut sb)))))
 
 ;;; ---- making the data ----
 
@@ -309,12 +321,12 @@
           (cond (.ok p) (.value p)
                 ; Anything else that is not a # form is a symbol.
                 (!= (get (.text n) 0) #\#) (d/intern! ctx (if (.fold r) (fold-symbol (.text n)) (.text n)))
-                :else (panic "{}:{}: read error: {} is not a number" (.path r) (.line n) (.text n))))
+                :else (fail-at r n (number-message (.text n)))))
       (= k D-REF)
         (block :found
           (for j (range 0 (len (.numbers labels)))
             (when (= (get (.numbers labels) j) (.a n)) (return-from :found (h/protected ctx (get (.values labels) j)))))
-          (panic "{}:{}: read error: #{}# refers to no label" (.path r) (.line n) (.a n)))
+          (fail-at r n "#n# refers to no label"))
       (= k D-LABEL)
         (let [target (get (.nodes r) (.b n))
               slot (h/protect! ctx o/FALSE)]
@@ -328,7 +340,7 @@
           (for j (range 0 (.count n))
             (let [e (make! ctx r (get (.kids r) (+ (.first n) j)) immortal labels)]
               (unless (and (o/fixnum? e) (>= (o/fixnum-value e) 0) (< (o/fixnum-value e) 256))
-                (panic "{}:{}: read error: a bytevector holds bytes" (.path r) (.line n)))
+                (fail-at r n "a bytevector holds bytes"))
               (o/bytevector-set! bv j (cast u8 (o/fixnum-value e)))))
           bv)
       :else

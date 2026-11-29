@@ -49,7 +49,7 @@ kind values [value]
 kind promise { done value }
 kind parameter { value converter }
 kind error-object { kind message irritants }
-kind port { state buffer: raw }
+kind port { name info: raw }
 kind environment { table }
 # A name a macro put into its expansion: `name` as the macro's definition
 # environment (number `env`) sees it.
