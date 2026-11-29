@@ -122,6 +122,10 @@
    ; Variables (SELF for the closure) needed after it for themselves, not
    ; for a node: the box an assignment stores into, read after its value.
    (after-ids (ArrayList i64))
+   ; The clause being compiled, and where a tail call of this procedure
+   ; that it takes jumps to (NO-LOOP if it cannot: a rest or boxed parameter).
+   (clause i64)
+   (header u32)
    ; By node: the variables of this procedure it refers to (SELF for any it
    ; reaches through the closure), each once.
    (uses (HashMap i64 (ptr (ArrayList i64))))])
@@ -557,6 +561,67 @@
 ;;; native call with the callee's frame just above this one, what is still
 ;;; needed stored around it.
 (defn call-expr [(p (ptr Proc)) (n a/Node) (tail bool)] (-> u32)
+  (if (and tail (jump-back? p n))
+      (jump-back! p n)
+      (call-out p n tail)))
+
+(const NO-LOOP 0xFFFFFFFF)
+
+;;; Whether a tail call of this procedure can jump back to clause `cl`'s
+;;; start: no rest list and no boxed parameter (each call makes fresh boxes).
+(defn loopable? [(w (ptr a/World)) (cl a/Clause)] (-> bool)
+  (and (< (.rest cl) 0)
+       (block :ok
+         (for j (range 0 (.count cl)) (when (boxed? w (get (.kids w) (+ (.first cl) j))) (return-from :ok false)))
+         true)))
+
+;;; The clause of this procedure a call with `nargs` arguments runs.
+(defn clause-for [(p (ptr Proc)) (nargs i64)] (-> i64)
+  (let [w (world p)]
+    (block :found
+      (for ci (.clauses (a/lam w (.lam p)))
+        (let [cl (a/clause w ci)]
+          (when (or (= (.count cl) nargs) (and (>= (.rest cl) 0) (> nargs (.count cl))))
+            (return-from :found ci))))
+      -1)))
+
+;;; Whether call `n`, in tail position, can be a jump back to this clause's start.
+(defn jump-back? [(p (ptr Proc)) (n a/Node)] (-> bool)
+  (and (!= (.header p) NO-LOOP)
+       (= (known-procedure p (.a n)) (.lam p))
+       (= (clause-for p (.count n)) (.clause p))))
+
+;;; Whether node `i`, in tail position, has a call that is a jump back.
+(defn jumps-back? [(p (ptr Proc)) (i i64)] (-> bool)
+  (let [w (world p)
+        n (a/node w i)
+        k (.kind n)]
+    (cond
+      (= k a/N-CALL) (jump-back? p n)
+      (= k a/N-IF) (or (jumps-back? p (.b n)) (jumps-back? p (.c n)))
+      (= k a/N-SEQ) (jumps-back? p (a/kid w n (- (.count n) 1)))
+      (or (= k a/N-LET) (= k a/N-LETREC)) (jumps-back? p (.b n))
+      :else false)))
+
+;;; A tail call of this procedure as a jump: the arguments made, the
+;;; parameters' variables given them, and a branch to the clause's start.
+(defn jump-back! [(p (ptr Proc)) (n a/Node)] (-> u32)
+  (let [w (world p)
+        gg (g p)
+        cl (a/clause w (.clause p))
+        (mut kids) (ArrayList::new [i64] (malloc-allocator))]
+    (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
+    (let [mark (e/scope-mark gg)
+          held (evaluate-all p (slice kids) false)
+          (mut args) (ArrayList::new [u32] (malloc-allocator))]
+      (for h held (push! (mut args) (held-value p h)))
+      (e/scope-pop! gg mark)
+      (for j (range 0 (.count n))
+        (e/def! gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))) (get args j)))
+      (e/br! gg (.header p))
+      0)))
+
+(defn call-out [(p (ptr Proc)) (n a/Node) (tail bool)] (-> u32)
   (let [w (world p)
         gg (g p)
         (mut kids) (ArrayList::new [i64] (malloc-allocator))]
@@ -614,6 +679,7 @@
                       :init-next (ArrayList::new [u32] (malloc-allocator))
                       :after (ArrayList::new [i64] (malloc-allocator))
                       :after-ids (ArrayList::new [i64] (malloc-allocator))
+                      :clause -1 :header NO-LOOP
                       :uses (HashMap::new-scalar [i64 (ptr (ArrayList i64))] (malloc-allocator)))
         pp (primitive/cast (ptr Proc) (mut p))]
     (cir/reset! fp "scheme")
@@ -668,7 +734,20 @@
                 (bind-param! pp (get (.kids w) (+ (.first cl) j)) (+ e/ARGS j)))
               (when (>= (.rest cl) 0) (bind-param! pp (.rest cl) (+ e/ARGS nreq)))
               (after-pop! pp amark))
-            (tail! pp (.body cl))
+            ; A tail call of this procedure that this clause takes is a jump
+            ; here, with the parameters' variables given the new arguments.
+            (set! (.clause p) ci)
+            (set! (.header p) (if (loopable? w cl) (e/block! gg) NO-LOOP))
+            (unless (= (.header p) NO-LOOP)
+              (e/br! gg (.header p))
+              (e/at! gg (.header p)))
+            ; The closure must then outlast every collection in the body, the
+            ; next time round being after all of them.
+            (let [loops (and (!= (.header p) NO-LOOP) (jumps-back? pp (.body cl)))
+                  amark (len (.after-ids p))]
+              (when loops (push! (mut (.after-ids p)) e/SELF))
+              (tail! pp (.body cl))
+              (while (> (len (.after-ids p)) amark) (pop! (mut (.after-ids p)))))
             (e/scope-pop! gg mark)
             (set! (.slots gen) (if (> (.slots gen) saved-slots) (.slots gen) saved-slots)))
           (e/at! gg no)))

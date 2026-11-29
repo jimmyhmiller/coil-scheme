@@ -4,6 +4,7 @@
 # startup are not counted) and prints `+!CSVLINE!+impl,name,seconds`.
 #
 #   bench/r7rs.sh [BENCHMARK…]      all of them by default
+#   COIL_FLAGS=-O2 bench/r7rs.sh     options for this Scheme (its compiler's level)
 #
 # Results go to out/bench/results.csv, one line per run.
 cd "$(dirname "$0")/.." || exit 1
@@ -44,7 +45,7 @@ sys.stdout.write(open(sys.argv[2]).read() + open(sys.argv[3]).read())
 PY
     # Benchmarks that read files expect to run in the suite's directory.
     (cd "$SUITE" && if [ $impl = coil ]; then
-        timeout "$LIMIT" ../../build/scheme "../../$file" < "inputs/$b.input"
+        timeout "$LIMIT" ../../build/scheme $COIL_FLAGS "../../$file" < "inputs/$b.input"
       else
         timeout "$LIMIT" chez --optimize-level 2 --libdirs ../../bench/chez-r7rs --program "../../$file" < "inputs/$b.input"
       fi) > "out/bench/$b-$impl.log" 2>&1

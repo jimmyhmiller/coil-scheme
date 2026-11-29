@@ -61,3 +61,13 @@
 (display (guard (e (#t (error-object-message e))) (no-such-procedure 1))) (newline)
 (define not-a-procedure 5)
 (display (guard (e (#t (error-object-message e))) (not-a-procedure 1))) (newline)
+; Loops as jumps: a named let, a boxed variable beside one, case-lambda, and
+; a closure the loop's body reaches through while it collects.
+(define (count-up n) (let loop ((i 0) (acc '())) (if (= i n) acc (loop (+ i 1) (cons i acc)))))
+(display (count-up 5)) (newline)
+(define (boxed-loop n) (let loop ((i 0) (fs '())) (if (= i n) (map (lambda (f) (f)) fs) (loop (+ i 1) (cons (lambda () i) fs)))))
+(display (boxed-loop 4)) (newline)
+(define cl (case-lambda ((a) (cl a 0)) ((a b) (if (> a 0) (cl (- a 1) (+ b a)) b))))
+(display (cl 4)) (newline)
+(define (outer k) (let loop ((i 0) (acc '())) (if (= i 3) acc (loop (+ i 1) (cons (list k i (make-vector 2 k)) acc)))))
+(display (outer 'x)) (newline)
