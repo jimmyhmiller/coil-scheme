@@ -41,7 +41,9 @@ The collector is precise and copying (Cheney), with two semispaces that it alter
 
 ## Performance
 
-`bench/r7rs.sh` runs the 57 programs of ecraven's r7rs-benchmarks here and on Chez Scheme 10 (`--optimize-level 2`), on an Apple M-series Mac. All 57 run correctly. By geometric mean of the time ratios, Chez is 4.4 times faster. We are faster on `string` (1.9x) and `mperm` (1.06x), and within 2x on `array1`, `equal` and `sum1`. The slowest are `ctak` (64x) and `fibc` (40x), which capture a continuation at nearly every call and so copy the stack each time. `fib(40)` alone takes 1.36 s here and 0.70 s on Chez.
+`bench/r7rs.sh` runs the 57 programs of ecraven's r7rs-benchmarks here and on Chez Scheme 10 (`--optimize-level 2`), on an Apple M-series Mac; `COIL_FLAGS=-O2` passes options to this Scheme. All 57 run correctly. By geometric mean of the time ratios, Chez is 3.8 times faster at the default level and 3.2 times at `-O2` (which compiles about 7 times slower: 0.75 s instead of 0.1 s for an 11,000-line program). We are faster on `string` (2x), `mperm` and `array1`. The slowest are `ctak` and `fibc` (30 to 60 times), which capture a continuation at nearly every call and so copy the stack each time.
+
+Calls of known procedures (bound by `let`, `letrec`, named `let` or an internal `define`, and never assigned) skip the procedure check; a procedure's tail calls of itself are jumps. The remaining distance to Chez on call-heavy code is mostly the native calling convention: every Scheme call saves and restores callee-saved registers, and the backend lays guards' slow paths out inline.
 
 `SCHEME_DUMP_CODE=DIR` writes each procedure's machine code to `DIR`, with an index of addresses, for reading with a disassembler.
 
