@@ -1,0 +1,299 @@
+;;; The heap: where objects are allocated, the immortal space beside it, and
+;;; the collector.
+;;;
+;;; The collector is Cheney's: live objects are copied from one space to the
+;;; other, breadth first, and the copies scanned in order. What it starts from
+;;; (its roots) is the Scheme stack up to `(.top ctx)`, the global cells, the
+;;; runtime's root stack, and the context's own value fields. Objects in the
+;;; immortal space (symbols, global cells, the program's literals) are never
+;;; moved or freed; a pointer to one is left as it is. Immortal objects are
+;;; immutable, except cells, which are roots, so no immortal object holds the
+;;; only pointer to a movable one.
+(module scheme.heap)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :as str :use [keyops])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "scheme.objects" :as o)
+
+(extern calloc :cc (cc/C) [u64 u64] (-> (ptr i8)))
+(extern malloc :cc (cc/C) [u64] (-> (ptr i8)))
+(extern free :cc (cc/C) [(ptr i8)] (-> void))
+(extern realloc :cc (cc/C) [(ptr i8) u64] (-> (ptr i8)))
+(extern memcpy :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+
+;;; Everything the program shares. Compiled code reads and writes the first
+;;; fields at fixed offsets (the CTX- constants below): keep them first and in
+;;; this order.
+(defstruct Ctx
+  [(hp (ptr u64))            ; the next free word of the heap
+   (limit (ptr u64))         ; the end of the heap's current space
+   (top (ptr u64))           ; the first word above the live part of the Scheme stack
+   (stack-base (ptr u64))
+   (stack-limit (ptr u64))   ; frames must end this far below the stack's end
+   (pending u64)             ; an object runtime code raised, for compiled code to raise
+   (scratch u64)             ; a value runtime code hands to compiled code
+   ; The rest is the runtime's own.
+   (stack-words i64)
+   (space (ptr u64))         ; the current space and its size in words
+   (space-words i64)
+   (roots (ArrayList u64))
+   (cells (ArrayList u64))
+   (symbols (HashMap (slice u8) u64))
+   (immortal-hp (ptr u64))
+   (immortal-end (ptr u64))
+   (stress bool)
+   (collections i64)
+   (copied-words i64)])
+
+(const CTX-HP 0)
+(const CTX-LIMIT 8)
+(const CTX-TOP 16)
+(const CTX-STACK-BASE 24)
+(const CTX-STACK-LIMIT 32)
+(const CTX-PENDING 40)
+(const CTX-SCRATCH 48)
+
+;;; Room kept above every frame for the frame of the call it makes.
+(const STACK-SLACK 4096)
+
+(defn words [(n i64)] (-> (ptr u64))
+  (let [p (calloc (cast u64 (if (< n 1) 1 n)) 8)]
+    (when (= (primitive/cast u64 p) 0) (panic "scheme: out of memory ({} words)" n))
+    (primitive/cast (ptr u64) p)))
+
+(defn ctx-new [(heap-words i64) (stack-words i64)] (-> (ptr Ctx))
+  (let [a (malloc-allocator)
+        space (words heap-words)
+        stack (words stack-words)]
+    (alloc/box! a Ctx
+                (Ctx :hp space :limit (index space heap-words) :top stack
+                     :stack-base stack :stack-limit (index stack (- stack-words STACK-SLACK))
+                     :pending o/FALSE :scratch o/FALSE :stack-words stack-words
+                     :space space :space-words heap-words
+                     :roots (ArrayList::new [u64] a) :cells (ArrayList::new [u64] a)
+                     :symbols (HashMap::new [(slice u8) u64] a (keyops))
+                     :immortal-hp (primitive/cast (ptr u64) 0) :immortal-end (primitive/cast (ptr u64) 0)
+                     :stress (!= (primitive/cast u64 (os/getenv c"SCHEME_GC_STRESS")) 0)
+                     :collections 0 :copied-words 0))))
+
+;;; ---- the runtime's roots ----
+
+;;; Keep `v` alive and up to date across allocations; returns where it is kept.
+(defn protect! [(ctx (ptr Ctx)) (v u64)] (-> i64)
+  (push! (mut (.roots ctx)) v)
+  (- (len (.roots ctx)) 1))
+
+(defn protected [(ctx (ptr Ctx)) (at i64)] (-> u64) (get (.roots ctx) at))
+(defn set-protected! [(ctx (ptr Ctx)) (at i64) (v u64)] (-> void) (set! (mut (.roots ctx)) at v))
+
+;;; Forget every root kept since `mark` (the length of the root stack then).
+(defn release! [(ctx (ptr Ctx)) (mark i64)] (-> void)
+  (while (> (len (.roots ctx)) mark) (pop! (mut (.roots ctx)))))
+
+(defn root-mark [(ctx (ptr Ctx))] (-> i64) (len (.roots ctx)))
+
+;;; ---- the immortal space ----
+
+(const IMMORTAL-CHUNK 131072)
+
+(defn immortal-words! [(ctx (ptr Ctx)) (n i64)] (-> (ptr u64))
+  (when (> (primitive/cast u64 (index (.immortal-hp ctx) n)) (primitive/cast u64 (.immortal-end ctx)))
+    (let [size (if (> n IMMORTAL-CHUNK) n IMMORTAL-CHUNK)
+          chunk (words size)]
+      (set! (.immortal-hp ctx) chunk)
+      (set! (.immortal-end ctx) (index chunk size))))
+  (let [p (.immortal-hp ctx)]
+    (set! (.immortal-hp ctx) (index p n))
+    p))
+
+;;; An immortal object, its values unspecified and its raw words zero.
+(defn immortal-object! [(ctx (ptr Ctx)) (kind i64) (length i64) (flags u64)] (-> u64)
+  (let [h (o/header kind length flags)
+        n (o/words-of kind length)
+        p (immortal-words! ctx n)]
+    (store! p h)
+    (fill-values! p h)
+    (o/object-value p)))
+
+(defn immortal-pair! [(ctx (ptr Ctx)) (a u64) (d u64)] (-> u64)
+  (let [p (immortal-words! ctx 2)]
+    (store! p a)
+    (store! (index p 1) d)
+    (o/pair-value p)))
+
+;;; ---- allocation ----
+
+(defn in-space? [(ctx (ptr Ctx)) (p (ptr u64))] (-> bool)
+  (let [a (primitive/cast u64 p)
+        lo (primitive/cast u64 (.space ctx))]
+    (and (>= a lo) (< a (primitive/cast u64 (index (.space ctx) (.space-words ctx)))))))
+
+(defn fill-values! [(p (ptr u64)) (h u64)] (-> void)
+  (let [start (o/value-start h)]
+    (for i (range start (+ start (o/value-words h))) (store! (index p i) o/UNSPECIFIED))))
+
+;;; `n` words of the heap, collecting first if there is not room.
+(defn heap-words! [(ctx (ptr Ctx)) (n i64)] (-> (ptr u64))
+  (when (or (.stress ctx)
+            (> (primitive/cast u64 (index (.hp ctx) n)) (primitive/cast u64 (.limit ctx))))
+    (collect! ctx n))
+  (let [p (.hp ctx)]
+    (set! (.hp ctx) (index p n))
+    p))
+
+;;; A new object, its values unspecified and its raw words zero.
+(defn object! [(ctx (ptr Ctx)) (kind i64) (length i64) (flags u64)] (-> u64)
+  (let [h (o/header kind length flags)
+        n (o/words-of kind length)
+        p (heap-words! ctx n)]
+    (store! p h)
+    (for i (range 1 n) (store! (index p i) 0))
+    (fill-values! p h)
+    (o/object-value p)))
+
+(defn cons! [(ctx (ptr Ctx)) (a u64) (d u64)] (-> u64)
+  (let [mark (root-mark ctx)
+        ra (protect! ctx a)
+        rd (protect! ctx d)
+        p (heap-words! ctx 2)]
+    (store! p (protected ctx ra))
+    (store! (index p 1) (protected ctx rd))
+    (release! ctx mark)
+    (o/pair-value p)))
+
+;;; ---- the collector ----
+
+;;; The word at `slot`, if it points into the old space, made to point to its
+;;; object's copy, the object copied if it has not been.
+(defn forward! [(ctx (ptr Ctx)) (old-lo u64) (old-hi u64) (slot (ptr u64))] (-> void)
+  (let [v (load slot)]
+    (cond
+      (o/pair? v)
+        (let [p (o/pair-address v)
+              a (primitive/cast u64 p)]
+          (when (and (>= a old-lo) (< a old-hi))
+            (let [first (load p)]
+              (if (and (o/header? first) (= (o/header-kind first) o/KIND-FORWARD))
+                  (store! slot (load (index p 1)))
+                  (let [q (.hp ctx)]
+                    (store! q first)
+                    (store! (index q 1) (load (index p 1)))
+                    (set! (.hp ctx) (index q 2))
+                    (let [moved (o/pair-value q)]
+                      (store! p (o/header o/KIND-FORWARD 0 0))
+                      (store! (index p 1) moved)
+                      (store! slot moved)))))))
+      (o/object? v)
+        (let [p (o/object-address v)
+              a (primitive/cast u64 p)]
+          (when (and (>= a old-lo) (< a old-hi))
+            (let [h (load p)]
+              (if (= (o/header-kind h) o/KIND-FORWARD)
+                  (store! slot (load (index p 1)))
+                  (let [n (o/object-words h)
+                        q (.hp ctx)]
+                    (memcpy (primitive/cast (ptr i8) q) (primitive/cast (ptr i8) p) (cast u64 (* n 8)))
+                    (set! (.hp ctx) (index q n))
+                    (let [moved (o/object-value q)]
+                      (store! p (o/header o/KIND-FORWARD 0 0))
+                      (store! (index p 1) moved)
+                      (store! slot moved)))))))
+      :else (do))))
+
+;;; Copies everything live into a new space with room for `need` more words.
+(defn collect! [(ctx (ptr Ctx)) (need i64)] (-> void)
+  (let [old (.space ctx)
+        old-words (.space-words ctx)
+        used (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 old)) 8)
+        ; Room for everything there might be, and what is asked for, twice over.
+        size (let [want (* 2 (+ used need))] (if (> want old-words) want old-words))
+        new (words size)
+        lo (primitive/cast u64 old)
+        hi (primitive/cast u64 (index old old-words))]
+    (set! (.hp ctx) new)
+    ; The roots.
+    (let [(mut p) (.stack-base ctx)]
+      (while (< (primitive/cast u64 p) (primitive/cast u64 (.top ctx)))
+        (forward! ctx lo hi p)
+        (set! p (index p 1))))
+    (let [roots (primitive/cast (ptr u64) (.data (.roots ctx)))]
+      (for i (range 0 (len (.roots ctx))) (forward! ctx lo hi (index roots i))))
+    (for c (.cells ctx)
+      (forward! ctx lo hi (primitive/cast (ptr u64) (primitive/iadd c (primitive/cast u64 o/CELL-VALUE)))))
+    (forward! ctx lo hi (field ctx pending))
+    (forward! ctx lo hi (field ctx scratch))
+    ; Everything they lead to, scanning the copies in order.
+    (let [(mut scan) new]
+      (while (< (primitive/cast u64 scan) (primitive/cast u64 (.hp ctx)))
+        (let [w (load (index scan 0))]
+          (if (o/header? w)
+              (let [start (o/value-start w)]
+                (for i (range start (+ start (o/value-words w))) (forward! ctx lo hi (index scan i)))
+                (set! scan (index scan (o/object-words w))))
+              (do (forward! ctx lo hi scan)
+                  (forward! ctx lo hi (index scan 1))
+                  (set! scan (index scan 2)))))))
+    (let [live (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 new)) 8)]
+      (set! (.collections ctx) (+ (.collections ctx) 1))
+      (set! (.copied-words ctx) (+ (.copied-words ctx) live))
+      (free (primitive/cast (ptr i8) old))
+      (set! (.space ctx) new)
+      (set! (.space-words ctx) size)
+      (set! (.limit ctx) (index new size))
+      ; A space at least four times what is live, so collections stay rare.
+      (when (> (* 4 (+ live need)) size)
+        (let [bigger (* 4 (+ live need))
+              (mut fresh) (words bigger)]
+          (set! (.hp ctx) fresh)
+          (set! (.space ctx) fresh)
+          (set! (.space-words ctx) bigger)
+          (set! (.limit ctx) (index fresh bigger))
+          (copy-again! ctx new size))))))
+
+;;; Everything in the space at `from` (of `size` words, just collected into)
+;;; copied into the current space, which is bigger.
+(defn copy-again! [(ctx (ptr Ctx)) (from (ptr u64)) (size i64)] (-> void)
+  (let [lo (primitive/cast u64 from)
+        hi (primitive/cast u64 (index from size))
+        new (.hp ctx)]
+    (let [(mut p) (.stack-base ctx)]
+      (while (< (primitive/cast u64 p) (primitive/cast u64 (.top ctx)))
+        (forward! ctx lo hi p)
+        (set! p (index p 1))))
+    (let [roots (primitive/cast (ptr u64) (.data (.roots ctx)))]
+      (for i (range 0 (len (.roots ctx))) (forward! ctx lo hi (index roots i))))
+    (for c (.cells ctx)
+      (forward! ctx lo hi (primitive/cast (ptr u64) (primitive/iadd c (primitive/cast u64 o/CELL-VALUE)))))
+    (forward! ctx lo hi (field ctx pending))
+    (forward! ctx lo hi (field ctx scratch))
+    (let [(mut scan) new]
+      (while (< (primitive/cast u64 scan) (primitive/cast u64 (.hp ctx)))
+        (let [w (load (index scan 0))]
+          (if (o/header? w)
+              (let [start (o/value-start w)]
+                (for i (range start (+ start (o/value-words w))) (forward! ctx lo hi (index scan i)))
+                (set! scan (index scan (o/object-words w))))
+              (do (forward! ctx lo hi scan)
+                  (forward! ctx lo hi (index scan 1))
+                  (set! scan (index scan 2)))))))
+    (free (primitive/cast (ptr i8) from))))
+
+;;; ---- the Scheme stack ----
+
+;;; The stack made bigger, its frames moved with it. Frames hold no addresses
+;;; of the stack, so moving them is a copy. Returns how far it moved, in bytes.
+(defn grow-stack! [(ctx (ptr Ctx))] (-> i64)
+  (let [old (.stack-base ctx)
+        words (* 2 (.stack-words ctx))
+        new (primitive/cast (ptr u64) (realloc (primitive/cast (ptr i8) old) (cast u64 (* words 8))))
+        delta (- (primitive/cast i64 new) (primitive/cast i64 old))]
+    (when (= (primitive/cast u64 new) 0) (panic "scheme: out of memory for the stack ({} words)" words))
+    (set! (.stack-base ctx) new)
+    (set! (.stack-words ctx) words)
+    (set! (.stack-limit ctx) (index new (- words STACK-SLACK)))
+    (set! (.top ctx) (primitive/cast (ptr u64) (+ (primitive/cast i64 (.top ctx)) delta)))
+    delta))

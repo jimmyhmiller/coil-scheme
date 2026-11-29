@@ -34,7 +34,7 @@ kind flonum { bits: raw }
 kind bignum [u64]
 kind ratnum { numerator denominator }
 kind string [u32]
-kind symbol { name value hash: raw }
+kind symbol { name hash: raw }
 kind vector [value]
 kind bytevector [u8]
 kind closure { code: raw } [value]

@@ -1,0 +1,42 @@
+;;; The collector: lists and vectors built with collections all through,
+;;; then checked. Run with SCHEME_GC_STRESS=1 to collect at every allocation.
+(module scheme.tests.heap)
+(import "coil.primitive" :as primitive)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+
+;;; (n n-1 … 1), as a list.
+(defn countdown [(ctx (ptr h/Ctx)) (n i64)] (-> u64)
+  (let [mark (h/root-mark ctx)
+        at (h/protect! ctx o/NULL)]
+    (for i (range 1 (+ n 1))
+      (h/set-protected! ctx at (h/cons! ctx (o/fixnum i) (h/protected ctx at))))
+    (let [l (h/protected ctx at)] (h/release! ctx mark) l)))
+
+(defn sum [(l u64)] (-> i64)
+  (let [(mut s) 0 (mut p) l]
+    (while (o/pair? p) (set! s (+ s (o/fixnum-value (o/car p)))) (set! p (o/cdr p)))
+    s))
+
+(defn main [] (-> i64)
+  (let [ctx (h/ctx-new 1024 65536)
+        keep (h/protect! ctx (h/object! ctx o/KIND-VECTOR 100 0))
+        (mut failures) 0]
+    ; A vector of lists, rebuilt many times while garbage piles up.
+    (for round (range 0 50)
+      (for i (range 0 100)
+        (let [l (countdown ctx (+ i round))]
+          (o/vector-set! (h/protected ctx keep) i l)
+          (countdown ctx 30))))
+    (for i (range 0 100)
+      (let [want (/ (* (+ i 49) (+ i 50)) 2)
+            got (sum (o/vector-ref (h/protected ctx keep) i))]
+        (when (!= got want) (set! failures (+ failures 1)) (println "slot {}: {} not {}" i got want))))
+    ; Values on the Scheme stack are roots too.
+    (store! (.stack-base ctx) (countdown ctx 1000))
+    (set! (.top ctx) (index (.stack-base ctx) 1))
+    (for _ (range 0 2000) (countdown ctx 10))
+    (unless (= (sum (load (.stack-base ctx))) 500500) (set! failures (+ failures 1)) (println "the stack's list is wrong"))
+    (println "heap: {} collections, {} words copied, space {} words, {} failures"
+             (.collections ctx) (.copied-words ctx) (.space-words ctx) failures)
+    (if (= failures 0) 0 1)))

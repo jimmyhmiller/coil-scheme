@@ -1,6 +1,6 @@
 [package]
 name = "scheme"
-source-roots = ["src"]
+source-roots = ["src", "tests"]
 
 [dependencies]
 declarative = { path = "../coil/src/declarative" }
