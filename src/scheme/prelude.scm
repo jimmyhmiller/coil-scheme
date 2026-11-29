@@ -570,7 +570,7 @@
 
 ;;; ---- the system ----
 
-(define (features) '(r7rs exact-closed exact-complex ieee-float full-unicode ratios coil-scheme))
+(define (features) (%features))
 (define (exit . code)
   (%wind-to '())
   (flush-output-port (current-output-port))

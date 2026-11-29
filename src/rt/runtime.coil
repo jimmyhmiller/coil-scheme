@@ -981,3 +981,7 @@
   (call-ptr (primitive/cast (fnptr (cc/C) [(ptr h/Ctx) u64] u64) (primitive/cast (ptr i8) (get ENVIRONMENT))) ctx specs))
 
 (defn rt-interaction-environment :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64) (get INTERACTION))
+
+(def FEATURES (var-static u64 0))
+(defn set-features! [(l u64)] (-> void) (set FEATURES l))
+(defn rt-features :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64) (get FEATURES))

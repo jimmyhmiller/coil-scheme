@@ -207,6 +207,9 @@
     (code/end-batch! (.arena c))
     (set! (.runner x) (primitive/cast (ptr i8) vm))
     (set! (.run x) (fnptr-of run-form))
+    (rt/set-features! (let [(mut l) o/NULL]
+                        (for f (.features x) (set! l (h/immortal-pair! ctx (d/intern! ctx f) l)))
+                        l))
     (push! (mut (.bundled-names x)) "(chibi test)")
     (push! (mut (.bundled-sources x)) chibi-test/SOURCE)
     (primitive-procedures! vm)

@@ -19,3 +19,4 @@ declarative = { path = "../coil/src/declarative" }
 "scheme.prelude" = "src/scheme/prelude.scm"
 "scheme.chibi-test" = "src/scheme/chibi-test.scm"
 "scheme.casing" = "src/scheme/special.casing"
+"scheme.repl" = "src/scheme/repl.scm"

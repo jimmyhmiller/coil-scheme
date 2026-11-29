@@ -376,7 +376,10 @@
 
 ;;; Every datum of a program's text, as immortal data, in a list.
 (defn read-all [(ctx (ptr h/Ctx)) (src (slice u8)) (path (slice u8))] (-> (ArrayList u64))
-  (let [(mut r) (reader-new src path)
+  (read-all-folded ctx src path false))
+
+(defn read-all-folded [(ctx (ptr h/Ctx)) (src (slice u8)) (path (slice u8)) (fold bool)] (-> (ArrayList u64))
+  (let [(mut r) (let [(mut r0) (reader-new src path)] (set! (.fold r0) fold) r0)
         (mut out) (ArrayList::new [u64] (malloc-allocator))]
     (while (more? (mut r))
       (let [node (read-node! (mut r))

@@ -1,6 +1,8 @@
 ;;; scheme: runs a Scheme program.
 ;;;
-;;;   scheme FILE [-O0|-O1|-O2] [--stats]
+;;;   scheme [FILE] [-O0|-O1|-O2] [--stats]
+;;;
+;;; With no file, a read-eval-print loop.
 (module scheme.main)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
@@ -15,19 +17,29 @@
 (import "scheme.read" :as rd)
 (import "scheme.boot" :as boot)
 (import "scheme.runtime" :as rt)
+(import "scheme.repl" :as repl)
+(import "coil.slice" :use [subslice])
 
 (defstruct Job [(path (slice u8)) (level i64) (stats bool) (status i64)])
+
+(defn directory-of [(path (slice u8))] (-> (slice u8))
+  (let [(mut cut) -1]
+    (for i (range 0 (len path)) (when (= (get path i) #\/) (set! cut i)))
+    (if (< cut 0) "." (subslice path 0 cut))))
 
 (defn run [(argument (ptr i8))] (-> (ptr i8))
   (let [job (primitive/cast (ptr Job) argument)
         started (clock/now)
         vm (boot/boot (.level job))
         booted (clock/now)
-        src (match (fs/read-file (malloc-allocator) (.path job))
-              (Ok [s] s)
-              (Err [_] (panic "scheme: cannot read {}" (.path job))))
+        src (if (= (len (.path job)) 0)
+                repl/SOURCE
+                (match (fs/read-file (malloc-allocator) (.path job))
+                  (Ok [s] s)
+                  (Err [_] (panic "scheme: cannot read {}" (.path job)))))
         program (boot/program-env vm)]
-    (for datum (rd/read-all (.ctx vm) src (.path job))
+    (set! (.directory (.x vm)) (directory-of (.path job)))
+    (for datum (rd/read-all (.ctx vm) src (if (= (len (.path job)) 0) "repl" (.path job)))
       (boot/run-top! vm datum program))
     (rt/flush-all!)
     (when (.stats job)
@@ -47,14 +59,13 @@
 
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (args/init! argc argv)
-  (let [path (args/nth 1)
+  (let [path (if (and (> (args/count) 1) (!= (get (args/nth 1) 0) #\-)) (args/nth 1) "")
         level (cond (args/has? "-O0") 0 (args/has? "-O2") 2 :else 1)
         (mut job) (Job :path path :level level :stats (args/has? "--stats") :status 0)
         (mut thread) (zeroed Thread)
         (mut cl) (ArrayList::new [(slice u8)] (malloc-allocator))]
     (for i (range 1 (args/count)) (push! (mut cl) (args/nth i)))
     (rt/set-command-line! cl)
-    (when (= (len path) 0) (panic "usage: scheme FILE [-O0|-O1|-O2] [--stats]"))
     (do)
     (unless (= (Thread::spawn-configured (mut thread) (fnptr-of run) (primitive/cast (ptr i8) (mut job))
                                          (ThreadConfig::new STACK -1))

@@ -18,8 +18,11 @@
 (import "scheme.escape" :as esc)
 (import "scheme.ast" :as a)
 (import "scheme.prims" :as prims)
+(import "coil.os" :as os)
+(import "declarative.target" :as target)
 (import "scheme.syntax-rules" :as sr)
 (import "scheme.read" :as rd)
+(import "coil.fs" :as fs)
 
 ;;; The special forms.
 (const SP-QUOTE 0)
@@ -63,12 +66,13 @@
 (const SP-IMPORT 38)
 (const SP-DEFINE-LIBRARY 39)
 (const SP-EXPORT 40)
+(const SP-SYNTAX-ERROR 41)
 
 (def SPECIAL-NAMES ["quote" "quasiquote" "unquote" "unquote-splicing" "lambda" "define" "set!" "if" "begin"
                     "let" "let*" "letrec" "letrec*" "and" "or" "when" "unless" "cond" "case" "do" "else" "=>"
                     "define-syntax" "let-syntax" "letrec-syntax" "syntax-rules" "..." "_" "case-lambda"
                     "%named-lambda" "include" "include-ci" "cond-expand" "define-record-type" "define-values" "%prim"
-                    "let-values" "let*-values" "import" "define-library" "export"])
+                    "let-values" "let*-values" "import" "define-library" "export" "syntax-error"])
 
 ;;; What the expander needs besides the world: the base library's globals,
 ;;; where quasiquote's helpers and the like are found whatever the program
@@ -92,7 +96,9 @@
    (library-exports (ArrayList (ptr (ArrayList Export))))
    ; Bundled libraries' sources, by name, read when first imported.
    (bundled-names (ArrayList (slice u8)))
-   (bundled-sources (ArrayList (slice u8)))])
+   (bundled-sources (ArrayList (slice u8)))
+   ; The directory files named by include are found in.
+   (directory (slice u8))])
 
 ;;; A library's export: the name it is known by outside, and its binding.
 (defstruct Export [(name u64) (binding a/Binding)])
@@ -408,9 +414,15 @@
             (mut args) (ArrayList::new [i64] (malloc-allocator))]
         (for i (range 2 n) (push! (mut args) (expand x (nth form i) f)))
         (prim-node x name (slice args)))
-    (= sp SP-INCLUDE) (include-form x form f false)
-    (= sp SP-INCLUDE-CI) (include-form x form f true)
+    (= sp SP-INCLUDE) (expand x (include-form x form false) f)
+    (= sp SP-INCLUDE-CI) (expand x (include-form x form true) f)
     (= sp SP-COND-EXPAND) (expand x (cond-expand x form f) f)
+    (= sp SP-SYNTAX-ERROR)
+      (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+        (wr/write! (mut sb) (if (o/pair? (cdr form)) (cadr form) o/FALSE) wr/MODE-DISPLAY)
+        (let [(mut p) (if (o/pair? (cdr form)) (cddr form) o/NULL)]
+          (while (o/pair? p) (push! (mut sb) #\space) (wr/write! (mut sb) (strip x (o/car p)) wr/MODE-WRITE) (set! p (o/cdr p))))
+        (esc/fail! (cat2 "syntax error: " (finish! (mut sb)))))
     (= sp SP-DEFINE-VALUES) (expand x (define-values-form x form) f)
     (= sp SP-DEFINE-RECORD-TYPE) (expand x (record-type-form x form f) f)
     (or (= sp SP-LET-VALUES) (= sp SP-LET*-VALUES)) (expand x (let-values-form x form (= sp SP-LET*-VALUES)) f)
@@ -548,6 +560,9 @@
                   (set! i (+ i 1)))
             (= sp SP-DEFINE-VALUES) (set! (mut queue) i (define-values-form x form))
             (= sp SP-DEFINE-RECORD-TYPE) (set! (mut queue) i (record-type-form x form fb))
+            (= sp SP-COND-EXPAND) (set! (mut queue) i (cond-expand x form fb))
+            (= sp SP-INCLUDE) (set! (mut queue) i (include-form x form false))
+            (= sp SP-INCLUDE-CI) (set! (mut queue) i (include-form x form true))
             :else (do (push! (mut items) (Item :var -1 :form form :tree -1)) (set! i (+ i 1)))))))
     ; Expand them all, the definitions' names now bound.
     (for i (range 0 (len items))
@@ -900,11 +915,53 @@
 (defn underscore? :cc (cc/C) [(env (ptr i8)) (id u64) (f i64)] (-> bool)
   (special? (primitive/cast (ptr Expander) env) id f SP-UNDERSCORE))
 
-(defn include-form [(x (ptr Expander)) (form u64) (f i64) (fold bool)] (-> i64)
-  (fail "include is not implemented yet" form))
+;;; (include "file" …): the files' data as a begin. A file is found in the
+;;; directory of the file being loaded.
+(defn include-form [(x (ptr Expander)) (form u64) (fold bool)] (-> u64)
+  (let [(mut out) (ArrayList::new [u64] (malloc-allocator))]
+    (push! (mut out) (base-id x "begin"))
+    (let [(mut p) (cdr form)]
+      (while (o/pair? p)
+        (let [name (o/car p)]
+          (unless (o/string? name) (fail "include takes file names" form))
+          (let [text (d/utf8-of name)
+                path (if (and (> (len text) 0) (= (get text 0) #\/)) text (cat2 (.directory x) (cat2 "/" text)))]
+            (match (fs/read-file (malloc-allocator) path)
+              (Ok [src] (for datum (rd/read-all-folded (ctx x) src path fold) (push! (mut out) datum)))
+              (Err [_] (fail "cannot read the included file" name)))))
+        (set! p (o/cdr p))))
+    (list-of x (slice out))))
 
+(defn append-list [(x (ptr Expander)) (a u64) (b u64)] (-> u64)
+  (if (o/pair? a) (pair x (o/car a) (append-list x (o/cdr a) b)) b))
+
+;;; Whether a feature requirement holds.
+(defn feature? [(x (ptr Expander)) (req u64) (form u64)] (-> bool)
+  (cond
+    (identifier? req)
+      (let [name (d/symbol-text (root-name req))]
+        (block :found (for f (.features x) (when (= f name) (return-from :found true))) false))
+    (o/pair? req)
+      (let [head (if (identifier? (car req)) (d/symbol-text (root-name (car req))) "")]
+        (cond (= head "and") (block :all (let [(mut p) (cdr req)] (while (o/pair? p) (unless (feature? x (o/car p) form) (return-from :all false)) (set! p (o/cdr p)))) true)
+              (= head "or") (block :any (let [(mut p) (cdr req)] (while (o/pair? p) (when (feature? x (o/car p) form) (return-from :any true)) (set! p (o/cdr p)))) false)
+              (= head "not") (not (feature? x (cadr req) form))
+              (= head "library") (let [name (cadr req)] (or (>= (find-library x (library-key x name)) 0) (standard-library? x name)
+                                                           (block :b (for b (.bundled-names x) (when (= b (library-key x name)) (return-from :b true))) false)))
+              :else (fail "a feature requirement this implementation does not know" req)))
+    :else (fail "a feature requirement this implementation does not know" req)))
+
+;;; The body of the first cond-expand clause whose requirement holds, as a begin.
 (defn cond-expand [(x (ptr Expander)) (form u64) (f i64)] (-> u64)
-  (fail "cond-expand is not implemented yet" form))
+  (block :done
+    (let [(mut p) (cdr form)]
+      (while (o/pair? p)
+        (let [clause (o/car p)]
+          (unless (o/pair? clause) (fail "a cond-expand clause is (requirement body…)" form))
+          (when (or (special? x (car clause) f SP-ELSE) (feature? x (car clause) form))
+            (return-from :done (pair x (base-id x "begin") (cdr clause)))))
+        (set! p (o/cdr p))))
+    (pair x (base-id x "begin") o/NULL)))
 
 ;;; ---- libraries ----
 
@@ -994,6 +1051,15 @@
             (= head "begin")
               (let [(mut q) (cdr decl)]
                 (while (o/pair? q) (call-ptr (.run x) (.runner x) (o/car q) g) (set! q (o/cdr q))))
+            (or (= head "include") (= head "include-ci"))
+              (let [(mut q) (cdr (include-form x decl (= head "include-ci")))]
+                (while (o/pair? q) (call-ptr (.run x) (.runner x) (o/car q) g) (set! q (o/cdr q))))
+            (= head "include-library-declarations")
+              (let [inc (include-form x decl false)]
+                (set! p (pair x o/FALSE (append-list x (cdr inc) (o/cdr p)))))
+            (= head "cond-expand")
+              (let [chosen (cond-expand x decl -1)]
+                (set! p (pair x o/FALSE (append-list x (cdr chosen) (o/cdr p)))))
             :else (fail "a library declaration this implementation does not know" decl)))
         (set! p (o/cdr p))))
     (let [(mut out) (ArrayList::new [Export] (malloc-allocator))]
@@ -1009,6 +1075,9 @@
 
 ;;; ---- the top level ----
 
+(defn os-name [] (-> (slice u8)) (os/os-pick "linux" "darwin" "unknown-os"))
+(defn arch-name [] (-> (slice u8)) (target/machine-pick "aarch64" "x86-64"))
+
 (defn expander-new [(w (ptr a/World))] (-> (ptr Expander))
   (let [al (malloc-allocator)
         x (alloc/box! al Expander (Expander :w w :base -1 :macros (ArrayList::new [sr/Macro] al) :gensyms 0
@@ -1021,7 +1090,8 @@
                                             :library-globals (ArrayList::new [i64] al)
                                             :library-exports (ArrayList::new [(ptr (ArrayList Export))] al)
                                             :bundled-names (ArrayList::new [(slice u8)] al)
-                                            :bundled-sources (ArrayList::new [(slice u8)] al)))
+                                            :bundled-sources (ArrayList::new [(slice u8)] al)
+                                            :directory "."))
         base (a/globals! w "base")]
     (set! (.base x) base)
     ; Frame 0: the base library's top; base-frame names it.
@@ -1033,6 +1103,9 @@
         (let [name (prims/name p)
               sym (sym! x name)]
           (a/bind-global! w base sym (a/Binding :kind a/B-PRIM :a p :value (new-cell! x sym))))))
+    (for feature ["r7rs" "exact-closed" "exact-complex" "ieee-float" "full-unicode" "ratios" "posix" "coil-scheme"
+                  (os-name) (arch-name)]
+      (push! (mut (.features x)) feature))
     (for row NARY
       (let [sym (sym! x (get row 0))
             cell (new-cell! x sym)]

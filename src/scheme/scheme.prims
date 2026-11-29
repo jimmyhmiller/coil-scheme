@@ -265,3 +265,4 @@ prim "get-environment-variables" () slow rt-environment-variables
 prim "%compile" (datum env) slow rt-compile
 prim "%environment" (specs) slow rt-environment
 prim "interaction-environment" () slow rt-interaction-environment
+prim "%features" () slow rt-features
