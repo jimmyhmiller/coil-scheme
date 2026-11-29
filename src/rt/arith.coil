@@ -137,15 +137,20 @@
 (defn imag-part [(v u64)] (-> u64) (if (o/compnum? v) (o/compnum-imag v) (if (o/flonum? v) (o/fixnum 0) (o/fixnum 0))))
 
 ;;; re + im i, real if im is exactly zero, both parts inexact if either is.
-(defn complex! [(ctx (ptr h/Ctx)) (re u64) (im u64)] (-> u64)
+(defn complex! [(ctx (ptr h/Ctx)) (re u64) (im u64)] (-> u64) (complex-in! ctx re im false))
+
+;;; The same, immortal (for a literal) if asked: its parts must then be immortal too.
+(defn complex-in! [(ctx (ptr h/Ctx)) (re u64) (im u64) (immortal bool)] (-> u64)
   (if (exact-zero? im)
       re
       (let [mark (h/root-mark ctx)
             rr (h/protect! ctx re)
             ri (h/protect! ctx im)]
-        (when (and (exact? re) (not (exact? im))) (h/set-protected! ctx rr (inexact! ctx (h/protected ctx rr))))
-        (when (and (exact? im) (not (exact? re))) (h/set-protected! ctx ri (inexact! ctx (h/protected ctx ri))))
-        (let [z (h/object! ctx o/KIND-COMPNUM 0 0)]
+        (when (and (exact? re) (not (exact? im)))
+          (h/set-protected! ctx rr (d/flonum! ctx immortal (to-double (h/protected ctx rr)))))
+        (when (and (exact? im) (not (exact? re)))
+          (h/set-protected! ctx ri (d/flonum! ctx immortal (to-double (h/protected ctx ri)))))
+        (let [z (d/object! ctx immortal o/KIND-COMPNUM 0)]
           (o/set-compnum-real! z (h/protected ctx rr))
           (o/set-compnum-imag! z (h/protected ctx ri))
           (h/release! ctx mark)

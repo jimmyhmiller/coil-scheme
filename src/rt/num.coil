@@ -106,21 +106,40 @@
 
 (defn lower-i? [(c u8)] (-> bool) (or (= c #\i) (= c #\I)))
 
+;;; A parsed value kept as a root, while the next part is parsed (which may collect).
+(defn protect-parsed [(ctx (ptr h/Ctx)) (p Parsed)] (-> Parsed)
+  (if (or (checking?) (not (.ok p))) p (Parsed :ok true :value (cast u64 (h/protect! ctx (.value p))))))
+
+;;; The value protect-parsed kept, as it is now; the root let go.
+(defn refresh [(ctx (ptr h/Ctx)) (p Parsed)] (-> Parsed)
+  (if (or (checking?) (not (.ok p)))
+      p
+      (let [at (cast i64 (.value p))
+            v (h/protected ctx at)]
+        (h/release! ctx at)
+        (Parsed :ok true :value v))))
+
 ;;; A real, or a complex as real±imag i, ±imag i, ±i, or magnitude@angle.
 (defn parse-complex [(ctx (ptr h/Ctx)) (body (slice u8)) (radix i64) (exactness u8) (immortal bool)] (-> Parsed)
   (let [m (len body)
         at (block :find (for j (range 0 m) (when (= (get body j) #\@) (return-from :find j))) -1)]
     (cond
       (>= at 0)
-        (let [mag (parse-real ctx (subslice body 0 at) radix exactness false)
-              ang (parse-real ctx (subslice body (+ at 1) m) radix exactness false)]
+        (let [mag (protect-parsed ctx (parse-real ctx (subslice body 0 at) radix exactness immortal))
+              ang (parse-real ctx (subslice body (+ at 1) m) radix exactness immortal)
+              mag (refresh ctx mag)]
           (if (and (.ok mag) (.ok ang) (checking?))
               (yes o/FALSE)
           (if (and (.ok mag) (.ok ang))
               (let [r (ar/to-double (.value mag)) t (ar/to-double (.value ang))]
                 (if (and (ar/exact-zero? (.value ang)))
                     mag
-                    (yes (ar/complex! ctx (d/flonum! ctx false (* r (math/cos t))) (d/flonum! ctx false (* r (math/sin t)))))))
+                    (let [mark (h/root-mark ctx)
+                          x (h/protect! ctx (d/flonum! ctx immortal (* r (math/cos t))))
+                          y (h/protect! ctx (d/flonum! ctx immortal (* r (math/sin t))))
+                          z (ar/complex-in! ctx (h/protected ctx x) (h/protected ctx y) immortal)]
+                      (h/release! ctx mark)
+                      (yes z))))
               (no))))
       (and (> m 0) (lower-i? (get body (- m 1))) (not (= body "i")))
         ; The split: the last sign that is not the first character or an exponent's.
@@ -135,21 +154,22 @@
                       0)
               re-text (subslice body 0 split)
               im-text (subslice body split (- m 1))
-              re (if (= split 0) (yes (o/fixnum 0)) (parse-real ctx re-text radix exactness false))
+              re (protect-parsed ctx (if (= split 0) (yes (o/fixnum 0)) (parse-real ctx re-text radix exactness immortal)))
               im (cond (= im-text "+") (yes (o/fixnum 1))
                        (= im-text "-") (yes (o/fixnum -1))
                        (and (> (len im-text) 0) (or (= (get im-text 0) #\+) (= (get im-text 0) #\-)))
-                         (parse-real ctx im-text radix exactness false)
-                       :else (no))]
+                         (parse-real ctx im-text radix exactness immortal)
+                       :else (no))
+              re (refresh ctx re)]
           (if (and (.ok re) (.ok im) (checking?))
               (yes o/FALSE)
           (if (and (.ok re) (.ok im))
               (let [mark (h/root-mark ctx)
                     rr (h/protect! ctx (.value re))
                     ri (h/protect! ctx (.value im))
-                    re2 (if (= exactness #\i) (h/protect! ctx (ar/inexact! ctx (h/protected ctx rr))) rr)
-                    im2 (if (= exactness #\i) (h/protect! ctx (ar/inexact! ctx (h/protected ctx ri))) ri)
-                    z (ar/complex! ctx (h/protected ctx re2) (h/protected ctx im2))]
+                    re2 (if (= exactness #\i) (h/protect! ctx (d/flonum! ctx immortal (ar/to-double (h/protected ctx rr)))) rr)
+                    im2 (if (= exactness #\i) (h/protect! ctx (d/flonum! ctx immortal (ar/to-double (h/protected ctx ri)))) ri)
+                    z (ar/complex-in! ctx (h/protected ctx re2) (h/protected ctx im2) immortal)]
                 (h/release! ctx mark)
                 (yes z))
               (no))))

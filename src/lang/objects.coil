@@ -236,7 +236,10 @@
             (t/line! (mut o) (cat ["(defn " name "-set! [(v u64) (i i64) (x " ty ")] (-> void) (primitive/store! (primitive/index (" name "-data v) i) x))"]))))))
     ; From a header alone: the object's words, its header among them, and
     ; how many of the words after the header are values.
-    (t/line! (mut o) "(defn words-of [(kind i64) (length i64)] (-> i64)")
+    ; Every object has at least two words: a moved one is overwritten by a
+    ; forward header and the address it moved to.
+    (t/line! (mut o) "(defn words-of [(kind i64) (length i64)] (-> i64) (let [n (exact-words kind length)] (if (< n 2) 2 n)))")
+    (t/line! (mut o) "(defn exact-words [(kind i64) (length i64)] (-> i64)")
     (t/emit! (mut o) "  (cond")
     (for k (.kinds s)
       (let [fixed (int (+ 1 (len (.fields k))))

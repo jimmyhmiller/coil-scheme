@@ -286,4 +286,6 @@
   (let [p (alloc g (o/words-of kind length))]
     (st! g p 0 (ku g (o/header kind length 0)))
     (for i (range 0 (len fields)) (st! g p (* 8 (+ i 1)) (get fields i)))
+    ; Any word beyond the fields (an object is at least two words) holds a harmless zero.
+    (for i (range (+ (len fields) 1) (o/words-of kind length)) (st! g p (* 8 i) (k g 0)))
     (add g p (ku g o/OBJECT-TAG))))
