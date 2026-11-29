@@ -593,10 +593,11 @@
       (e/def! gg (.frame gen) (.fpv gen))
       (cond
         (= which STUB-APPLY)
-          (let [n (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-spread)) [(e/frame gg) (.nv gen)])]
-            (e/raise-if-error! gg n)
+          (let [count (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-spread)) [(e/frame gg) (.nv gen)])]
+            (e/raise-if-error! gg count)
             (let [fr (e/ld gg (.ctxv gen) h/CTX-AUX)
-                  f (e/ld gg fr 16)]
+                  f (e/ld gg fr 16)
+                  n (e/sar gg count (e/k gg 1))]
               (e/c-call! gg (e/ld gg f o/CLOSURE-CODE) [(.ctxv gen) fr f n (e/k gg 0)] true)))
         (= which STUB-CALLCC)
           (let [k (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-capture)) [(e/frame gg)])]

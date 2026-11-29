@@ -33,7 +33,7 @@ for t in tests/scheme/*.scm; do
 done
 r7rs ./build/scheme
 if [ "$1" != "--quick" ]; then
-  for t in tests/scheme/gc-small.scm tests/scheme/control-small.scm tests/scheme/first.scm; do
+  for t in tests/scheme/gc-small.scm tests/scheme/control-small.scm tests/scheme/first.scm tests/scheme/regressions.scm; do
     expect "$(basename "$t") under stress" "${t%.scm}.out" env SCHEME_GC_STRESS=1 ./build/scheme "$t"
   done
   r7rs env SCHEME_GC_STRESS=1 ./build/scheme

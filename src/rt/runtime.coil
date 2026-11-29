@@ -20,6 +20,7 @@
 (import "coil.unicode" :as u)
 (import "coil.str" :as uni)
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
 (import "scheme.num" :as num)
 (import "scheme.big" :as big)
 (import "scheme.casing" :as casing)
@@ -41,19 +42,67 @@
         (and (ar/number? a) (ar/number? b)) (ar/eqv-numbers? a b)
         :else false))
 
+;;; equal?, which must end on circular structure too (Adams and Dybvig's
+;;; method): it compares as plain recursion until a budget of steps runs
+;;; out, then again keeping a union-find of the pairs and vectors it has
+;;; found equal so far, so that meeting a pair of them again ends there.
+;;; Nothing here allocates on the heap, so addresses stay put.
+(defstruct Equal [(budget i64) (parents (HashMap u64 u64)) (cycles bool)])
+
+(defn find-root [(st (ptr Equal)) (x u64)] (-> u64)
+  (match (get (.parents st) x)
+    (Some [p] (if (= p x) x (let [r (find-root st p)] (set! (mut (.parents st)) x r) r)))
+    (None [] x)))
+
+;;; Whether a and b are already known equal; if not, they are taken as equal from now on.
+(defn assume-equal! [(st (ptr Equal)) (a u64) (b u64)] (-> bool)
+  (let [ra (find-root st a) rb (find-root st b)]
+    (if (= ra rb) true (do (set! (mut (.parents st)) ra rb) false))))
+
+(defn equal-in? [(st (ptr Equal)) (a0 u64) (b0 u64)] (-> bool)
+  (block :done
+    (let [(mut a) a0 (mut b) b0]
+      (loop
+        (cond
+          (eqv? a b) (return-from :done true)
+          (and (o/pair? a) (o/pair? b))
+            (do (if (.cycles st)
+                    (when (assume-equal! st a b) (return-from :done true))
+                    (do (set! (.budget st) (- (.budget st) 1))
+                        (when (< (.budget st) 0) (return-from :done false))))
+                (unless (equal-in? st (o/car a) (o/car b)) (return-from :done false))
+                ; The rest of the list in this loop, not a deeper call.
+                (set! a (o/cdr a))
+                (set! b (o/cdr b)))
+          (and (o/vector? a) (o/vector? b))
+            (do (unless (= (o/vector-length a) (o/vector-length b)) (return-from :done false))
+                (if (.cycles st)
+                    (when (assume-equal! st a b) (return-from :done true))
+                    (do (set! (.budget st) (- (.budget st) 1))
+                        (when (< (.budget st) 0) (return-from :done false))))
+                (for i (range 0 (o/vector-length a))
+                  (unless (equal-in? st (o/vector-ref a i) (o/vector-ref b i)) (return-from :done false)))
+                (return-from :done true))
+          (and (o/string? a) (o/string? b))
+            (return-from :done
+              (and (= (o/string-length a) (o/string-length b))
+                   (block :eq (for i (range 0 (o/string-length a)) (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true)))
+          (and (o/bytevector? a) (o/bytevector? b))
+            (return-from :done
+              (and (= (o/bytevector-length a) (o/bytevector-length b))
+                   (block :eq (for i (range 0 (o/bytevector-length a)) (when (!= (o/bytevector-ref a i) (o/bytevector-ref b i)) (return-from :eq false))) true)))
+          :else (return-from :done false))))))
+
 (defn equal? [(a u64) (b u64)] (-> bool)
-  (cond (eqv? a b) true
-        (and (o/pair? a) (o/pair? b)) (and (equal? (o/car a) (o/car b)) (equal? (o/cdr a) (o/cdr b)))
-        (and (o/string? a) (o/string? b))
-          (and (= (o/string-length a) (o/string-length b))
-               (block :eq (for i (range 0 (o/string-length a)) (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true))
-        (and (o/vector? a) (o/vector? b))
-          (and (= (o/vector-length a) (o/vector-length b))
-               (block :eq (for i (range 0 (o/vector-length a)) (unless (equal? (o/vector-ref a i) (o/vector-ref b i)) (return-from :eq false))) true))
-        (and (o/bytevector? a) (o/bytevector? b))
-          (and (= (o/bytevector-length a) (o/bytevector-length b))
-               (block :eq (for i (range 0 (o/bytevector-length a)) (when (!= (o/bytevector-ref a i) (o/bytevector-ref b i)) (return-from :eq false))) true))
-        :else false))
+  (let [(mut quick) (Equal :budget 100000 :parents (HashMap::new-scalar [u64 u64] (malloc-allocator)) :cycles false)
+        r (equal-in? (primitive/cast (ptr Equal) (mut quick)) a b)]
+    (if (>= (.budget quick) 0)
+        (do (free! (mut (.parents quick))) r)
+        ; The budget ran out: perhaps a cycle. Again, keeping track.
+        (do (set! (.cycles quick) true)
+            (let [r2 (equal-in? (primitive/cast (ptr Equal) (mut quick)) a b)]
+              (free! (mut (.parents quick)))
+              r2)))))
 
 (defn rt-eqv :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (bool (eqv? a b)))
 (defn rt-equal :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (bool (equal? a b)))
@@ -284,7 +333,8 @@
                     (store! (index frame (+ 3 (+ (- count 2) i))) (o/car p))
                     (set! p (o/cdr p))))
                 (set! (.aux ctx) (primitive/cast u64 frame))
-                (primitive/cast u64 total)))))))
+                ; As a fixnum: a raw count could look like ERROR.
+                (o/fixnum total)))))))
 
 ;;; The code continuations run: set when the runtime starts.
 (def REINSTATE (var-static u64 0))
@@ -856,9 +906,10 @@
   (if (not (usable? port false false))
       (bad-port ctx "read" port)
       (let [p (port-of port)
-            text (pt/rest-utf8 p)
+            rest (pt/rest-utf8 p)
+            text (.text rest)
             mark (h/root-mark ctx)
-            (mut r) (rd/reader-new text "read")
+            (mut r) (let [(mut r0) (rd/reader-new text "read")] (set! (.at r0) (.start rest)) r0)
             buffer (esc/push!)]
         (if (= (esc/setjmp buffer) 0)
             (if (rd/more? (mut r))
@@ -866,13 +917,14 @@
                       (mut labels) (rd/Labels :numbers (ArrayList::new [i64] (malloc-allocator)) :values (ArrayList::new [i64] (malloc-allocator)))
                       v (rd/make! ctx (mut r) node false (mut labels))]
                   (esc/pop!)
-                  (pt/advance-utf8! p text (.at r))
+                  (pt/advance-utf8! p (.at r))
                   (h/release! ctx mark)
+                  (rd/reader-free! (mut r))
                   v)
-                (do (esc/pop!) (pt/advance-utf8! p text (.at r)) o/EOF))
+                (do (esc/pop!) (pt/advance-utf8! p (.at r)) (rd/reader-free! (mut r)) o/EOF))
             (do (esc/pop!)
                 (h/release! ctx mark)
-                (pt/advance-utf8! p text (len text))
+                (pt/advance-utf8! p (len text))
                 (err/raise! ctx (err/of-kind ctx err/READ (esc/message) o/NULL)))))))
 
 ;;; ---- the system ----

@@ -28,7 +28,13 @@
    (bytes (ArrayList u8))    ; a binary port's bytes; a file's bytes not yet decoded or written
    (pos i64)                 ; the next character or byte to read
    (eof bool)                ; the file has no more
-   (line-start bool)])
+   (line-start bool)
+   ; For `read`: the characters from `text-pos` on, as UTF-8, and how far into
+   ; that text the port's position is; good while `pos` is `text-at`.
+   (text (slice u8))
+   (text-pos i64)
+   (text-byte i64)
+   (text-at i64)])
 
 (defn info [(port u64)] (-> (ptr Port)) (primitive/cast (ptr Port) (o/port-info port)))
 
@@ -45,7 +51,8 @@
 (defn fresh [(input bool) (output bool) (binary bool) (fd i32)] (-> Port)
   (let [a (malloc-allocator)]
     (Port :input input :output output :binary binary :open true :fd fd
-          :chars (ArrayList::new [u32] a) :bytes (ArrayList::new [u8] a) :pos 0 :eof false :line-start true)))
+          :chars (ArrayList::new [u32] a) :bytes (ArrayList::new [u8] a) :pos 0 :eof false :line-start true
+          :text "" :text-pos -1 :text-byte 0 :text-at -1)))
 
 ;;; ---- opening ----
 
@@ -153,18 +160,32 @@
           (return-from :done b)))
       (unless (fill! p) (return-from :done -1)))))
 
-;;; Everything left to read, for the reader: a file is read to its end first.
-(defn rest-utf8 [(p (ptr Port))] (-> (slice u8))
-  (while (fill! p) (do))
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
-    (for i (range (.pos p) (len (.chars p))) (d/encode! (mut sb) (cast i64 (get (.chars p) i))))
-    (finish! (mut sb))))
+;;; Everything left to read, for the reader, as UTF-8 and where in it to
+;;; start: a file is read to its end first. The text is made once and kept,
+;;; so reading datum after datum does not copy what is left each time.
+(defstruct Rest [(text (slice u8)) (start i64)])
 
-;;; Moves past `bytes` bytes of what rest-utf8 gave, counting characters.
-(defn advance-utf8! [(p (ptr Port)) (text (slice u8)) (bytes i64)] (-> void)
-  (let [(mut i) 0 (mut chars) 0]
-    (while (< i bytes) (set! i (+ i (.size (d/decode text i)))) (set! chars (+ chars 1)))
-    (set! (.pos p) (+ (.pos p) chars))))
+(defn rest-utf8 [(p (ptr Port))] (-> Rest)
+  (if (= (.text-at p) (.pos p))
+      (Rest :text (.text p) :start (.text-byte p))
+      (do (while (fill! p) (do))
+          (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+            (for i (range (.pos p) (len (.chars p))) (d/encode! (mut sb) (cast i64 (get (.chars p) i))))
+            (set! (.text p) (finish! (mut sb)))
+            (set! (.text-pos p) (.pos p))
+            (set! (.text-byte p) 0)
+            (set! (.text-at p) (.pos p))
+            (Rest :text (.text p) :start 0)))))
+
+;;; The reader stopped at byte `end` of the text rest-utf8 gave: the port moved past what it read.
+(defn advance-utf8! [(p (ptr Port)) (end i64)] (-> void)
+  (let [text (.text p)
+        (mut i) (.text-byte p)
+        (mut chars) 0]
+    (while (< i end) (set! i (+ i (.size (d/decode text i)))) (set! chars (+ chars 1)))
+    (set! (.pos p) (+ (.pos p) chars))
+    (set! (.text-byte p) end)
+    (set! (.text-at p) (.pos p))))
 
 ;;; ---- writing ----
 
