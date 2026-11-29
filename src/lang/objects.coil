@@ -1,0 +1,269 @@
+;;; The `.objects` language: how a dynamically typed runtime's values are
+;;; tagged and how its heap objects are laid out, written once. From it come
+;;; the constants, the tests and accessors the runtime uses, the byte offsets
+;;; the compiler loads and stores at, and what a copying collector needs to
+;;; know of an object from its header alone: how many words it has, and how
+;;; many of those that follow the header are values.
+;;;
+;;;   fixnum tag T bits B                  the low B bits are T; the number is the rest
+;;;   pair tag T bits B { car cdr }        a pointer plus T to two values, no header
+;;;   object tag T bits B                  a pointer plus T to a header word
+;;;   immediate tag T bits B               (payload << 8) | (number << B) | T
+;;;   header tag T bits B                  the low bits of every header word
+;;;   immediate NAME NUMBER [payload]      one immediate, or a family with a payload
+;;;   flag NAME BIT                        a header flag
+;;;   kind NAME [{ field field: raw … }] [[value|u64|u32|u8]]
+;;;
+;;; A header is (length << 16) | (kind << 8) | (flags << B) | T: `length`
+;;; counts the elements of the kind's last part. Fields that are values come
+;;; before raw ones, so the values of an object are the words right after its
+;;; header.
+(module slang.objects)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "lang.text" :as t)
+
+(defstruct Field [(name (slice u8)) (raw bool)])
+
+(defstruct Kind
+  [(name (slice u8))
+   (number i64)
+   (fields (ArrayList Field))
+   ; The last part's element: "" for none, else value, u64, u32 or u8.
+   (part (slice u8))
+   (line i64)])
+
+(defstruct Immediate [(name (slice u8)) (number i64) (payload bool)])
+
+(defstruct Spec
+  [(fixnum-tag i64) (fixnum-bits i64)
+   (pair-tag i64) (pair-bits i64) (pair-fields (ArrayList (slice u8)))
+   (object-tag i64) (object-bits i64)
+   (immediate-tag i64) (immediate-bits i64)
+   (header-tag i64) (header-bits i64)
+   (immediates (ArrayList Immediate))
+   (flags (ArrayList (slice u8)))
+   (flag-bits (ArrayList i64))
+   (kinds (ArrayList Kind))])
+
+(defstruct TagBits [(tag i64) (bits i64)])
+
+(defn tag-and-bits! [(c (mut t/Cur))] (-> TagBits)
+  (t/expect! (mut c) "tag")
+  (let [tag (cast i64 (t/num! (mut c) "a tag"))]
+    (t/expect! (mut c) "bits")
+    (TagBits :tag tag :bits (cast i64 (t/num! (mut c) "a number of bits")))))
+
+;;; How many of the fields are values.
+(defn value-fields-of [(fields (ArrayList Field))] (-> i64)
+  (let [(mut n) 0] (for f fields (unless (.raw f) (set! n (+ n 1)))) n))
+
+;;; How many raw fields come before the first value, if there is a value.
+(defn raw-prefix [(fields (ArrayList Field))] (-> i64)
+  (block :done
+    (for i (range 0 (len fields)) (unless (.raw (get fields i)) (return-from :done i)))
+    (len fields)))
+
+(defn parse [(src (slice u8)) (path (slice u8))] (-> Spec)
+  (let [a (malloc-allocator)
+        (mut c) (t/cursor src path)
+        (mut s) (Spec :fixnum-tag -1 :fixnum-bits 0 :pair-tag -1 :pair-bits 0 :pair-fields (ArrayList::new [(slice u8)] a)
+                      :object-tag -1 :object-bits 0 :immediate-tag -1 :immediate-bits 0 :header-tag -1 :header-bits 0
+                      :immediates (ArrayList::new [Immediate] a) :flags (ArrayList::new [(slice u8)] a)
+                      :flag-bits (ArrayList::new [i64] a) :kinds (ArrayList::new [Kind] a))]
+    (while (not (t/eof? (mut c)))
+      (let [tok (t/peek (mut c))
+            word (t/name! (mut c) "a declaration")]
+        (cond
+          (= word "fixnum") (let [(TagBits :tag tag :bits bits) (tag-and-bits! (mut c))] (set! (.fixnum-tag s) tag) (set! (.fixnum-bits s) bits))
+          (= word "pair")
+            (let [(TagBits :tag tag :bits bits) (tag-and-bits! (mut c))]
+              (set! (.pair-tag s) tag)
+              (set! (.pair-bits s) bits)
+              (t/expect! (mut c) "{")
+              (while (not (t/accept! (mut c) "}")) (push! (mut (.pair-fields s)) (t/name! (mut c) "a field")))
+              (unless (= (len (.pair-fields s)) 2) (t/die (mut c) tok "a pair has two fields")))
+          (= word "object") (let [(TagBits :tag tag :bits bits) (tag-and-bits! (mut c))] (set! (.object-tag s) tag) (set! (.object-bits s) bits))
+          (= word "header") (let [(TagBits :tag tag :bits bits) (tag-and-bits! (mut c))] (set! (.header-tag s) tag) (set! (.header-bits s) bits))
+          (= word "immediate")
+            (if (t/at? (mut c) "tag")
+                (let [(TagBits :tag tag :bits bits) (tag-and-bits! (mut c))] (set! (.immediate-tag s) tag) (set! (.immediate-bits s) bits))
+                (let [name (t/name! (mut c) "an immediate's name")
+                      number (cast i64 (t/num! (mut c) "an immediate's number"))
+                      payload (t/accept! (mut c) "payload")]
+                  (for i (.immediates s)
+                    (when (= (.number i) number) (t/die (mut c) tok "two immediates have the same number")))
+                  (push! (mut (.immediates s)) (Immediate :name name :number number :payload payload))))
+          (= word "flag")
+            (let [name (t/name! (mut c) "a flag's name")]
+              (push! (mut (.flags s)) name)
+              (push! (mut (.flag-bits s)) (cast i64 (t/num! (mut c) "a flag's bit"))))
+          (= word "kind")
+            (let [name (t/name! (mut c) "a kind's name")
+                  (mut fields) (ArrayList::new [Field] a)
+                  (mut part) ""]
+              (when (t/accept! (mut c) "{")
+                (while (not (t/accept! (mut c) "}"))
+                  (let [ftok (t/peek (mut c))
+                        fname (t/name! (mut c) "a field")
+                        raw (if (t/accept! (mut c) ":") (do (t/expect! (mut c) "raw") true) false)]
+                    (when (and (not raw) (> (len fields) 0) (.raw (get fields (- (len fields) 1)))
+                               (> (value-fields-of fields) 0))
+                      (t/die (mut c) ftok "the values of an object are in one run: raw fields go before them or after"))
+                    (push! (mut fields) (Field :name fname :raw raw)))))
+              (when (t/accept! (mut c) "[")
+                (let [ptok (t/peek (mut c))
+                      e (t/name! (mut c) "an element type")]
+                  (unless (or (= e "value") (= e "u64") (= e "u32") (= e "u8"))
+                    (t/die (mut c) ptok "an element is value, u64, u32 or u8"))
+                  (when (and (= e "value") (> (len fields) 0) (.raw (get fields (- (len fields) 1)))
+                             (> (value-fields-of fields) 0))
+                    (t/die (mut c) ptok "the values of an object are in one run: raw fields go before them or after"))
+                  (set! part e)
+                  (t/expect! (mut c) "]")))
+              (push! (mut (.kinds s)) (Kind :name name :number (len (.kinds s)) :fields fields :part part :line (.line tok))))
+          :else (t/die (mut c) tok "expected fixnum, pair, object, immediate, header, flag or kind"))))
+    (when (or (< (.fixnum-tag s) 0) (< (.pair-tag s) 0) (< (.object-tag s) 0) (< (.immediate-tag s) 0) (< (.header-tag s) 0))
+      (t/fail-at path 1 1 "fixnum, pair, object, immediate and header must each be given a tag"))
+    s))
+
+(defn hex [(n u64)] (-> (slice u8)) (t/u64-text n))
+(defn int [(n i64)] (-> (slice u8)) (t/int-text n))
+
+;;; The parts, one after another.
+(defn cat [(parts (slice (slice u8)))] (-> (slice u8))
+  (let [(mut out) ""]
+    (for p parts (set! out (t/cat2 out p)))
+    out))
+
+(defn const! [(o (mut t/Out)) (name (slice u8)) (value (slice u8))] (-> void)
+  (t/line! (mut o) (cat ["(const " name " " value ")"])))
+
+(defn mask [(bits i64)] (-> i64) (- (<< 1 bits) 1))
+
+(defn elem-bytes [(e (slice u8))] (-> i64)
+  (cond (= e "u32") 4 (= e "u8") 1 :else 8))
+
+(defn elem-type [(e (slice u8))] (-> (slice u8))
+  (cond (= e "u32") "u32" (= e "u8") "u8" :else "u64"))
+
+(defn value-fields [(k Kind)] (-> i64) (value-fields-of (.fields k)))
+
+;;; A load or a store of the word `off` bytes from value `v`.
+(defn at [(off i64)] (-> (slice u8))
+  (cat ["(primitive/cast (ptr u64) (primitive/iadd v (primitive/cast u64 " (int off) ")))"]))
+
+(defn module-text [(src (slice u8)) (path (slice u8))] (-> (slice u8))
+  (let [s (parse src path)
+        (mut o) (t/out-new)
+        otag (.object-tag s)]
+    (t/line! (mut o) "(import \"coil.primitive\" :as primitive)")
+    ; Tags.
+    (const! (mut o) "FIXNUM-TAG" (hex (cast u64 (.fixnum-tag s))))
+    (const! (mut o) "FIXNUM-MASK" (hex (cast u64 (mask (.fixnum-bits s)))))
+    (const! (mut o) "FIXNUM-SHIFT" (int (.fixnum-bits s)))
+    (const! (mut o) "FIXNUM-MAX" (int (- (<< 1 (- 62 (- (.fixnum-bits s) 1))) 1)))
+    (const! (mut o) "FIXNUM-MIN" (int (- 0 (<< 1 (- 62 (- (.fixnum-bits s) 1))))))
+    (const! (mut o) "PAIR-TAG" (hex (cast u64 (.pair-tag s))))
+    (const! (mut o) "PAIR-MASK" (hex (cast u64 (mask (.pair-bits s)))))
+    (const! (mut o) "OBJECT-TAG" (hex (cast u64 otag)))
+    (const! (mut o) "OBJECT-MASK" (hex (cast u64 (mask (.object-bits s)))))
+    (const! (mut o) "IMMEDIATE-TAG" (hex (cast u64 (.immediate-tag s))))
+    (const! (mut o) "IMMEDIATE-MASK" (hex (cast u64 (mask (.immediate-bits s)))))
+    (const! (mut o) "HEADER-TAG" (hex (cast u64 (.header-tag s))))
+    (const! (mut o) "HEADER-MASK" (hex (cast u64 (mask (.header-bits s)))))
+    (t/line! (mut o) "(defn fixnum? [(v u64)] (-> bool) (= (& v FIXNUM-MASK) FIXNUM-TAG))")
+    (t/line! (mut o) "(defn fixnum [(n i64)] (-> u64) (| (primitive/cast u64 (primitive/ishl n FIXNUM-SHIFT)) FIXNUM-TAG))")
+    (t/line! (mut o) "(defn fixnum-value [(v u64)] (-> i64) (>> (primitive/cast i64 v) FIXNUM-SHIFT))")
+    (t/line! (mut o) "(defn fits-fixnum? [(n i64)] (-> bool) (and (>= n FIXNUM-MIN) (<= n FIXNUM-MAX)))")
+    (t/line! (mut o) "(defn header? [(w u64)] (-> bool) (= (& w HEADER-MASK) HEADER-TAG))")
+    (t/line! (mut o) "(defn pair? [(v u64)] (-> bool) (= (& v PAIR-MASK) PAIR-TAG))")
+    (t/line! (mut o) "(defn object? [(v u64)] (-> bool) (= (& v OBJECT-MASK) OBJECT-TAG))")
+    (t/line! (mut o) "(defn immediate? [(v u64)] (-> bool) (= (& v IMMEDIATE-MASK) IMMEDIATE-TAG))")
+    ; Pairs.
+    (t/line! (mut o) "(defn pair-address [(v u64)] (-> (ptr u64)) (primitive/cast (ptr u64) (- v PAIR-TAG)))")
+    (t/line! (mut o) "(defn pair-value [(p (ptr u64))] (-> u64) (+ (primitive/cast u64 p) PAIR-TAG))")
+    (for i (range 0 2)
+      (let [f (get (.pair-fields s) i)
+            off (- (* i 8) (.pair-tag s))]
+        (const! (mut o) (t/upper f) (int off))
+        (t/line! (mut o) (cat ["(defn " f " [(v u64)] (-> u64) (primitive/load " (at off) "))"]))
+        (t/line! (mut o) (cat ["(defn set-" f "! [(v u64) (x u64)] (-> void) (primitive/store! " (at off) " x))"]))))
+    ; Immediates.
+    (for i (.immediates s)
+      (let [base (hex (cast u64 (| (<< (.number i) (.immediate-bits s)) (.immediate-tag s))))
+            name (.name i)]
+        (if (.payload i)
+            (do (const! (mut o) (cat [(t/upper name) "-BITS"]) base)
+                (t/line! (mut o) (cat ["(defn " name " [(n i64)] (-> u64) (| (primitive/cast u64 (<< n 8)) " base "))"]))
+                (t/line! (mut o) (cat ["(defn " name "? [(v u64)] (-> bool) (= (& v 0xff) " base "))"]))
+                (t/line! (mut o) (cat ["(defn " name "-payload [(v u64)] (-> i64) (primitive/cast i64 (>> v 8)))"])))
+            (const! (mut o) (t/upper name) base))))
+    ; Headers.
+    (for i (range 0 (len (.flags s)))
+      (const! (mut o) (cat ["FLAG-" (t/upper (get (.flags s) i))])
+              (hex (<< (: 1 u64) (cast u64 (+ (get (.flag-bits s) i) (.header-bits s)))))))
+    (t/line! (mut o) "(defn header [(kind i64) (length i64) (flags u64)] (-> u64)")
+    (t/line! (mut o) "  (| (| (primitive/cast u64 (<< length 16)) (primitive/cast u64 (<< kind 8))) (| flags HEADER-TAG)))")
+    (t/line! (mut o) "(defn header-kind [(h u64)] (-> i64) (primitive/cast i64 (& (>> h 8) 0xff)))")
+    (t/line! (mut o) "(defn header-length [(h u64)] (-> i64) (primitive/cast i64 (>> h 16)))")
+    (t/line! (mut o) "(defn object-address [(v u64)] (-> (ptr u64)) (primitive/cast (ptr u64) (- v OBJECT-TAG)))")
+    (t/line! (mut o) "(defn object-value [(p (ptr u64))] (-> u64) (+ (primitive/cast u64 p) OBJECT-TAG))")
+    (t/line! (mut o) "(defn header-of [(v u64)] (-> u64) (primitive/load (object-address v)))")
+    (t/line! (mut o) "(defn kind-of [(v u64)] (-> i64) (header-kind (header-of v)))")
+    (t/line! (mut o) "(defn flag? [(v u64) (flag u64)] (-> bool) (!= (& (header-of v) flag) 0))")
+    (t/line! (mut o) "(defn set-flag! [(v u64) (flag u64)] (-> void) (primitive/store! (object-address v) (| (header-of v) flag)))")
+    (const! (mut o) "KINDS" (int (len (.kinds s))))
+    (for k (.kinds s)
+      (let [name (.name k)
+            up (t/upper name)
+            nfields (len (.fields k))]
+        (const! (mut o) (cat ["KIND-" up]) (int (.number k)))
+        (t/line! (mut o) (cat ["(defn " name "? [(v u64)] (-> bool) (and (object? v) (= (kind-of v) KIND-" up ")))"]))
+        (for i (range 0 nfields)
+          (let [fname (cat [name "-" (.name (get (.fields k) i))])
+                off (- (* (+ i 1) 8) otag)]
+            (const! (mut o) (t/upper fname) (int off))
+            (t/line! (mut o) (cat ["(defn " fname " [(v u64)] (-> u64) (primitive/load " (at off) "))"]))
+            (t/line! (mut o) (cat ["(defn set-" fname "! [(v u64) (x u64)] (-> void) (primitive/store! " (at off) " x))"]))))
+        (when (!= (.part k) "")
+          (let [off (- (* (+ nfields 1) 8) otag)
+                ty (elem-type (.part k))]
+            (const! (mut o) (cat [up "-DATA"]) (int off))
+            (t/line! (mut o) (cat ["(defn " name "-length [(v u64)] (-> i64) (header-length (header-of v)))"]))
+            (t/line! (mut o) (cat ["(defn " name "-data [(v u64)] (-> (ptr " ty ")) (primitive/cast (ptr " ty ") (primitive/iadd v (primitive/cast u64 " (int off) "))))"]))
+            (t/line! (mut o) (cat ["(defn " name "-ref [(v u64) (i i64)] (-> " ty ") (primitive/load (primitive/index (" name "-data v) i)))"]))
+            (t/line! (mut o) (cat ["(defn " name "-set! [(v u64) (i i64) (x " ty ")] (-> void) (primitive/store! (primitive/index (" name "-data v) i) x))"]))))))
+    ; From a header alone: the object's words, its header among them, and
+    ; how many of the words after the header are values.
+    (t/line! (mut o) "(defn words-of [(kind i64) (length i64)] (-> i64)")
+    (t/emit! (mut o) "  (cond")
+    (for k (.kinds s)
+      (let [fixed (int (+ 1 (len (.fields k))))
+            part (.part k)
+            size (cond (= part "") fixed
+                       (= (elem-bytes part) 8) (cat ["(+ " fixed " length)"])
+                       :else (cat ["(+ " fixed " (/ (+ (* length " (int (elem-bytes part)) ") 7) 8))"]))]
+        (t/emit! (mut o) (cat [" (= kind " (int (.number k)) ") " size]))))
+    (t/line! (mut o) " :else (panic \"no object kind numbered {}\" kind)))")
+    (t/line! (mut o) "(defn object-words [(h u64)] (-> i64) (words-of (header-kind h) (header-length h)))")
+    (t/line! (mut o) "(defn value-words [(h u64)] (-> i64)")
+    (t/line! (mut o) "  (let [kind (header-kind h) length (header-length h)]")
+    (t/emit! (mut o) "  (cond")
+    (for k (.kinds s)
+      (let [n (int (value-fields k))
+            words (if (= (.part k) "value") (cat ["(+ " n " length)"]) n)]
+        (t/emit! (mut o) (cat [" (= kind " (int (.number k)) ") " words]))))
+    (t/line! (mut o) " :else (panic \"no object kind numbered {}\" kind))))")
+    (t/line! (mut o) "(defn value-start [(h u64)] (-> i64)")
+    (t/line! (mut o) "  (let [kind (header-kind h)]")
+    (t/emit! (mut o) "  (cond")
+    (for k (.kinds s)
+      (t/emit! (mut o) (cat [" (= kind " (int (.number k)) ") " (int (+ 1 (if (= (value-fields k) 0) (len (.fields k)) (raw-prefix (.fields k)))))])))
+    (t/line! (mut o) " :else (panic \"no object kind numbered {}\" kind))))")
+    (t/line! (mut o) "(defn kind-name [(kind i64)] (-> (slice u8))")
+    (t/emit! (mut o) "  (cond")
+    (for k (.kinds s)
+      (t/emit! (mut o) (cat [" (= kind " (int (.number k)) ") \"" (.name k) "\""])))
+    (t/line! (mut o) " :else \"?\"))")
+    (t/text-of (mut o))))

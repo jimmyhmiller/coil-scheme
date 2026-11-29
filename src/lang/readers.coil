@@ -1,0 +1,17 @@
+;;; The Scheme's own languages, as one reader provider: each a function from
+;;; a file's text to the text of a Coil module.
+(module slang.readers)
+(import "coil.primitive" :as primitive)
+(import "lang.text" :as t)
+(import "slang.objects" :as objects)
+
+(reader-provider "slang.readers" read-any)
+
+(defn read-any [(context Code)] (-> Code)
+  (primitive/code-read (module-text context) `(reader-config)))
+
+(defn module-text [(context Code)] (-> (slice u8))
+  (let [path (t/path-of context)
+        src (t/source-of context)]
+    (cond (t/ends-with path ".objects") (objects/module-text src path)
+          :else (t/fail-at path 1 1 "no language reads a file with this extension"))))

@@ -1,0 +1,51 @@
+# The Scheme's values, and the heap objects some of them point to.
+#
+# A value is one 64-bit word whose low bits say what it is. Words whose low
+# three bits are 111 are never values: they are the headers of heap objects,
+# so a scan through memory can tell an object (header first) from a pair
+# (two values, no header), and a pair that has moved (its first word is the
+# `forward` header) from one that has not.
+
+fixnum tag 0 bits 1
+pair tag 1 bits 3 { car cdr }
+object tag 5 bits 3
+immediate tag 3 bits 3
+header tag 7 bits 3
+
+# An immediate is (payload << 8) | (number << 3) | 3.
+immediate false 0
+immediate true 1
+immediate null 2
+immediate unspecified 3
+immediate eof 4
+immediate default 5
+immediate undefined 6
+immediate char 7 payload
+
+# A header is (length << 16) | (kind << 8) | (flags << 3) | 7. What `length`
+# counts is the kind's: the elements of its last part, if it has one.
+flag immutable 0
+flag negative 1
+
+# Every object kind: its fields in order, values before raw words, then
+# perhaps a part of `length` elements: values, or raw 64-, 32- or 8-bit words.
+kind forward { to: raw }
+kind flonum { bits: raw }
+kind bignum [u64]
+kind ratnum { numerator denominator }
+kind string [u32]
+kind symbol { name value hash: raw }
+kind vector [value]
+kind bytevector [u8]
+kind closure { code: raw } [value]
+kind box { value }
+kind cell { value name }
+kind record { type } [value]
+kind record-type { name fields }
+kind continuation { winders } [value]
+kind values [value]
+kind promise { done value }
+kind parameter { value converter }
+kind error-object { kind message irritants }
+kind port { state buffer: raw }
+kind environment { table }

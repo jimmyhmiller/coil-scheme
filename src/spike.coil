@@ -1,0 +1,87 @@
+;;; Spike: the calling convention the Scheme compiler will use. Every transfer
+;;; of control is an indirect tail call of (ctx, fp, x, n, k); a function's
+;;; entry switches on k. Here `count` calls itself a million times by tail
+;;; calls and then tail-calls `halt`, which returns.
+(module scheme.spike)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.asm" :as asm)
+(import "declarative.rt.jit" :as jit)
+(import "declarative.target" :as target)
+(target/machine-pick (import "declarative.machine-a64" :as machine) (import "declarative.machine-x64" :as machine))
+
+(defn halt :cc (cc/C) [(ctx u64) (fp u64) (x u64) (n u64) (k u64)] (-> u64) x)
+
+;;; count(ctx, fp, x, n, k): k = 0: if x = 0 tail-call (fp[0]) with n, else
+;;; tail-call itself (its own address in fp[1]) with x - 1, n + 2.
+;;; k = 1: return n * 3 to (fp[0]).
+(defn build [] (-> cir/Func)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        b0 (cir/new-block! fp)
+        e0 (cir/new-block! fp)
+        e1 (cir/new-block! fp)
+        done (cir/new-block! fp)
+        again (cir/new-block! fp)
+        (mut vals) (ArrayList::new [u64] (malloc-allocator))
+        (mut targets) (ArrayList::new [u32] (malloc-allocator))]
+    (cir/set-block! fp b0)
+    (let [ctx (cir/arg! fp cop/T-I64 false)
+          frame (cir/arg! fp cop/T-I64 false)
+          x (cir/arg! fp cop/T-I64 false)
+          n (cir/arg! fp cop/T-I64 false)
+          k (cir/arg! fp cop/T-I64 false)]
+      (push! (mut vals) 0) (push! (mut targets) e0)
+      (push! (mut vals) 1) (push! (mut targets) e1)
+      (cir/switch! fp k e1 (primitive/cast (ptr (ArrayList u64)) (mut vals)) (primitive/cast (ptr (ArrayList u32)) (mut targets)))
+      (cir/set-block! fp e0)
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 x (cir/iconst! fp 0) cir/P-EQ 0) done again)
+      (cir/set-block! fp done)
+      (tail! fp (cir/load-mem! fp cop/T-I64 frame 0 8 false) [ctx frame n n (cir/iconst! fp 0)])
+      (cir/set-block! fp again)
+      (tail! fp (cir/load-mem! fp cop/T-I64 frame 8 8 false)
+             [ctx frame (cir/op2! fp cop/OP-SUB cop/T-I64 x (cir/iconst! fp 1) 0 0)
+              (cir/op2! fp cop/OP-ADD cop/T-I64 n (cir/iconst! fp 2) 0 0) (cir/iconst! fp 0)])
+      (cir/set-block! fp e1)
+      (tail! fp (cir/load-mem! fp cop/T-I64 frame 0 8 false)
+             [ctx frame (cir/op2! fp cop/OP-MUL cop/T-I64 n (cir/iconst! fp 3) 0 0) n (cir/iconst! fp 0)]))
+    (cir/finish! fp)
+    f))
+
+(defn tail! [(fp (ptr cir/Func)) (target u32) (args (slice u32))] (-> void)
+  (let [(mut as) (ArrayList::new [u32] (malloc-allocator))
+        (mut flags) (ArrayList::new [u32] (malloc-allocator))
+        (mut types) (ArrayList::new [u8] (malloc-allocator))]
+    (for a args (push! (mut as) a) (push! (mut flags) 0))
+    (push! (mut types) (cast u8 cop/T-I64))
+    (cir/call! fp (cir/none) target (primitive/cast (ptr (ArrayList u32)) (mut as))
+               (primitive/cast (ptr (ArrayList u32)) (mut flags)) (primitive/cast (ptr (ArrayList u8)) (mut types)) true)
+    (do)))
+
+(defn run [(level i32)] (-> void)
+  (let [(mut f) (build)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        (mut ta) (asm/Asm::new)
+        work (machine/work-create)
+        (mut fresh) (machine/compiled-none)
+        out (if (< (cast i64 level) 2)
+                (do (machine/compile-quick! work fp (mut ta) false) (field work out))
+                (do (machine/compile-to! (primitive/cast (ptr machine/Module) 0) (.settings work) fp (mut ta)
+                                         0 level -1 false (mut fresh))
+                    (primitive/cast (ptr machine/Compiled) (mut fresh))))]
+    (println "-O{}: {} bytes, {} relocations" level (len (.code out)) (len (.reloc-at out)))
+    (let [mapped (jit/map-bytes (.code out))
+          code (primitive/cast (ptr i8) (.base mapped))
+          g (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64] u64) code)
+          (mut frame) [(primitive/cast u64 (primitive/cast (ptr i8) (fnptr-of halt))) (primitive/cast u64 code)]]
+      (println "  count(1000000) = {}" (g 0 (primitive/cast u64 (primitive/cast (ptr u64) (mut frame))) 1000000 0 0))
+      (println "  k=1, n=7 -> {}" (g 0 (primitive/cast u64 (primitive/cast (ptr u64) (mut frame))) 0 7 1)))))
+
+(defn main [] (-> i64)
+  (run 1)
+  (run 2)
+  0)

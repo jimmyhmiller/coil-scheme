@@ -1,0 +1,12 @@
+[package]
+name = "scheme"
+source-roots = ["src"]
+
+[dependencies]
+declarative = { path = "../coil/src/declarative" }
+
+[readers]
+".objects" = "slang.readers"
+
+[modules]
+"scheme.objects" = "src/scheme/scheme.objects"
