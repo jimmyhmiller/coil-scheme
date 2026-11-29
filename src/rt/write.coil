@@ -1,0 +1,194 @@
+;;; Printing: `write`, `write-shared`, `write-simple` and `display`, into a
+;;; buffer of UTF-8. Printing never allocates on the heap, so the addresses
+;;; it keeps (to find shared and circular structure) stay put.
+(module scheme.write)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :as str)
+(import "coil.primitive" :as primitive)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "scheme.data" :as d)
+(import "scheme.num" :as num)
+
+(const MODE-DISPLAY 0)
+(const MODE-WRITE 1)      ; labels only where structure is circular
+(const MODE-SHARED 2)     ; labels wherever structure is shared
+(const MODE-SIMPLE 3)     ; no labels
+
+(defstruct Printer
+  [(sb str/StrBuf)
+   (mode i64)
+   ; By address: 1 while being walked, 2 once walked, 3 needs a label.
+   (seen (HashMap u64 i64))
+   ; By address: the label given, once printed.
+   (labels (HashMap u64 i64))
+   (next-label i64)])
+
+(defn container? [(v u64)] (-> bool)
+  (or (o/pair? v) (and (o/vector? v) (> (o/vector-length v) 0))))
+
+;;; Marks what needs a label: what is reached again while it is still being
+;;; walked (circular), or in MODE-SHARED reached again at all. A list's spine
+;;; is walked in a loop, its pairs all being walked until the list is done.
+(defn find-labels! [(p (ptr Printer)) (v u64)] (-> void)
+  (let [(mut spine) (ArrayList::new [u64] (malloc-allocator))
+        (mut x) v]
+    (while (and (container? x) (not (revisited! p x)))
+      (set! (mut (.seen p)) x 1)
+      (push! (mut spine) x)
+      (if (o/pair? x)
+          (do (find-labels! p (o/car x)) (set! x (o/cdr x)))
+          (do (for i (range 0 (o/vector-length x)) (find-labels! p (o/vector-ref x i)))
+              (set! x o/NULL))))
+    (for y spine (when (= (get-or (.seen p) y 0) 1) (set! (mut (.seen p)) y 2)))
+    (free! (mut spine))))
+
+;;; Whether `x` has been reached before, marking it for a label if it must have one.
+(defn revisited! [(p (ptr Printer)) (x u64)] (-> bool)
+  (match (get (.seen p) x)
+    (Some [state]
+      (do (when (or (= state 1) (= (.mode p) MODE-SHARED)) (set! (mut (.seen p)) x 3))
+          true))
+    (None [] false)))
+
+(defn get-or [(m (HashMap u64 i64)) (k u64) (otherwise i64)] (-> i64)
+  (match (get m k) (Some [x] x) (None [] otherwise)))
+
+(defn needs-label? [(p (ptr Printer)) (v u64)] (-> bool)
+  (and (!= (.mode p) MODE-SIMPLE) (container? v) (= (get-or (.seen p) v 0) 3)))
+
+;;; Prints `#n#` and returns true if `v` was already printed under a label;
+;;; else prints `#n=` if it needs one.
+(defn label! [(p (ptr Printer)) (v u64)] (-> bool)
+  (if (needs-label? p v)
+      (match (get (.labels p) v)
+        (Some [n] (do (str/format! (mut (.sb p)) "#{}#" n) true))
+        (None [] (let [n (.next-label p)]
+                   (set! (.next-label p) (+ n 1))
+                   (set! (mut (.labels p)) v n)
+                   (str/format! (mut (.sb p)) "#{}=" n)
+                   false)))
+      false))
+
+(defn char-name [(cp i64)] (-> (slice u8))
+  (cond (= cp 7) "alarm" (= cp 8) "backspace" (= cp 127) "delete" (= cp 27) "escape" (= cp 10) "newline"
+        (= cp 0) "null" (= cp 13) "return" (= cp 32) "space" (= cp 9) "tab" :else ""))
+
+(defn write-char! [(p (ptr Printer)) (cp i64)] (-> void)
+  (if (= (.mode p) MODE-DISPLAY)
+      (d/encode! (mut (.sb p)) cp)
+      (let [name (char-name cp)]
+        (push-str! (mut (.sb p)) "#\\")
+        (cond (!= name "") (push-str! (mut (.sb p)) name)
+              (or (< cp 32) (and (>= cp 0x7f) (< cp 0xa0))) (str/format! (mut (.sb p)) "x{:x}" cp)
+              :else (d/encode! (mut (.sb p)) cp)))))
+
+(defn write-string! [(p (ptr Printer)) (s u64)] (-> void)
+  (if (= (.mode p) MODE-DISPLAY)
+      (for i (range 0 (o/string-length s)) (d/encode! (mut (.sb p)) (cast i64 (o/string-ref s i))))
+      (do (push! (mut (.sb p)) #\")
+          (for i (range 0 (o/string-length s))
+            (let [cp (cast i64 (o/string-ref s i))]
+              (cond (= cp 34) (push-str! (mut (.sb p)) "\\\"")
+                    (= cp 92) (push-str! (mut (.sb p)) "\\\\")
+                    (= cp 10) (push-str! (mut (.sb p)) "\\n")
+                    (= cp 9) (push-str! (mut (.sb p)) "\\t")
+                    (= cp 13) (push-str! (mut (.sb p)) "\\r")
+                    (or (< cp 32) (= cp 127)) (str/format! (mut (.sb p)) "\\x{:x};" cp)
+                    :else (d/encode! (mut (.sb p)) cp))))
+          (push! (mut (.sb p)) #\"))))
+
+;;; Whether a symbol's name must be written between bars to read back as it.
+(defn needs-bars? [(text (slice u8))] (-> bool)
+  (or (= (len text) 0)
+      (block :check
+        (for c text
+          (when (or (<= c 32) (= c #\() (= c #\)) (= c #\") (= c #\;) (= c #\|) (= c #\') (= c #\`) (= c #\,))
+            (return-from :check true)))
+        (let [c (get text 0)]
+          (or (= c #\#)
+              (and (>= c #\0) (<= c #\9))
+              (and (or (= c #\+) (= c #\-) (= c #\.)) (> (len text) 1)
+                   (let [c2 (get text 1)] (or (and (>= c2 #\0) (<= c2 #\9)) (and (= c #\.) (= c2 #\.) (!= text "...")))))
+              (= text "."))))))
+
+(defn write-symbol! [(p (ptr Printer)) (sym u64)] (-> void)
+  (let [text (d/symbol-text sym)]
+    (if (and (!= (.mode p) MODE-DISPLAY) (needs-bars? text))
+        (do (push! (mut (.sb p)) #\|)
+            (for c text (cond (= c #\|) (push-str! (mut (.sb p)) "\\|")
+                              (= c #\\) (push-str! (mut (.sb p)) "\\\\")
+                              :else (push! (mut (.sb p)) c)))
+            (push! (mut (.sb p)) #\|))
+        (push-str! (mut (.sb p)) text))))
+
+(defn print! [(p (ptr Printer)) (v u64)] (-> void)
+  (cond
+    (o/fixnum? v) (num/write-fixnum! (mut (.sb p)) (o/fixnum-value v) 10)
+    (= v o/FALSE) (push-str! (mut (.sb p)) "#f")
+    (= v o/TRUE) (push-str! (mut (.sb p)) "#t")
+    (= v o/NULL) (push-str! (mut (.sb p)) "()")
+    (= v o/UNSPECIFIED) (do)
+    (= v o/EOF) (push-str! (mut (.sb p)) "#<eof>")
+    (= v o/DEFAULT) (push-str! (mut (.sb p)) "#<default>")
+    (= v o/UNDEFINED) (push-str! (mut (.sb p)) "#<undefined>")
+    (o/char? v) (write-char! p (o/char-payload v))
+    (o/pair? v) (unless (label! p v) (print-list! p v))
+    (o/object? v)
+      (let [k (o/kind-of v)]
+        (cond
+          (= k o/KIND-FLONUM) (num/write-flonum! (mut (.sb p)) (d/flonum-value v))
+          (= k o/KIND-STRING) (write-string! p v)
+          (= k o/KIND-SYMBOL) (write-symbol! p v)
+          (= k o/KIND-VECTOR)
+            (unless (label! p v)
+              (push-str! (mut (.sb p)) "#(")
+              (for i (range 0 (o/vector-length v))
+                (when (> i 0) (push! (mut (.sb p)) #\space))
+                (print! p (o/vector-ref v i)))
+              (push! (mut (.sb p)) #\)))
+          (= k o/KIND-BYTEVECTOR)
+            (do (push-str! (mut (.sb p)) "#u8(")
+                (for i (range 0 (o/bytevector-length v))
+                  (when (> i 0) (push! (mut (.sb p)) #\space))
+                  (str/format! (mut (.sb p)) "{}" (o/bytevector-ref v i)))
+                (push! (mut (.sb p)) #\)))
+          (= k o/KIND-CLOSURE) (push-str! (mut (.sb p)) "#<procedure>")
+          (= k o/KIND-RECORD)
+            (let [type (o/record-type v)]
+              (push-str! (mut (.sb p)) "#<")
+              (print! p (o/record-type-name type))
+              (push! (mut (.sb p)) #\>))
+          :else (str/format! (mut (.sb p)) "#<{}>" (o/kind-name k))))
+    :else (str/format! (mut (.sb p)) "#<unknown {:#x}>" v)))
+
+(defn print-list! [(p (ptr Printer)) (v u64)] (-> void)
+  (push! (mut (.sb p)) #\()
+  (print! p (o/car v))
+  (let [(mut rest) (o/cdr v)]
+    (while (and (o/pair? rest) (not (needs-label? p rest)))
+      (push! (mut (.sb p)) #\space)
+      (print! p (o/car rest))
+      (set! rest (o/cdr rest)))
+    (unless (= rest o/NULL)
+      (push-str! (mut (.sb p)) " . ")
+      (print! p rest)))
+  (push! (mut (.sb p)) #\)))
+
+;;; `v` written in `mode`, appended to `sb`.
+(defn write! [(sb (mut str/StrBuf)) (v u64) (mode i64)] (-> void)
+  (let [a (malloc-allocator)
+        (mut p) (Printer :sb (str/StrBuf::new a) :mode mode :seen (HashMap::new-scalar [u64 i64] a)
+                         :labels (HashMap::new-scalar [u64 i64] a) :next-label 0)]
+    (unless (= mode MODE-SIMPLE) (find-labels! (mut p) v))
+    (print! (mut p) v)
+    (push-str! (mut sb) (finish! (mut (.sb p))))
+    (free! (mut (.seen p)))
+    (free! (mut (.labels p)))))
+
+(defn text-of [(v u64) (mode i64)] (-> (slice u8))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (write! (mut sb) v mode)
+    (finish! (mut sb))))

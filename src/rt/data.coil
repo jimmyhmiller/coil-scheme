@@ -1,0 +1,151 @@
+;;; Making and taking apart the runtime's data from Coil: strings, symbols,
+;;; flonums, vectors, lists. Anything here that allocates may collect, so a
+;;; value held across one of these calls must be protected first (see
+;;; scheme.heap). Each constructor can also make its object immortal, which
+;;; never moves: what the reader makes of a program's text is.
+(module scheme.data)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.str" :as str)
+(import "coil.primitive" :as primitive)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+
+(defn object! [(ctx (ptr h/Ctx)) (immortal bool) (kind i64) (length i64)] (-> u64)
+  (if immortal
+      (h/immortal-object! ctx kind length o/FLAG-IMMUTABLE)
+      (h/object! ctx kind length 0)))
+
+(defn pair! [(ctx (ptr h/Ctx)) (immortal bool) (a u64) (d u64)] (-> u64)
+  (if immortal (h/immortal-pair! ctx a d) (h/cons! ctx a d)))
+
+(defn immortal? [(ctx (ptr h/Ctx)) (v u64)] (-> bool)
+  (cond (o/pair? v) (not (h/in-space? ctx (o/pair-address v)))
+        (o/object? v) (not (h/in-space? ctx (o/object-address v)))
+        :else true))
+
+;;; Whether the object `v` may be changed: an immortal one may not, nor one
+;;; made immutable (a literal, a symbol's name).
+(defn mutable? [(ctx (ptr h/Ctx)) (v u64)] (-> bool)
+  (if (o/pair? v)
+      (h/in-space? ctx (o/pair-address v))
+      (not (o/flag? v o/FLAG-IMMUTABLE))))
+
+;;; ---- UTF-8 ----
+
+;;; The code point at `i` of `s`, and how many bytes it took. Malformed
+;;; bytes are each U+FFFD.
+(defstruct Decoded [(cp i64) (size i64)])
+
+(defn continues? [(s (slice u8)) (j i64)] (-> bool)
+  (and (< j (len s)) (= (& (cast i64 (get s j)) 0xC0) 0x80)))
+
+(defn decode [(s (slice u8)) (i i64)] (-> Decoded)
+  (let [b0 (cast i64 (get s i))]
+    (cond (< b0 0x80) (Decoded :cp b0 :size 1)
+          (and (= (& b0 0xE0) 0xC0) (continues? s (+ i 1)))
+            (Decoded :cp (| (<< (& b0 0x1F) 6) (& (cast i64 (get s (+ i 1))) 0x3F)) :size 2)
+          (and (= (& b0 0xF0) 0xE0) (continues? s (+ i 1)) (continues? s (+ i 2)))
+            (Decoded :cp (| (| (<< (& b0 0x0F) 12) (<< (& (cast i64 (get s (+ i 1))) 0x3F) 6))
+                            (& (cast i64 (get s (+ i 2))) 0x3F)) :size 3)
+          (and (= (& b0 0xF8) 0xF0) (continues? s (+ i 1)) (continues? s (+ i 2)) (continues? s (+ i 3)))
+            (Decoded :cp (| (| (<< (& b0 0x07) 18) (<< (& (cast i64 (get s (+ i 1))) 0x3F) 12))
+                            (| (<< (& (cast i64 (get s (+ i 2))) 0x3F) 6) (& (cast i64 (get s (+ i 3))) 0x3F))) :size 4)
+          :else (Decoded :cp 0xFFFD :size 1))))
+
+(defn encode! [(sb (mut str/StrBuf)) (cp i64)] (-> void)
+  (cond (< cp 0x80) (push! (mut sb) (cast u8 cp))
+        (< cp 0x800) (do (push! (mut sb) (cast u8 (| 0xC0 (>> cp 6)))) (push! (mut sb) (cast u8 (| 0x80 (& cp 0x3F)))))
+        (< cp 0x10000) (do (push! (mut sb) (cast u8 (| 0xE0 (>> cp 12)))) (push! (mut sb) (cast u8 (| 0x80 (& (>> cp 6) 0x3F))))
+                           (push! (mut sb) (cast u8 (| 0x80 (& cp 0x3F)))))
+        :else (do (push! (mut sb) (cast u8 (| 0xF0 (>> cp 18)))) (push! (mut sb) (cast u8 (| 0x80 (& (>> cp 12) 0x3F))))
+                  (push! (mut sb) (cast u8 (| 0x80 (& (>> cp 6) 0x3F)))) (push! (mut sb) (cast u8 (| 0x80 (& cp 0x3F)))))))
+
+;;; ---- strings ----
+
+(defn string-of-codes! [(ctx (ptr h/Ctx)) (immortal bool) (codes (slice u32))] (-> u64)
+  (let [s (object! ctx immortal o/KIND-STRING (len codes))]
+    (for i (range 0 (len codes)) (o/string-set! s i (get codes i)))
+    s))
+
+(defn string-from-utf8! [(ctx (ptr h/Ctx)) (immortal bool) (text (slice u8))] (-> u64)
+  (let [(mut codes) (ArrayList::new [u32] (malloc-allocator))
+        (mut i) 0]
+    (while (< i (len text))
+      (let [d (decode text i)]
+        (push! (mut codes) (cast u32 (.cp d)))
+        (set! i (+ i (.size d)))))
+    (let [s (string-of-codes! ctx immortal (slice codes))]
+      (free! (mut codes))
+      s)))
+
+;;; The string's text as UTF-8, in memory the caller owns.
+(defn utf8-of [(s u64)] (-> (slice u8))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (for i (range 0 (o/string-length s)) (encode! (mut sb) (cast i64 (o/string-ref s i))))
+    (finish! (mut sb))))
+
+;;; ---- symbols ----
+
+(defn hash-text [(text (slice u8))] (-> u64)
+  (let [(mut hsh) (: 14695981039346656037 u64)]
+    (for b text (set! hsh (primitive/imul (^ hsh (cast u64 b)) 1099511628211)))
+    hsh))
+
+;;; The symbol whose name is `text`: the same one every time.
+(defn intern! [(ctx (ptr h/Ctx)) (text (slice u8))] (-> u64)
+  (match (get (.symbols ctx) text)
+    (Some [sym] sym)
+    (None []
+      (let [name (string-from-utf8! ctx true text)
+            sym (h/immortal-object! ctx o/KIND-SYMBOL 0 o/FLAG-IMMUTABLE)
+            (mut key) (str/StrBuf::new (malloc-allocator))]
+        (o/set-symbol-name! sym name)
+        (o/set-symbol-hash! sym (hash-text text))
+        (push-str! (mut key) text)
+        (set! (mut (.symbols ctx)) (finish! (mut key)) sym)
+        sym))))
+
+(defn symbol-text [(sym u64)] (-> (slice u8)) (utf8-of (o/symbol-name sym)))
+
+;;; A symbol no other has the name of, for the expander's renaming.
+(defn uninterned! [(ctx (ptr h/Ctx)) (text (slice u8))] (-> u64)
+  (let [name (string-from-utf8! ctx true text)
+        sym (h/immortal-object! ctx o/KIND-SYMBOL 0 o/FLAG-IMMUTABLE)]
+    (o/set-symbol-name! sym name)
+    (o/set-symbol-hash! sym (hash-text text))
+    sym))
+
+;;; ---- numbers' boxes ----
+
+(defn f64-bits [(x f64)] (-> u64)
+  (let [(mut cell) x] (load (primitive/cast (ptr u64) (mut cell)))))
+
+(defn bits-f64 [(b u64)] (-> f64)
+  (let [(mut cell) b] (load (primitive/cast (ptr f64) (mut cell)))))
+
+(defn flonum! [(ctx (ptr h/Ctx)) (immortal bool) (x f64)] (-> u64)
+  (let [v (object! ctx immortal o/KIND-FLONUM 0)]
+    (o/set-flonum-bits! v (f64-bits x))
+    v))
+
+(defn flonum-value [(v u64)] (-> f64) (bits-f64 (o/flonum-bits v)))
+
+;;; ---- lists ----
+
+(defn list-length [(l u64)] (-> i64)
+  (let [(mut n) 0 (mut p) l]
+    (while (o/pair? p) (set! n (+ n 1)) (set! p (o/cdr p)))
+    n))
+
+;;; The list of `xs`, in order.
+(defn list-of! [(ctx (ptr h/Ctx)) (immortal bool) (xs (slice u64))] (-> u64)
+  (let [mark (h/root-mark ctx)
+        (mut i) (- (len xs) 1)
+        acc (h/protect! ctx o/NULL)]
+    (for x xs (h/protect! ctx x))
+    (while (>= i 0)
+      (h/set-protected! ctx acc (pair! ctx immortal (h/protected ctx (+ acc 1 i)) (h/protected ctx acc)))
+      (set! i (- i 1)))
+    (let [l (h/protected ctx acc)] (h/release! ctx mark) l)))

@@ -1,0 +1,145 @@
+;;; Numbers: reading and writing them. (The arithmetic is in scheme.arith.)
+;;;
+;;; R7RS's syntax: an optional radix (#b #o #d #x) and exactness (#e #i)
+;;; prefix in either order, then a real: an integer, a decimal with an
+;;; optional exponent (radix 10 only), a ratio n/d, or +inf.0 -inf.0 +nan.0.
+(module scheme.num)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :as str)
+(import "coil.slice" :use [subslice])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "scheme.data" :as d)
+
+(extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+
+(defn digit-value [(c u8) (radix i64)] (-> i64)
+  (let [v (cond (and (>= c #\0) (<= c #\9)) (cast i64 (- c #\0))
+                (and (>= c #\a) (<= c #\z)) (+ 10 (cast i64 (- c #\a)))
+                (and (>= c #\A) (<= c #\Z)) (+ 10 (cast i64 (- c #\A)))
+                :else 99)]
+    (if (< v radix) v -1)))
+
+;;; What parsing found: a value, or that the text is no number.
+(defstruct Parsed [(ok bool) (value u64)])
+
+(defn no [] (-> Parsed) (Parsed :ok false :value o/FALSE))
+(defn yes [(v u64)] (-> Parsed) (Parsed :ok true :value v))
+
+(defn bignums-missing [(text (slice u8))] (-> never)
+  (panic "scheme: the number {} needs a bignum, and bignums are not implemented yet" text))
+
+(defn rationals-missing [(text (slice u8))] (-> never)
+  (panic "scheme: the number {} is a ratio, and rationals are not implemented yet" text))
+
+;;; An exact integer from digits in `radix`, with its sign.
+(defn integer-value [(ctx (ptr h/Ctx)) (digits (slice u8)) (radix i64) (negative bool) (whole (slice u8))] (-> Parsed)
+  (let [(mut n) (: 0 i64)
+        (mut big) false]
+    (for c digits
+      (let [v (digit-value c radix)]
+        (when (or (primitive/imul-overflow? n radix) (primitive/iadd-overflow? (* n radix) v)) (set! big true))
+        (unless big (set! n (+ (* n radix) v)))))
+    (let [signed (if negative (- 0 n) n)]
+      (if (or big (not (o/fits-fixnum? signed)))
+          (bignums-missing whole)
+          (yes (o/fixnum signed))))))
+
+(defn all-digits? [(s (slice u8)) (radix i64)] (-> bool)
+  (and (> (len s) 0) (block :done (for c s (when (< (digit-value c radix) 0) (return-from :done false))) true)))
+
+;;; A decimal: digits with at most one point, at least one digit, then
+;;; perhaps e, a sign and digits.
+(defn decimal? [(s (slice u8))] (-> bool)
+  (let [(mut i) 0 (mut digits) 0 (mut points) 0 n (len s)]
+    (while (and (< i n) (or (= (get s i) #\.) (and (>= (get s i) #\0) (<= (get s i) #\9))))
+      (if (= (get s i) #\.) (set! points (+ points 1)) (set! digits (+ digits 1)))
+      (set! i (+ i 1)))
+    (and (> digits 0) (<= points 1)
+         (or (= i n)
+             (and (or (= (get s i) #\e) (= (get s i) #\E))
+                  (let [(mut j) (+ i 1)]
+                    (when (and (< j n) (or (= (get s j) #\+) (= (get s j) #\-))) (set! j (+ j 1)))
+                    (all-digits? (subslice s j n) 10)))))))
+
+(defn float-of [(s (slice u8))] (-> f64)
+  (let [(mut buf) (ArrayList::new [u8] (malloc-allocator))]
+    (for c s (push! (mut buf) c))
+    (push! (mut buf) 0)
+    (let [x (strtod (primitive/cast (ptr i8) (.data buf)) (primitive/cast (ptr (ptr i8)) 0))]
+      (free! (mut buf))
+      x)))
+
+(defn inexact-number [(ctx (ptr h/Ctx)) (immortal bool) (x f64)] (-> Parsed) (yes (d/flonum! ctx immortal x)))
+
+;;; The number `text` denotes, if it is one. `radix` is the default radix.
+(defn parse [(ctx (ptr h/Ctx)) (text (slice u8)) (default-radix i64) (immortal bool)] (-> Parsed)
+  (let [(mut radix) default-radix
+        (mut exactness) #\_
+        (mut i) 0
+        n (len text)]
+    (block :prefix
+      (while (and (< (+ i 1) n) (= (get text i) #\#))
+        (let [c (get text (+ i 1))]
+          (cond (or (= c #\x) (= c #\X)) (set! radix 16)
+                (or (= c #\b) (= c #\B)) (set! radix 2)
+                (or (= c #\o) (= c #\O)) (set! radix 8)
+                (or (= c #\d) (= c #\D)) (set! radix 10)
+                (or (= c #\e) (= c #\E)) (set! exactness #\e)
+                (or (= c #\i) (= c #\I)) (set! exactness #\i)
+                :else (return-from :prefix 0))
+          (set! i (+ i 2))))
+      0)
+    (let [body (subslice text i n)
+          m (len body)]
+      (cond
+        (= m 0) (no)
+        (or (= body "+inf.0") (= body "-inf.0") (= body "+nan.0") (= body "-nan.0"))
+          (if (= exactness #\e)
+              (no)
+              (inexact-number ctx immortal (cond (= body "+inf.0") (/ 1.0 0.0) (= body "-inf.0") (/ -1.0 0.0)
+                                                 :else (/ 0.0 0.0))))
+        :else
+          (let [negative (= (get body 0) #\-)
+                signed (or negative (= (get body 0) #\+))
+                digits (if signed (subslice body 1 m) body)
+                slash (block :find (for j (range 0 (len digits)) (when (= (get digits j) #\/) (return-from :find j))) -1)]
+            (cond
+              (all-digits? digits radix)
+                (if (= exactness #\i)
+                    (inexact-number ctx immortal (float-of body))
+                    (integer-value ctx digits radix negative text))
+              (and (>= slash 0) (all-digits? (subslice digits 0 slash) radix)
+                   (all-digits? (subslice digits (+ slash 1) (len digits)) radix))
+                (rationals-missing text)
+              (and (= radix 10) (decimal? digits))
+                (if (= exactness #\e)
+                    (panic "scheme: the exact decimal {} needs rationals, which are not implemented yet" text)
+                    (inexact-number ctx immortal (float-of body)))
+              :else (no)))))))
+
+;;; ---- writing ----
+
+(defn write-flonum! [(sb (mut str/StrBuf)) (x f64)] (-> void)
+  (cond (!= x x) (push-str! (mut sb) "+nan.0")
+        (= x (/ 1.0 0.0)) (push-str! (mut sb) "+inf.0")
+        (= x (/ -1.0 0.0)) (push-str! (mut sb) "-inf.0")
+        :else (str/format! (mut sb) "{:?}" x)))
+
+(defn write-fixnum! [(sb (mut str/StrBuf)) (n i64) (radix i64)] (-> void)
+  (if (= radix 10)
+      (str/format! (mut sb) "{}" n)
+      (let [(mut digits) (ArrayList::new [u8] (malloc-allocator))
+            (mut m) (if (< n 0) (- 0 n) n)]
+        (when (= m 0) (push! (mut digits) #\0))
+        (while (> m 0)
+          (let [v (% m radix)]
+            (push! (mut digits) (if (< v 10) (+ #\0 (cast u8 v)) (+ #\a (cast u8 (- v 10)))))
+            (set! m (/ m radix))))
+        (when (< n 0) (push! (mut sb) #\-))
+        (let [(mut i) (- (len digits) 1)]
+          (while (>= i 0) (push! (mut sb) (get digits i)) (set! i (- i 1))))
+        (free! (mut digits)))))

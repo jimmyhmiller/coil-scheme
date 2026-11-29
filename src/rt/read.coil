@@ -1,0 +1,371 @@
+;;; The reader: R7RS's external representations, from UTF-8 text.
+;;;
+;;; Reading is in two steps. The text is first parsed into a tree of Coil
+;;; structs, which nothing can move; then the tree is made into Scheme data,
+;;; immortal for a program's own text, on the heap for `read`. Making it is the
+;;; only step that allocates, and it protects what it holds.
+(module scheme.read)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.str" :as str)
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as primitive)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "scheme.data" :as d)
+(import "scheme.num" :as num)
+
+(const D-LIST 0)        ; kids first..first+count, then tail (or -1 for a proper list)
+(const D-VECTOR 1)
+(const D-BYTEVECTOR 2)  ; kids: numbers
+(const D-STRING 3)      ; codes first..first+count
+(const D-SYMBOL 4)      ; text
+(const D-CHAR 5)        ; a: the code point
+(const D-BOOL 6)        ; a: 0 or 1
+(const D-NUMBER 7)      ; text
+(const D-LABEL 8)       ; #a= the datum b
+(const D-REF 9)         ; #a#
+
+(defstruct Node [(kind i64) (a i64) (b i64) (text (slice u8)) (first i64) (count i64) (line i64)])
+
+(defstruct Reader
+  [(src (slice u8))
+   (at i64)
+   (line i64)
+   (fold bool)
+   (path (slice u8))
+   (nodes (ArrayList Node))
+   (kids (ArrayList i64))
+   (codes (ArrayList u32))
+   ; Set instead of panicking, for `read` to raise.
+   (error (slice u8))])
+
+(defn reader-new [(src (slice u8)) (path (slice u8))] (-> Reader)
+  (let [a (malloc-allocator)]
+    (Reader :src src :at 0 :line 1 :fold false :path path :nodes (ArrayList::new [Node] a)
+            :kids (ArrayList::new [i64] a) :codes (ArrayList::new [u32] a) :error "")))
+
+(defn reader-free! [(r (ptr Reader))] (-> void)
+  (free! (mut (.nodes r)))
+  (free! (mut (.kids r)))
+  (free! (mut (.codes r))))
+
+;;; A syntax error: what `read` raises, or what stops a program being loaded.
+(defn fail [(r (ptr Reader)) (what (slice u8))] (-> never)
+  (panic "{}:{}: read error: {}" (.path r) (.line r) what))
+
+(defn peek [(r (ptr Reader))] (-> i64)
+  (if (< (.at r) (len (.src r))) (.cp (d/decode (.src r) (.at r))) -1))
+
+(defn peek2 [(r (ptr Reader))] (-> i64)
+  (if (< (.at r) (len (.src r)))
+      (let [n (+ (.at r) (.size (d/decode (.src r) (.at r))))]
+        (if (< n (len (.src r))) (.cp (d/decode (.src r) n)) -1))
+      -1))
+
+(defn next! [(r (ptr Reader))] (-> i64)
+  (if (< (.at r) (len (.src r)))
+      (let [dc (d/decode (.src r) (.at r))]
+        (set! (.at r) (+ (.at r) (.size dc)))
+        (when (= (.cp dc) 10) (set! (.line r) (+ (.line r) 1)))
+        (.cp dc))
+      -1))
+
+(defn whitespace? [(c i64)] (-> bool) (or (= c 32) (= c 9) (= c 10) (= c 13) (= c 12) (= c 11)))
+
+(defn delimiter? [(c i64)] (-> bool)
+  (or (< c 0) (whitespace? c) (= c 40) (= c 41) (= c 34) (= c 59) (= c 124)))
+
+(defn skip-block-comment! [(r (ptr Reader))] (-> void)
+  (let [(mut depth) 1]
+    (while (> depth 0)
+      (let [c (next! r)]
+        (cond (< c 0) (fail r "a #| comment is not closed")
+              (and (= c 124) (= (peek r) 35)) (do (next! r) (set! depth (- depth 1)))
+              (and (= c 35) (= (peek r) 124)) (do (next! r) (set! depth (+ depth 1)))
+              :else (do))))))
+
+;;; Skips whitespace and comments, #; datum comments and #! directives included.
+(defn skip! [(r (ptr Reader))] (-> void)
+  (loop
+    (let [c (peek r)]
+      (cond (whitespace? c) (next! r)
+            (= c 59) (while (and (>= (peek r) 0) (!= (peek r) 10)) (next! r))
+            (and (= c 35) (= (peek2 r) 124)) (do (next! r) (next! r) (skip-block-comment! r))
+            (and (= c 35) (= (peek2 r) 59)) (do (next! r) (next! r) (read-node! r) (do))
+            (and (= c 35) (= (peek2 r) 33))
+              (let [start (.at r)]
+                (next! r) (next! r)
+                (while (not (delimiter? (peek r))) (next! r))
+                (let [word (subslice (.src r) start (.at r))]
+                  (cond (= word "#!fold-case") (set! (.fold r) true)
+                        (= word "#!no-fold-case") (set! (.fold r) false)
+                        :else (do))))
+            :else (break)))))
+
+(defn add! [(r (ptr Reader)) (n Node)] (-> i64)
+  (push! (mut (.nodes r)) n)
+  (- (len (.nodes r)) 1))
+
+(defn simple [(r (ptr Reader)) (kind i64) (a i64) (text (slice u8)) (line i64)] (-> i64)
+  (add! r (Node :kind kind :a a :b -1 :text text :first 0 :count 0 :line line)))
+
+;;; A list or vector's elements, up to `close`; a list may end ` . tail`.
+(defn read-items! [(r (ptr Reader)) (kind i64) (line i64)] (-> i64)
+  (let [(mut items) (ArrayList::new [i64] (malloc-allocator))
+        (mut tail) -1]
+    (loop
+      (skip! r)
+      (let [c (peek r)]
+        (cond (< c 0) (fail r "a list is not closed")
+              (= c 41) (do (next! r) (break))
+              (and (= c 46) (= kind D-LIST) (delimiter? (peek2 r)))
+                (do (next! r)
+                    (when (= (len items) 0) (fail r "a dot with nothing before it"))
+                    (set! tail (read-node! r))
+                    (skip! r)
+                    (unless (= (peek r) 41) (fail r "more than one datum after a dot"))
+                    (next! r)
+                    (break))
+              :else (push! (mut items) (read-node! r)))))
+    (let [first (len (.kids r))]
+      (for k items (push! (mut (.kids r)) k))
+      (free! (mut items))
+      (add! r (Node :kind kind :a 0 :b tail :text "" :first first :count (- (len (.kids r)) first) :line line)))))
+
+(defn quoted! [(r (ptr Reader)) (name (slice u8)) (line i64)] (-> i64)
+  (let [sym (simple r D-SYMBOL 0 name line)
+        datum (read-node! r)
+        first (len (.kids r))]
+    (push! (mut (.kids r)) sym)
+    (push! (mut (.kids r)) datum)
+    (add! r (Node :kind D-LIST :a 0 :b -1 :text "" :first first :count 2 :line line))))
+
+(defn hex-digit [(c i64)] (-> i64)
+  (cond (and (>= c 48) (<= c 57)) (- c 48)
+        (and (>= c 97) (<= c 102)) (- c 87)
+        (and (>= c 65) (<= c 70)) (- c 55)
+        :else -1))
+
+;;; After `\x`: hex digits and a `;`.
+(defn hex-escape! [(r (ptr Reader))] (-> i64)
+  (let [(mut v) 0 (mut digits) 0]
+    (while (>= (hex-digit (peek r)) 0)
+      (set! v (+ (* v 16) (hex-digit (next! r))))
+      (set! digits (+ digits 1)))
+    (unless (and (> digits 0) (= (next! r) 59)) (fail r "a \\x escape is hex digits and a ;"))
+    v))
+
+;;; A string's or a |symbol|'s characters up to `close`.
+(defn escaped-text! [(r (ptr Reader)) (close i64)] (-> (ArrayList u32))
+  (let [(mut out) (ArrayList::new [u32] (malloc-allocator))]
+    (loop
+      (let [c (next! r)]
+        (cond (< c 0) (fail r "a string is not closed")
+              (= c close) (break)
+              (= c 92)
+                (let [e (next! r)]
+                  (cond (= e 97) (push! (mut out) 7)
+                        (= e 98) (push! (mut out) 8)
+                        (= e 116) (push! (mut out) 9)
+                        (= e 110) (push! (mut out) 10)
+                        (= e 114) (push! (mut out) 13)
+                        (= e 34) (push! (mut out) 34)
+                        (= e 92) (push! (mut out) 92)
+                        (= e 124) (push! (mut out) 124)
+                        (= e 120) (push! (mut out) (cast u32 (hex-escape! r)))
+                        (or (= e 32) (= e 9) (= e 10) (= e 13))
+                          ; A line ending, perhaps after spaces, and the spaces after it: nothing.
+                          (do (let [(mut saw-newline) (= e 10)]
+                                (while (and (not saw-newline) (or (= (peek r) 32) (= (peek r) 9) (= (peek r) 13))) (next! r))
+                                (unless saw-newline
+                                  (unless (= (next! r) 10) (fail r "a \\ in a string is followed by a line ending")))
+                                (while (or (= (peek r) 32) (= (peek r) 9)) (next! r))))
+                        :else (fail r "an unknown escape in a string")))
+              :else (push! (mut out) (cast u32 c)))))
+    out))
+
+(defn all-hex? [(s (slice u8))] (-> bool)
+  (and (> (len s) 0) (block :hex (for ch s (when (< (hex-digit (cast i64 ch)) 0) (return-from :hex false))) true)))
+
+(defn char-names [(name (slice u8))] (-> i64)
+  (cond (= name "alarm") 7 (= name "backspace") 8 (= name "delete") 127 (= name "escape") 27
+        (= name "newline") 10 (= name "null") 0 (= name "return") 13 (= name "space") 32
+        (= name "tab") 9 :else -1))
+
+(defn lower-ascii [(text (slice u8))] (-> (slice u8))
+  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+    (for c text (push! (mut sb) (if (and (>= c #\A) (<= c #\Z)) (+ c 32) c)))
+    (finish! (mut sb))))
+
+(defn token! [(r (ptr Reader))] (-> (slice u8))
+  (let [start (.at r)]
+    (while (not (delimiter? (peek r))) (next! r))
+    (subslice (.src r) start (.at r))))
+
+(defn read-hash! [(r (ptr Reader)) (line i64)] (-> i64)
+  (let [c (peek2 r)]
+    (cond
+      (= c 40) (do (next! r) (next! r) (read-items! r D-VECTOR line))
+      (= c 92)
+        (do (next! r) (next! r)
+            (let [start (.at r)
+                  first (next! r)]
+              (when (< first 0) (fail r "a character is missing after #\\"))
+              (if (delimiter? (peek r))
+                  (simple r D-CHAR first "" line)
+                  (let [rest (token! r)
+                        name (subslice (.src r) start (.at r))]
+                    (if (and (or (= first 120) (= first 88)) (all-hex? rest))
+                        (let [(mut v) 0] (for ch rest (set! v (+ (* v 16) (hex-digit (cast i64 ch))))) (simple r D-CHAR v "" line))
+                        (let [cp (char-names (if (.fold r) (lower-ascii name) name))]
+                          (when (< cp 0) (fail r "an unknown character name"))
+                          (simple r D-CHAR cp "" line)))))))
+      (and (= c 117) (<= (+ (.at r) 4) (len (.src r))) (= (subslice (.src r) (.at r) (+ (.at r) 4)) "#u8("))
+        (do (next! r) (next! r) (next! r) (next! r) (read-items! r D-BYTEVECTOR line))
+      (and (>= c 48) (<= c 57))
+        (let [save (.at r)
+              save-line (.line r)]
+          (next! r)
+          (let [(mut n) 0]
+            (while (and (>= (peek r) 48) (<= (peek r) 57)) (set! n (+ (* n 10) (- (next! r) 48))))
+            (cond (= (peek r) 61) (do (next! r) (add! r (Node :kind D-LABEL :a n :b (read-node! r) :text "" :first 0 :count 0 :line line)))
+                  (= (peek r) 35) (do (next! r) (simple r D-REF n "" line))
+                  :else (do (set! (.at r) save) (set! (.line r) save-line) (fail r "#n must be followed by = or #")))))
+      :else
+        (let [word (token! r)
+              lower (lower-ascii word)]
+          (cond (or (= lower "#t") (= lower "#true")) (simple r D-BOOL 1 "" line)
+                (or (= lower "#f") (= lower "#false")) (simple r D-BOOL 0 "" line)
+                :else (simple r D-NUMBER 0 word line))))))
+
+;;; One datum's node.
+(defn read-node! [(r (ptr Reader))] (-> i64)
+  (skip! r)
+  (let [c (peek r)
+        line (.line r)]
+    (cond
+      (< c 0) (fail r "unexpected end of input")
+      (= c 41) (do (next! r) (fail r "unexpected )"))
+      (= c 40) (do (next! r) (read-items! r D-LIST line))
+      (= c 91) (do (next! r) (fail r "[ is not Scheme syntax"))
+      (= c 39) (do (next! r) (quoted! r "quote" line))
+      (= c 96) (do (next! r) (quoted! r "quasiquote" line))
+      (= c 44) (do (next! r)
+                   (if (= (peek r) 64) (do (next! r) (quoted! r "unquote-splicing" line)) (quoted! r "unquote" line)))
+      (= c 34)
+        (do (next! r)
+            (let [text (escaped-text! r 34)
+                  first (len (.codes r))]
+              (for ch text (push! (mut (.codes r)) ch))
+              (add! r (Node :kind D-STRING :a 0 :b -1 :text "" :first first :count (len text) :line line))))
+      (= c 124)
+        (do (next! r)
+            (let [text (escaped-text! r 124)
+                  (mut sb) (str/StrBuf::new (malloc-allocator))]
+              (for ch text (d/encode! (mut sb) (cast i64 ch)))
+              (simple r D-SYMBOL 0 (finish! (mut sb)) line)))
+      (= c 35) (read-hash! r line)
+      :else
+        (let [word (token! r)]
+          (if (number-start? word)
+              (simple r D-NUMBER 0 word line)
+              (simple r D-SYMBOL 0 (if (.fold r) (fold-symbol word) word) line))))))
+
+;;; Whether a token could be a number: it is one if it parses as one.
+(defn number-start? [(word (slice u8))] (-> bool)
+  (let [c (get word 0)]
+    (or (and (>= c #\0) (<= c #\9))
+        (and (or (= c #\+) (= c #\-) (= c #\.)) (> (len word) 1)
+             (let [c2 (get word 1)] (or (and (>= c2 #\0) (<= c2 #\9)) (= c2 #\.) (= c2 #\i) (= c2 #\n)))))))
+
+(defn fold-symbol [(word (slice u8))] (-> (slice u8)) (lower-ascii word))
+
+;;; Whether there is another datum, comments and space skipped.
+(defn more? [(r (ptr Reader))] (-> bool)
+  (skip! r)
+  (>= (peek r) 0))
+
+;;; ---- making the data ----
+
+(defstruct Labels [(numbers (ArrayList i64)) (values (ArrayList i64))])
+
+;;; The datum at node `i` as Scheme data. `labels` holds, by root index, what
+;;; each #n= has been made into; a #n= list or vector is made empty first and
+;;; filled in, so that #n# inside it can refer to it.
+(defn make! [(ctx (ptr h/Ctx)) (r (ptr Reader)) (i i64) (immortal bool) (labels (ptr Labels))] (-> u64)
+  (let [n (get (.nodes r) i)
+        k (.kind n)]
+    (cond
+      (= k D-BOOL) (if (= (.a n) 1) o/TRUE o/FALSE)
+      (= k D-CHAR) (o/char (.a n))
+      (= k D-SYMBOL) (d/intern! ctx (.text n))
+      (= k D-STRING) (d/string-of-codes! ctx immortal (subslice (slice (.codes r)) (.first n) (+ (.first n) (.count n))))
+      (= k D-NUMBER)
+        (let [p (num/parse ctx (.text n) 10 immortal)]
+          (cond (.ok p) (.value p)
+                ; Anything else that is not a # form is a symbol.
+                (!= (get (.text n) 0) #\#) (d/intern! ctx (if (.fold r) (fold-symbol (.text n)) (.text n)))
+                :else (panic "{}:{}: read error: {} is not a number" (.path r) (.line n) (.text n))))
+      (= k D-REF)
+        (block :found
+          (for j (range 0 (len (.numbers labels)))
+            (when (= (get (.numbers labels) j) (.a n)) (return-from :found (h/protected ctx (get (.values labels) j)))))
+          (panic "{}:{}: read error: #{}# refers to no label" (.path r) (.line n) (.a n)))
+      (= k D-LABEL)
+        (let [target (get (.nodes r) (.b n))
+              slot (h/protect! ctx o/FALSE)]
+          (push! (mut (.numbers labels)) (.a n))
+          (push! (mut (.values labels)) slot)
+          (if (or (= (.kind target) D-LIST) (= (.kind target) D-VECTOR))
+              (do (make-container! ctx r (.b n) immortal labels slot) (h/protected ctx slot))
+              (let [v (make! ctx r (.b n) immortal labels)] (h/set-protected! ctx slot v) v)))
+      (= k D-BYTEVECTOR)
+        (let [bv (d/object! ctx immortal o/KIND-BYTEVECTOR (.count n))]
+          (for j (range 0 (.count n))
+            (let [e (make! ctx r (get (.kids r) (+ (.first n) j)) immortal labels)]
+              (unless (and (o/fixnum? e) (>= (o/fixnum-value e) 0) (< (o/fixnum-value e) 256))
+                (panic "{}:{}: read error: a bytevector holds bytes" (.path r) (.line n)))
+              (o/bytevector-set! bv j (cast u8 (o/fixnum-value e)))))
+          bv)
+      :else
+        (let [slot (h/protect! ctx o/FALSE)]
+          (make-container! ctx r i immortal labels slot)
+          (h/protected ctx slot)))))
+
+;;; A list or vector made into root `slot`: its spine first, then its
+;;; elements, so that a label on it can be referred to from inside it.
+(defn make-container! [(ctx (ptr h/Ctx)) (r (ptr Reader)) (i i64) (immortal bool) (labels (ptr Labels)) (slot i64)] (-> void)
+  (let [n (get (.nodes r) i)
+        count (.count n)]
+    (if (= (.kind n) D-VECTOR)
+        (do (h/set-protected! ctx slot (d/object! ctx immortal o/KIND-VECTOR count))
+            (for j (range 0 count)
+              (let [e (make! ctx r (get (.kids r) (+ (.first n) j)) immortal labels)]
+                (o/vector-set! (h/protected ctx slot) j e))))
+        ; The spine back to front, each pair kept as a root: pair j is root `last - j`.
+        (let [base (h/root-mark ctx)]
+          (for k (range 0 count)
+            (let [next (if (= k 0) o/NULL (h/protected ctx (- (+ base k) 1)))]
+              (h/protect! ctx (d/pair! ctx immortal o/UNSPECIFIED next))))
+          (let [last (- (+ base count) 1)]
+            (h/set-protected! ctx slot (h/protected ctx last))
+            (for j (range 0 count)
+              (let [e (make! ctx r (get (.kids r) (+ (.first n) j)) immortal labels)]
+                (o/set-car! (h/protected ctx (- last j)) e)))
+            (when (>= (.b n) 0)
+              (let [tail (make! ctx r (.b n) immortal labels)]
+                (o/set-cdr! (h/protected ctx base) tail))))))))
+
+;;; Every datum of a program's text, as immortal data, in a list.
+(defn read-all [(ctx (ptr h/Ctx)) (src (slice u8)) (path (slice u8))] (-> (ArrayList u64))
+  (let [(mut r) (reader-new src path)
+        (mut out) (ArrayList::new [u64] (malloc-allocator))]
+    (while (more? (mut r))
+      (let [node (read-node! (mut r))
+            mark (h/root-mark ctx)
+            (mut labels) (Labels :numbers (ArrayList::new [i64] (malloc-allocator)) :values (ArrayList::new [i64] (malloc-allocator)))]
+        (push! (mut out) (make! ctx (mut r) node true (mut labels)))
+        (h/release! ctx mark)))
+    (reader-free! (mut r))
+    out))
