@@ -6,7 +6,7 @@
 (import "slang.objects" :as objects)
 (import "slang.prims" :as prims)
 (import "slang.casing" :as casing)
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.alloc" :use [malloc-allocator])
 
 (reader-provider "slang.readers" read-any)
@@ -25,7 +25,7 @@
 
 ;;; A Scheme file as its text, for the program to read when it starts.
 (defn scheme-text [(src (slice u8))] (-> (slice u8))
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+  (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
     (push-str! (mut sb) "(def SOURCE \"")
     (for c src
       (cond (= c #\") (push-str! (mut sb) "\\\"")

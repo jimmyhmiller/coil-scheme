@@ -21,11 +21,18 @@ immediate eof 4
 immediate default 5
 immediate undefined 6
 immediate char 7 payload
+# What the collector leaves in a weak pair's or an ephemeron's key once the
+# key is gone (Chez's #!bwp).
+immediate bwp 8
 
 # A header is (length << 16) | (kind << 8) | (flags << 3) | 7. What `length`
 # counts is the kind's: the elements of its last part, if it has one.
 flag immutable 0
 flag negative 1
+flag watched 2
+flag no-collect 3
+# A weak pair or ephemeron the collector has in its young list (heap.coil).
+flag weak-listed 4
 
 # Every object kind: its fields in order, values before raw words, then
 # perhaps a part of `length` elements: values, or raw 64-, 32- or 8-bit words.
@@ -43,9 +50,14 @@ kind closure { code: raw } [value]
 kind box { value }
 kind cell { value name }
 kind record { type } [value]
-kind record-type { name fields }
+# A record type's ancestors, from the root type down to itself, are its part;
+# `depth` (a fixnum) is its own index there, so whether an instance's type
+# descends from type T is one compare: that type's part at T's depth is T.
+# The part has at least RECORD-TYPE-MIN-PART elements (runtime.coil), UNDEFINED
+# past the type itself, so for T no deeper than that the compare needs no bound.
+kind record-type { name fields depth } [value]
 # A continuation: the Scheme stack (a vector) and the native stack and registers (a bytevector) as they were.
-kind continuation { stack native }
+kind continuation { stack native winders }
 kind values [value]
 kind promise { done value }
 kind parameter { value converter }
@@ -55,3 +67,12 @@ kind environment { table }
 # A name a macro put into its expansion: `name` as the macro's definition
 # environment (number `env`) sees it.
 kind alias { name env }
+# An unexposed continuation whose original return target is still current.
+kind tail-token { saved winders }
+# A pair whose key the collector does not keep alive: once nothing else holds
+# the key, the key (and an ephemeron's value with it) becomes #!bwp. A weak
+# pair holds its value as any object does; an ephemeron holds its value only
+# while its key is alive. Their words are raw so the collector's scans pass
+# them by: it finds every one through its own lists (heap.coil, weak pairs).
+kind weak-pair { key: raw value: raw }
+kind ephemeron { key: raw value: raw }

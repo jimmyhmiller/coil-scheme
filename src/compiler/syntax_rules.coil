@@ -5,7 +5,7 @@
 (module scheme.syntax-rules)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "scheme.objects" :as o)
@@ -30,7 +30,7 @@
    (resolver Resolver)])
 
 (defn fail [(what (slice u8)) (form u64)] (-> never)
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+  (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
     (str/format! (mut sb) "syntax error: {}: {}" what (wr/text-of form wr/MODE-WRITE))
     (esc/fail! (finish! (mut sb)))))
 

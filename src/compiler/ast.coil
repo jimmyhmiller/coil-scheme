@@ -26,6 +26,8 @@
 (const N-PRIM 10)      ; a: prim, kids: operands
 (const N-LET 11)       ; kids: var, init, var, init…; b: body
 (const N-LETREC 12)    ; the same, the vars in scope for the inits, inits run in order
+(const N-DO 13)        ; a: test, b: result, c: body; kids: var, init, step…
+(const N-RECORD 14)    ; kids: type, field0, field1…
 
 (defstruct Node [(kind i64) (a i64) (b i64) (c i64) (value u64) (first i64) (count i64)])
 
@@ -108,6 +110,11 @@
     (for x xs (push! (mut (.kids w)) x))
     (add-node! w (Node :kind kind :a a :b b :c 0 :value 0 :first first :count (len xs)))))
 
+(defn do! [(w (ptr World)) (test i64) (result i64) (body i64) (bindings (slice i64))] (-> i64)
+  (let [first (len (.kids w))]
+    (for x bindings (push! (mut (.kids w)) x))
+    (add-node! w (Node :kind N-DO :a test :b result :c body :value 0 :first first :count (len bindings)))))
+
 (defn var! [(w (ptr World)) (name u64) (lam i64)] (-> i64)
   (push! (mut (.vars w)) (Var :name name :lam lam :mutated false :captured false :slot -1 :known -1))
   (- (len (.vars w)) 1))
@@ -133,7 +140,7 @@
 
 (defn globals! [(w (ptr World)) (name (slice u8))] (-> i64)
   (push! (mut (.globals w)) (alloc/box! (malloc-allocator) Globals
-                                        (Globals :table (HashMap::new-scalar [u64 Binding] (malloc-allocator)) :name name)))
+                                        (Globals :table (HashMap::new [u64 Binding] (malloc-allocator)) :name name)))
   (- (len (.globals w)) 1))
 
 (defn frame! [(w (ptr World)) (parent i64) (globals i64) (lam i64)] (-> i64)

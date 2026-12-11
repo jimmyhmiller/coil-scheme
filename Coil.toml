@@ -3,7 +3,7 @@ name = "scheme"
 source-roots = ["src", "tests"]
 
 [dependencies]
-declarative = { path = "../coil/src/declarative" }
+native-backend = { path = "../coil/src/native-backend" }
 
 [readers]
 ".objects" = "slang.readers"

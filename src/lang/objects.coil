@@ -136,6 +136,12 @@
     (for p parts (set! out (t/cat2 out p)))
     out))
 
+;;; A `def` of the table `vals`, indexed by kind number.
+(defn table! [(o (mut t/Out)) (name (slice u8)) (vals (ArrayList i64))] (-> void)
+  (t/emit! (mut o) (cat ["(def " name " ["]))
+  (for v vals (t/emit! (mut o) (cat [" " (int v)])))
+  (t/line! (mut o) "])"))
+
 (defn const! [(o (mut t/Out)) (name (slice u8)) (value (slice u8))] (-> void)
   (t/line! (mut o) (cat ["(const " name " " value ")"])))
 
@@ -239,31 +245,39 @@
     ; Every object has at least two words: a moved one is overwritten by a
     ; forward header and the address it moved to.
     (t/line! (mut o) "(defn words-of [(kind i64) (length i64)] (-> i64) (let [n (exact-words kind length)] (if (< n 2) 2 n)))")
+    ; Per kind, as tables the collector reads for every object it scans: the
+    ; words before the part (the header among them), the bytes of a part's
+    ; element (0 without a part), where the values start, the values before
+    ; the part, and whether the part is values.
+    (let [(mut fixed) (ArrayList::new [i64] (malloc-allocator))
+          (mut ebytes) (ArrayList::new [i64] (malloc-allocator))
+          (mut vstart) (ArrayList::new [i64] (malloc-allocator))
+          (mut vfixed) (ArrayList::new [i64] (malloc-allocator))
+          (mut vpart) (ArrayList::new [i64] (malloc-allocator))]
+      (for k (.kinds s)
+        (push! (mut fixed) (+ 1 (len (.fields k))))
+        (push! (mut ebytes) (if (= (.part k) "") 0 (elem-bytes (.part k))))
+        (push! (mut vstart) (+ 1 (if (= (value-fields k) 0) (len (.fields k)) (raw-prefix (.fields k)))))
+        (push! (mut vfixed) (value-fields k))
+        (push! (mut vpart) (if (= (.part k) "value") 1 0)))
+      (table! (mut o) "KIND-FIXED-WORDS" fixed)
+      (table! (mut o) "KIND-ELEM-BYTES" ebytes)
+      (table! (mut o) "KIND-VALUE-START" vstart)
+      (table! (mut o) "KIND-VALUE-FIXED" vfixed)
+      (table! (mut o) "KIND-VALUE-PART" vpart)
+      (free! (mut fixed)) (free! (mut ebytes)) (free! (mut vstart)) (free! (mut vfixed)) (free! (mut vpart)))
+    (t/line! (mut o) (cat ["(defn known-kind! [(kind i64)] (-> void) (unless (and (>= kind 0) (< kind " (int (len (.kinds s))) ")) (panic \"no object kind numbered {}\" kind)))"]))
     (t/line! (mut o) "(defn exact-words [(kind i64) (length i64)] (-> i64)")
-    (t/emit! (mut o) "  (cond")
-    (for k (.kinds s)
-      (let [fixed (int (+ 1 (len (.fields k))))
-            part (.part k)
-            size (cond (= part "") fixed
-                       (= (elem-bytes part) 8) (cat ["(+ " fixed " length)"])
-                       :else (cat ["(+ " fixed " (/ (+ (* length " (int (elem-bytes part)) ") 7) 8))"]))]
-        (t/emit! (mut o) (cat [" (= kind " (int (.number k)) ") " size]))))
-    (t/line! (mut o) " :else (panic \"no object kind numbered {}\" kind)))")
+    (t/line! (mut o) "  (known-kind! kind)")
+    (t/line! (mut o) "  (let [eb (get KIND-ELEM-BYTES kind) fixed (get KIND-FIXED-WORDS kind)]")
+    (t/line! (mut o) "    (cond (= eb 0) fixed (= eb 8) (+ fixed length) :else (+ fixed (/ (+ (* length eb) 7) 8)))))")
     (t/line! (mut o) "(defn object-words [(h u64)] (-> i64) (words-of (header-kind h) (header-length h)))")
     (t/line! (mut o) "(defn value-words [(h u64)] (-> i64)")
-    (t/line! (mut o) "  (let [kind (header-kind h) length (header-length h)]")
-    (t/emit! (mut o) "  (cond")
-    (for k (.kinds s)
-      (let [n (int (value-fields k))
-            words (if (= (.part k) "value") (cat ["(+ " n " length)"]) n)]
-        (t/emit! (mut o) (cat [" (= kind " (int (.number k)) ") " words]))))
-    (t/line! (mut o) " :else (panic \"no object kind numbered {}\" kind))))")
-    (t/line! (mut o) "(defn value-start [(h u64)] (-> i64)")
     (t/line! (mut o) "  (let [kind (header-kind h)]")
-    (t/emit! (mut o) "  (cond")
-    (for k (.kinds s)
-      (t/emit! (mut o) (cat [" (= kind " (int (.number k)) ") " (int (+ 1 (if (= (value-fields k) 0) (len (.fields k)) (raw-prefix (.fields k)))))])))
-    (t/line! (mut o) " :else (panic \"no object kind numbered {}\" kind))))")
+    (t/line! (mut o) "    (known-kind! kind)")
+    (t/line! (mut o) "    (if (= (get KIND-VALUE-PART kind) 0) (get KIND-VALUE-FIXED kind) (+ (get KIND-VALUE-FIXED kind) (header-length h)))))")
+    (t/line! (mut o) "(defn value-start [(h u64)] (-> i64)")
+    (t/line! (mut o) "  (let [kind (header-kind h)] (known-kind! kind) (get KIND-VALUE-START kind)))")
     (t/line! (mut o) "(defn kind-name [(kind i64)] (-> (slice u8))")
     (t/emit! (mut o) "  (cond")
     (for k (.kinds s)

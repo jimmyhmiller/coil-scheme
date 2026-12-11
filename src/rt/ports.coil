@@ -6,7 +6,7 @@
 (module scheme.ports)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "scheme.objects" :as o)
@@ -15,26 +15,40 @@
 (import "scheme.errors" :as err)
 
 (import "coil.os" :as os)
+(import "coil.libc" :as libc)
 (extern read :cc (cc/C) [i32 (ptr u8) u64] (-> i64))
 (extern write :cc (cc/C) [i32 (ptr u8) u64] (-> i64))
 
+(const PORT-INPUT 1)
+(const PORT-OUTPUT 2)
+(const PORT-BINARY 4)
+(const PORT-OPEN 8)
+(const PORT-LINE-BUFFERED 16)
+(const PORT-FILE 32)
+
 (defstruct Port
-  [(input bool)
-   (output bool)
-   (binary bool)
-   (open bool)
+  [(flags u8)
    (fd i32)                  ; -1 for a port in memory
    (chars (ArrayList u32))   ; a textual port's characters: to read, or written
    (bytes (ArrayList u8))    ; a binary port's bytes; a file's bytes not yet decoded or written
    (pos i64)                 ; the next character or byte to read
    (eof bool)                ; the file has no more
-   (line-start bool)
    ; For `read`: the characters from `text-pos` on, as UTF-8, and how far into
    ; that text the port's position is; good while `pos` is `text-at`.
    (text (slice u8))
    (text-pos i64)
    (text-byte i64)
-   (text-at i64)])
+   (text-at i64)
+   (text-raw bool)])
+
+(defn has-flags? [(p (ptr Port)) (flags i64)] (-> bool)
+  (= (& (cast i64 (.flags p)) flags) flags))
+
+(defn usable? [(p (ptr Port)) (output bool) (binary bool)] (-> bool)
+  (let [direction (if output PORT-OUTPUT PORT-INPUT)
+        expected (| (| direction PORT-OPEN) (if binary PORT-BINARY 0))
+        mask (| (| direction PORT-OPEN) PORT-BINARY)]
+    (= (& (cast i64 (.flags p)) mask) expected)))
 
 (defn info [(port u64)] (-> (ptr Port)) (primitive/cast (ptr Port) (o/port-info port)))
 
@@ -49,10 +63,13 @@
     v))
 
 (defn fresh [(input bool) (output bool) (binary bool) (fd i32)] (-> Port)
-  (let [a (malloc-allocator)]
-    (Port :input input :output output :binary binary :open true :fd fd
-          :chars (ArrayList::new [u32] a) :bytes (ArrayList::new [u8] a) :pos 0 :eof false :line-start true
-          :text "" :text-pos -1 :text-byte 0 :text-at -1)))
+  (let [a (malloc-allocator)
+        flags (| PORT-OPEN
+                  (| (if input PORT-INPUT 0) (if output PORT-OUTPUT 0))
+                  (| (if binary PORT-BINARY 0) (if (>= fd 0) PORT-FILE 0)))]
+    (Port :flags (cast u8 flags) :fd fd
+          :chars (ArrayList::new [u32] a) :bytes (ArrayList::new [u8] a) :pos 0 :eof false
+          :text "" :text-pos -1 :text-byte 0 :text-at -1 :text-raw false)))
 
 ;;; ---- opening ----
 
@@ -72,7 +89,7 @@
       (err/raise! ctx (err/message-irritant ctx "open-file" "not a string" path))
       (let [(mut c) (c-path path)
             flags (if output (os-flags-write) (: 0 i32))
-            fd (os/open (primitive/cast (ptr i8) (.data c)) flags (: 420 i32))]
+            fd (libc/open (primitive/cast (ptr i8) (.data c)) flags (: 420 i32))]
         (free! (mut c))
         (if (< fd 0)
             (file-error ctx (if output "open-output-file" "open-input-file") path)
@@ -95,7 +112,9 @@
   (port! ctx o/FALSE (fresh false true binary -1)))
 
 (defn fd-port [(ctx (ptr h/Ctx)) (fd i32) (output bool) (name (slice u8))] (-> u64)
-  (port! ctx (d/string-from-utf8! ctx true name) (fresh (not output) output false fd)))
+  (let [(mut p) (fresh (not output) output false fd)]
+    (when output (set! (.flags p) (| (.flags p) (: PORT-LINE-BUFFERED u8))))
+    (port! ctx (d/string-from-utf8! ctx true name) p)))
 
 ;;; ---- reading ----
 
@@ -103,16 +122,18 @@
 (defn fill! [(p (ptr Port))] (-> bool)
   (if (or (< (.fd p) 0) (.eof p))
       false
-      (let [(mut chunk) (ArrayList::new [u8] (malloc-allocator))]
-        (for _ (range 0 65536) (push! (mut chunk) 0))
-        (let [n (read (.fd p) (primitive/cast (ptr u8) (.data chunk)) 65536)]
+      (let [cur-len (len (.bytes p))]
+        (reserve! (mut (.bytes p)) (+ cur-len 65536))
+        (let [dst (index (.data (.bytes p)) cur-len)
+              n (read (.fd p) dst 65536)]
           (if (<= n 0)
-              (do (set! (.eof p) true) (free! (mut chunk)) false)
-              (do (if (.binary p)
-                      (for i (range 0 n) (push! (mut (.bytes p)) (get chunk i)))
-                      (do (for i (range 0 n) (push! (mut (.bytes p)) (get chunk i)))
-                          (decode-pending! p)))
-                  (free! (mut chunk))
+              (do (set! (.eof p) true)
+                  (when (and (> (.fd p) 2) (not (has-flags? p PORT-OUTPUT)))
+                    (libc/close (.fd p))
+                    (set! (.fd p) -1))
+                  false)
+              (do (set! (.len (.bytes p)) (+ cur-len n))
+                  (unless (has-flags? p PORT-BINARY) (decode-pending! p))
                   true))))))
 
 ;;; The complete UTF-8 sequences among a textual port's pending bytes, as
@@ -121,28 +142,66 @@
   (let [bytes (slice (.bytes p))
         n (len bytes)
         (mut i) 0]
-    ; Drop what has been read, so the buffers do not grow without end.
-    (when (> (.pos p) 4096)
-      (let [(mut rest) (ArrayList::new [u32] (malloc-allocator))]
-        (for j (range (.pos p) (len (.chars p))) (push! (mut rest) (get (.chars p) j)))
-        (free! (mut (.chars p)))
-        (set! (.chars p) rest)
-        (set! (.pos p) 0)))
-    (while (< i n)
-      (let [b (get bytes i)
-            need (cond (< b 0x80) 1 (= (& b 0xE0) 0xC0) 2 (= (& b 0xF0) 0xE0) 3 (= (& b 0xF8) 0xF0) 4 :else 1)]
-        (if (and (> (+ i need) n) (not (.eof p)))
-            (break)
-            (let [dc (d/decode bytes i)]
-              (push! (mut (.chars p)) (cast u32 (.cp dc)))
-              (set! i (+ i (.size dc)))))))
-    (let [(mut rest) (ArrayList::new [u8] (malloc-allocator))]
-      (for j (range i n) (push! (mut rest) (get bytes j)))
-      (free! (mut (.bytes p)))
-      (set! (.bytes p) rest))))
+    ; Drop what has been read, reusing the existing buffer when empty.
+    (cond
+      (= (.pos p) (len (.chars p)))
+        (do (clear! (mut (.chars p)))
+            (set! (.pos p) 0))
+      (> (.pos p) 4096)
+        (let [rem (- (len (.chars p)) (.pos p))
+              data (.data (.chars p))
+              pos (.pos p)]
+          (for j (range 0 rem) (store! (index data j) (load (index data (+ pos j)))))
+          (set! (.len (.chars p)) rem)
+          (set! (.pos p) 0))
+      :else (do))
+    (reserve! (mut (.chars p)) (+ (len (.chars p)) n))
+    (let [src (.data (.bytes p))
+          dst (.data (.chars p))
+          (mut out) (len (.chars p))]
+      (while (< i n)
+        (let [b (load (index src i))]
+          (if (< b 0x80)
+              (do (store! (index dst out) (cast u32 b))
+                  (set! out (+ out 1))
+                  (set! i (+ i 1)))
+              (let [need (cond (= (& b 0xE0) 0xC0) 2 (= (& b 0xF0) 0xE0) 3 (= (& b 0xF8) 0xF0) 4 :else 1)]
+                (when (and (> (+ i need) n) (not (.eof p))) (break))
+                (let [dc (d/decode bytes i)]
+                  (store! (index dst out) (cast u32 (.cp dc)))
+                  (set! out (+ out 1))
+                  (set! i (+ i (.size dc))))))))
+      (set! (.len (.chars p)) out))
+    (if (= i n)
+        (clear! (mut (.bytes p)))
+        (let [rem (- n i)
+              src (.data (.bytes p))]
+          (for j (range 0 rem) (store! (index src j) (load (index src (+ i j)))))
+          (set! (.len (.bytes p)) rem)))))
+
+;;; Decode unread raw UTF-8 text into `chars` if `read` previously read the file raw.
+(defn materialize-raw! [(p (ptr Port))] (-> void)
+  (when (.text-raw p)
+    (let [bytes (.text p)
+          n (len bytes)
+          (mut i) (.text-byte p)]
+      (clear! (mut (.chars p)))
+      (set! (.pos p) 0)
+      (while (< i n)
+        (let [b (get bytes i)]
+          (if (< b 0x80)
+              (do (push! (mut (.chars p)) (cast u32 b)) (set! i (+ i 1)))
+              (let [dc (d/decode bytes i)]
+                (push! (mut (.chars p)) (cast u32 (.cp dc)))
+                (set! i (+ i (.size dc)))))))
+      (clear! (mut (.bytes p)))
+      (set! (.text p) "")
+      (set! (.text-raw p) false)
+      (set! (.text-at p) -1))))
 
 ;;; The next character (peeking leaves it), or -1 at the end.
 (defn next-char [(p (ptr Port)) (peek bool)] (-> i64)
+  (materialize-raw! p)
   (block :done
     (loop
       (when (< (.pos p) (len (.chars p)))
@@ -150,6 +209,37 @@
           (unless peek (set! (.pos p) (+ (.pos p) 1)))
           (return-from :done c)))
       (unless (fill! p) (return-from :done -1)))))
+
+;;; Consume a line directly from the decoded buffer. Only a line that
+;;; crosses a refill needs a temporary, since refill may discard its prefix.
+(defn next-line! [(ctx (ptr h/Ctx)) (p (ptr Port))] (-> u64)
+  (materialize-raw! p)
+  (let [(mut prefix) (ArrayList::new [u32] (malloc-allocator))]
+    (block :line
+      (loop
+        (let [start (.pos p)
+              chars (.chars p)
+              end (len chars)
+              (mut at) start]
+          (while (and (< at end) (!= (get chars at) 10))
+            (set! at (+ at 1)))
+          (if (< at end)
+              (do (set! (.pos p) (+ at 1))
+                  (when (= (len prefix) 0)
+                    (let [n (- at start)
+                          count (if (and (> n 0) (= (get chars (- at 1)) 13)) (- n 1) n)]
+                      (return-from :line
+                        (d/string-from-buffer! ctx (primitive/index (primitive/cast (ptr u32) (.data chars)) start) count)))))
+              (set! (.pos p) at))
+          (for i (range start at) (push! (mut prefix) (get chars i)))
+          (when (or (< at end) (not (fill! p)))
+            (let [n (len prefix)
+                  result (if (and (= n 0) (= at end))
+                             o/EOF
+                             (let [count (if (and (> n 0) (= (get prefix (- n 1)) 13)) (- n 1) n)]
+                               (d/string-from-buffer! ctx (primitive/cast (ptr u32) (.data prefix)) count)))]
+              (free! (mut prefix))
+              (return-from :line result))))))))
 
 (defn next-byte [(p (ptr Port)) (peek bool)] (-> i64)
   (block :done
@@ -166,10 +256,30 @@
 (defstruct Rest [(text (slice u8)) (start i64)])
 
 (defn rest-utf8 [(p (ptr Port))] (-> Rest)
-  (if (= (.text-at p) (.pos p))
-      (Rest :text (.text p) :start (.text-byte p))
+  (cond
+    (.text-raw p) (Rest :text (.text p) :start (.text-byte p))
+    (= (.text-at p) (.pos p)) (Rest :text (.text p) :start (.text-byte p))
+    (and (>= (.fd p) 0) (= (.pos p) 0) (= (len (.chars p)) 0) (not (.eof p)))
+      (let [chunk (primitive/alloc-stack-bytes (: 65536 u64))
+            bytes (primitive/cast (ptr u8) chunk)]
+        (loop
+          (let [n (read (.fd p) bytes 65536)]
+            (if (<= n 0)
+                (break)
+                (extend! (mut (.bytes p)) bytes n))))
+        (set! (.eof p) true)
+        (when (and (> (.fd p) 2) (not (has-flags? p PORT-OUTPUT)))
+          (libc/close (.fd p))
+          (set! (.fd p) -1))
+        (set! (.text p) (slice (.bytes p)))
+        (set! (.text-pos p) 0)
+        (set! (.text-byte p) 0)
+        (set! (.text-at p) 0)
+        (set! (.text-raw p) true)
+        (Rest :text (.text p) :start 0))
+    :else
       (do (while (fill! p) (do))
-          (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+          (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
             (for i (range (.pos p) (len (.chars p))) (d/encode! (mut sb) (cast i64 (get (.chars p) i))))
             (set! (.text p) (finish! (mut sb)))
             (set! (.text-pos p) (.pos p))
@@ -179,13 +289,15 @@
 
 ;;; The reader stopped at byte `end` of the text rest-utf8 gave: the port moved past what it read.
 (defn advance-utf8! [(p (ptr Port)) (end i64)] (-> void)
-  (let [text (.text p)
-        (mut i) (.text-byte p)
-        (mut chars) 0]
-    (while (< i end) (set! i (+ i (.size (d/decode text i)))) (set! chars (+ chars 1)))
-    (set! (.pos p) (+ (.pos p) chars))
-    (set! (.text-byte p) end)
-    (set! (.text-at p) (.pos p))))
+  (if (.text-raw p)
+      (set! (.text-byte p) end)
+      (let [text (.text p)
+            (mut i) (.text-byte p)
+            (mut chars) 0]
+        (while (< i end) (set! i (+ i (.size (d/decode text i)))) (set! chars (+ chars 1)))
+        (set! (.pos p) (+ (.pos p) chars))
+        (set! (.text-byte p) end)
+        (set! (.text-at p) (.pos p)))))
 
 ;;; ---- writing ----
 
@@ -200,11 +312,8 @@
 (defn put-char! [(p (ptr Port)) (cp i64)] (-> void)
   (if (< (.fd p) 0)
       (push! (mut (.chars p)) (cast u32 cp))
-      (do (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
-            (d/encode! (mut sb) cp)
-            (for b (finish! (mut sb)) (push! (mut (.bytes p)) b)))
-          (when (or (= cp 10) (> (len (.bytes p)) 65536)) (flush! p))))
-  (set! (.line-start p) (= cp 10)))
+      (do (d/encode-bytes! (mut (.bytes p)) cp)
+          (when (or (and (has-flags? p PORT-LINE-BUFFERED) (= cp 10)) (> (len (.bytes p)) 65536)) (flush! p)))))
 
 (defn put-utf8! [(p (ptr Port)) (text (slice u8))] (-> void)
   (if (< (.fd p) 0)
@@ -213,17 +322,46 @@
           (let [dc (d/decode text i)]
             (push! (mut (.chars p)) (cast u32 (.cp dc)))
             (set! i (+ i (.size dc))))))
-      (do (for b text (push! (mut (.bytes p)) b))
+      (do (when (> (len text) 0) (extend! (mut (.bytes p)) (data text) (len text)))
           (when (> (len (.bytes p)) 0)
-            (when (or (= (get (.bytes p) (- (len (.bytes p)) 1)) 10) (> (len (.bytes p)) 65536)) (flush! p)))))
-  (when (> (len text) 0) (set! (.line-start p) (= (get text (- (len text) 1)) 10))))
+            (when (or (and (has-flags? p PORT-LINE-BUFFERED) (= (get (.bytes p) (- (len (.bytes p)) 1)) 10)) (> (len (.bytes p)) 65536)) (flush! p))))))
+
+;;; Write a range of an existing string without dispatching each character
+;;; through the single-character port primitive.
+(defn put-codes! [(p (ptr Port)) (codes (ptr u32)) (n i64)] (-> void)
+  (when (> n 0)
+    (cond
+      (< (.fd p) 0) (do (extend! (mut (.chars p)) codes n) (do))
+      (has-flags? p PORT-LINE-BUFFERED)
+        (for i (range 0 n) (put-char! p (cast i64 (load (primitive/index codes i)))))
+      :else
+        (let [(mut at) 0]
+          (while (< at n)
+            ; At most 64 KiB of UTF-8 per chunk.
+            (let [end (if (< (- n at) 16384) n (+ at 16384))]
+              (for i (range at end)
+                (d/encode-bytes! (mut (.bytes p)) (cast i64 (load (primitive/index codes i)))))
+              (set! at end)
+              (when (> (len (.bytes p)) 65536) (flush! p))))))))
+
+(defn put-bytes! [(p (ptr Port)) (bytes (ptr u8)) (n i64)] (-> void)
+  (when (> n 0)
+    (if (< (.fd p) 0)
+        (do (extend! (mut (.bytes p)) bytes n) (do))
+        (let [(mut at) 0]
+          (while (< at n)
+            (let [left (- n at)
+                  count (if (< left 65536) left 65536)]
+              (extend! (mut (.bytes p)) (primitive/index bytes at) count)
+              (set! at (+ at count))
+              (when (> (len (.bytes p)) 65536) (flush! p))))))))
 
 (defn put-byte! [(p (ptr Port)) (b u8)] (-> void)
   (push! (mut (.bytes p)) b)
   (when (and (>= (.fd p) 0) (> (len (.bytes p)) 65536)) (flush! p)))
 
 (defn close! [(p (ptr Port))] (-> void)
-  (when (.open p)
-    (when (.output p) (flush! p))
-    (when (> (.fd p) 2) (os/close (.fd p)))
-    (set! (.open p) false)))
+  (when (has-flags? p PORT-OPEN)
+    (when (has-flags? p PORT-OUTPUT) (flush! p))
+    (when (> (.fd p) 2) (libc/close (.fd p)))
+    (set! (.flags p) (& (.flags p) (cast u8 (- 255 PORT-OPEN))))))

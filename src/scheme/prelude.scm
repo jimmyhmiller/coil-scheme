@@ -4,36 +4,73 @@
 
 ;;; ---- numbers ----
 
-(define (+ . xs) (let loop ((acc 0) (xs xs)) (if (null? xs) acc (loop (%add acc (car xs)) (cdr xs)))))
-(define (* . xs) (let loop ((acc 1) (xs xs)) (if (null? xs) acc (loop (%mul acc (car xs)) (cdr xs)))))
-(define (- x . xs)
-  (if (null? xs) (%sub 0 x) (let loop ((acc x) (xs xs)) (if (null? xs) acc (loop (%sub acc (car xs)) (cdr xs))))))
-(define (/ x . xs)
-  (if (null? xs) (%div 1 x) (let loop ((acc x) (xs xs)) (if (null? xs) acc (loop (%div acc (car xs)) (cdr xs))))))
+(define +
+  (case-lambda
+    (() 0)
+    ((a) a)
+    ((a b) (%add a b))
+    (xs (let loop ((acc 0) (xs xs)) (if (null? xs) acc (loop (%add acc (car xs)) (cdr xs)))))))
+(define *
+  (case-lambda
+    (() 1)
+    ((a) a)
+    ((a b) (%mul a b))
+    (xs (let loop ((acc 1) (xs xs)) (if (null? xs) acc (loop (%mul acc (car xs)) (cdr xs)))))))
+(define -
+  (case-lambda
+    ((a) (%sub 0 a))
+    ((a b) (%sub a b))
+    ((x . xs) (let loop ((acc x) (xs xs)) (if (null? xs) acc (loop (%sub acc (car xs)) (cdr xs)))))))
+(define /
+  (case-lambda
+    ((a) (%div 1 a))
+    ((a b) (%div a b))
+    ((x . xs) (let loop ((acc x) (xs xs)) (if (null? xs) acc (loop (%div acc (car xs)) (cdr xs)))))))
 (define (%chain cmp x xs)
   (let loop ((x x) (xs xs)) (or (null? xs) (and (cmp x (car xs)) (loop (car xs) (cdr xs))))))
-(define (= x . xs) (%chain (lambda (a b) (%eq a b)) x xs))
-(define (< x . xs) (%chain (lambda (a b) (%lt a b)) x xs))
-(define (> x . xs) (%chain (lambda (a b) (%gt a b)) x xs))
-(define (<= x . xs) (%chain (lambda (a b) (%le a b)) x xs))
-(define (>= x . xs) (%chain (lambda (a b) (%ge a b)) x xs))
+(define =
+  (case-lambda
+    ((a b) (%eq a b))
+    ((x . xs) (%chain (lambda (a b) (%eq a b)) x xs))))
+(define <
+  (case-lambda
+    ((a b) (%lt a b))
+    ((x . xs) (%chain (lambda (a b) (%lt a b)) x xs))))
+(define >
+  (case-lambda
+    ((a b) (%gt a b))
+    ((x . xs) (%chain (lambda (a b) (%gt a b)) x xs))))
+(define <=
+  (case-lambda
+    ((a b) (%le a b))
+    ((x . xs) (%chain (lambda (a b) (%le a b)) x xs))))
+(define >=
+  (case-lambda
+    ((a b) (%ge a b))
+    ((x . xs) (%chain (lambda (a b) (%ge a b)) x xs))))
 
 (define (complex? x) (number? x))
 (define (real? x) (%real? x))
-(define (exact-integer? x) (and (integer? x) (exact? x)))
 (define (exact-rational? x) (and (rational? x) (exact? x)))
 (define (finite? x) (not (or (nan? x) (infinite? x))))
-(define (abs x) (if (negative? x) (- x) x))
-(define (max x . xs)
-  (let loop ((m x) (xs xs) (any-inexact (inexact? x)))
-    (if (null? xs)
-        (if any-inexact (inexact m) m)
-        (loop (if (> (car xs) m) (car xs) m) (cdr xs) (or any-inexact (inexact? (car xs)))))))
-(define (min x . xs)
-  (let loop ((m x) (xs xs) (any-inexact (inexact? x)))
-    (if (null? xs)
-        (if any-inexact (inexact m) m)
-        (loop (if (< (car xs) m) (car xs) m) (cdr xs) (or any-inexact (inexact? (car xs)))))))
+(define max
+  (case-lambda
+    ((x) x)
+    ((a b) (let ((m (if (> b a) b a))) (if (or (inexact? a) (inexact? b)) (inexact m) m)))
+    ((x . xs)
+     (let loop ((m x) (xs xs) (any-inexact (inexact? x)))
+       (if (null? xs)
+           (if any-inexact (inexact m) m)
+           (loop (if (> (car xs) m) (car xs) m) (cdr xs) (or any-inexact (inexact? (car xs)))))))))
+(define min
+  (case-lambda
+    ((x) x)
+    ((a b) (let ((m (if (< b a) b a))) (if (or (inexact? a) (inexact? b)) (inexact m) m)))
+    ((x . xs)
+     (let loop ((m x) (xs xs) (any-inexact (inexact? x)))
+       (if (null? xs)
+           (if any-inexact (inexact m) m)
+           (loop (if (< (car xs) m) (car xs) m) (cdr xs) (or any-inexact (inexact? (car xs)))))))))
 (define (square x) (* x x))
 (define (floor-quotient a b) (floor (/ a b)))
 (define (floor-remainder a b) (modulo a b))
@@ -61,13 +98,14 @@
       (if (and (real? z) (not (negative? z)))
           (%inexact-fn 1 z)
           (make-rectangular (%inexact-fn 1 (magnitude z)) (angle z)))))
+(define (%sqrt-complex z)
+  (let ((m (magnitude z)) (a (real-part z)) (b (imag-part z)))
+    (make-rectangular (sqrt (/ (+ m a) 2))
+                      (let ((y (sqrt (/ (- m a) 2)))) (if (negative? b) (- y) y)))))
 (define (sqrt z)
   (cond ((and (real? z) (not (negative? z))) (%inexact-fn 8 z))
         ((real? z) (make-rectangular 0 (%inexact-fn 8 (- z))))
-        ;; The principal root: sqrt((|z| + a)/2) ± i sqrt((|z| - a)/2), the sign b's.
-        (else (let ((m (magnitude z)) (a (real-part z)) (b (imag-part z)))
-                (make-rectangular (sqrt (/ (+ m a) 2))
-                                  (let ((y (sqrt (/ (- m a) 2)))) (if (negative? b) (- y) y)))))))
+        (else (%sqrt-complex z))))
 (define (%cosh x) (/ (+ (exp x) (exp (- x))) 2))
 (define (%sinh x) (/ (- (exp x) (exp (- x))) 2))
 (define (sin z)
@@ -97,15 +135,21 @@
 (define (angle z)
   (if (real? z) (if (negative? z) (%inexact-fn 6 -1) 0) (%atan2 (imag-part z) (real-part z))))
 (define (expt b e)
-  (if (and (real? b) (real? e) (or (exact? e) (not (negative? b))))
+  (if (and (%real? b) (%real? e) (or (exact? e) (not (negative? b))))
       (%prim expt b e)
       (if (and (exact? e) (integer? e))
           (%prim expt b e)
           (if (and (number? b) (zero? b)) (if (zero? e) 1 0) (exp (* e (log b)))))))
 (define (exact->inexact x) (inexact x))
 (define (inexact->exact x) (exact x))
-(define (number->string x . radix) (%number->string x (if (null? radix) 10 (car radix))))
-(define (string->number s . radix) (%string->number s (if (null? radix) 10 (car radix))))
+(define number->string
+  (case-lambda
+    ((x) (%number->string x 10))
+    ((x radix) (%number->string x radix))))
+(define string->number
+  (case-lambda
+    ((s) (%string->number s 10))
+    ((s radix) (%string->number s radix))))
 (define (rationalize x y)
   ;; The simplest rational within y of x, by Stern-Brocot.
   (define (simplest lo hi)
@@ -136,40 +180,69 @@
           ((not (pair? (cdr fast))) #f)
           (else (let ((slow (cdr slow)) (fast (cddr fast)))
                   (if (eq? slow fast) #f (loop slow fast)))))))
-(define (make-list n . fill)
-  (let ((x (if (null? fill) #f (car fill))))
-    (let loop ((n n) (acc '())) (if (<= n 0) acc (loop (- n 1) (cons x acc))))))
-(define (length l)
-  (let loop ((l l) (n 0)) (if (pair? l) (loop (cdr l) (+ n 1)) n)))
-(define (%append2 a b) (if (null? a) b (cons (car a) (%append2 (cdr a) b))))
-(define (append . ls)
-  (cond ((null? ls) '())
-        ((null? (cdr ls)) (car ls))
-        (else (%append2 (car ls) (apply append (cdr ls))))))
-(define (reverse l) (let loop ((l l) (acc '())) (if (null? l) acc (loop (cdr l) (cons (car l) acc)))))
+(define make-list
+  (case-lambda
+    ((n) (let loop ((n n) (acc '())) (if (<= n 0) acc (loop (- n 1) (cons #f acc)))))
+    ((n x) (let loop ((n n) (acc '())) (if (<= n 0) acc (loop (- n 1) (cons x acc)))))))
+(define (%append2 a b)
+  (if (null? a)
+      b
+      (let ((head (cons (car a) '())))
+        (let loop ((p (cdr a)) (tail head))
+          (if (null? p)
+              (begin (set-cdr! tail b) head)
+              (let ((next (cons (car p) '())))
+                (set-cdr! tail next)
+                (loop (cdr p) next)))))))
+(define append
+  (case-lambda
+    (() '())
+    ((a) a)
+    ((a b) (if (null? a) b (%append2 a b)))
+    ((a b c) (let ((bc (if (null? b) c (%append2 b c))))
+               (if (null? a) bc (%append2 a bc))))
+    ((a b c d) (let* ((cd (if (null? c) d (%append2 c d)))
+                      (bcd (if (null? b) cd (%append2 b cd))))
+                 (if (null? a) bcd (%append2 a bcd))))
+    ((a b . ls) (%append2 a (apply append b ls)))))
+(define (%reverse l acc) (if (null? l) acc (%reverse (cdr l) (cons (car l) acc))))
+(define (reverse l) (%reverse l '()))
 (define (list-tail l k) (if (= k 0) l (list-tail (cdr l) (- k 1))))
 (define (list-ref l k) (car (list-tail l k)))
 (define (list-set! l k v) (set-car! (list-tail l k) v))
-(define (list-copy l) (if (pair? l) (cons (car l) (list-copy (cdr l))) l))
-(define (memq x l) (let loop ((l l)) (cond ((null? l) #f) ((eq? x (car l)) l) (else (loop (cdr l))))))
-(define (memv x l) (let loop ((l l)) (cond ((null? l) #f) ((eqv? x (car l)) l) (else (loop (cdr l))))))
-(define (member x l . compare)
-  (let ((same? (if (null? compare) equal? (car compare))))
-    (let loop ((l l)) (cond ((null? l) #f) ((same? x (car l)) l) (else (loop (cdr l)))))))
-(define (assq x l) (let loop ((l l)) (cond ((null? l) #f) ((eq? x (caar l)) (car l)) (else (loop (cdr l))))))
-(define (assv x l) (let loop ((l l)) (cond ((null? l) #f) ((eqv? x (caar l)) (car l)) (else (loop (cdr l))))))
-(define (assoc x l . compare)
-  (let ((same? (if (null? compare) equal? (car compare))))
-    (let loop ((l l)) (cond ((null? l) #f) ((same? x (caar l)) (car l)) (else (loop (cdr l)))))))
+(define (list-copy l)
+  (if (pair? l)
+      (let ((head (cons (car l) '())))
+        (let loop ((p (cdr l)) (tail head))
+          (if (pair? p)
+              (let ((next (cons (car p) '())))
+                (set-cdr! tail next)
+                (loop (cdr p) next))
+              (begin (set-cdr! tail p) head))))
+      l))
+(define (memq x l) (%memq x l))
+(define (memv x l) (if (null? l) #f (if (eqv? x (car l)) l (memv x (cdr l)))))
+(define (%member2 x l) (if (null? l) #f (if (equal? x (car l)) l (%member2 x (cdr l)))))
+(define (%member3 x l same?) (if (null? l) #f (if (same? x (car l)) l (%member3 x (cdr l) same?))))
+(define member
+  (case-lambda
+    ((x l) (%member2 x l))
+    ((x l same?) (%member3 x l same?))))
+(define (assq x l) (%assq x l))
+(define (assv x l) (if (null? l) #f (if (eqv? x (caar l)) (car l) (assv x (cdr l)))))
+(define (%assoc2 x l) (if (null? l) #f (if (equal? x (caar l)) (car l) (%assoc2 x (cdr l)))))
+(define (%assoc3 x l same?) (if (null? l) #f (if (same? x (caar l)) (car l) (%assoc3 x (cdr l) same?))))
+(define assoc
+  (case-lambda
+    ((x l) (%assoc2 x l))
+    ((x l same?) (%assoc3 x l same?))))
 
 (define (caaar x) (car (car (car x))))
 (define (caadr x) (car (car (cdr x))))
 (define (cadar x) (car (cdr (car x))))
-(define (caddr x) (car (cdr (cdr x))))
 (define (cdaar x) (cdr (car (car x))))
 (define (cdadr x) (cdr (car (cdr x))))
 (define (cddar x) (cdr (cdr (car x))))
-(define (cdddr x) (cdr (cdr (cdr x))))
 (define (caaaar x) (car (car (car (car x)))))
 (define (caaadr x) (car (car (car (cdr x)))))
 (define (caadar x) (car (car (cdr (car x)))))
@@ -189,24 +262,59 @@
 
 ;;; ---- control ----
 
-(define (map f l . ls)
-  (if (null? ls)
-      (let loop ((l l)) (if (pair? l) (let ((x (f (car l)))) (cons x (loop (cdr l)))) '()))
-      (let loop ((ls (cons l ls)))
-        (if (%all-pairs? ls)
-            (let ((x (apply f (%cars ls)))) (cons x (loop (%cdrs ls))))
-            '()))))
+(define (%map1 f l)
+  (if (pair? l)
+      (let ((x1 (f (car l))) (r1 (cdr l)))
+        (if (pair? r1)
+            (let ((x2 (f (car r1))) (r2 (cdr r1)))
+              (if (pair? r2)
+                  (let ((x3 (f (car r2))) (r3 (cdr r2)))
+                    (if (pair? r3)
+                        (let ((x4 (f (car r3))) (r4 (cdr r3)))
+                          (cons x1 (cons x2 (cons x3 (cons x4 (if (pair? r4) (%map1 f r4) '()))))))
+                        (cons x1 (cons x2 (cons x3 '())))))
+                  (cons x1 (cons x2 '()))))
+            (cons x1 '())))
+      '()))
+(define (%map2 f l1 l2)
+  (if (and (pair? l1) (pair? l2)) (let ((x (f (car l1) (car l2)))) (cons x (%map2 f (cdr l1) (cdr l2)))) '()))
+(define map
+  (case-lambda
+    ((f l) (%map1 f l))
+    ((f l1 l2) (%map2 f l1 l2))
+    ((f l . ls)
+     (let loop ((ls (cons l ls)))
+       (if (%all-pairs? ls)
+           (let ((x (apply f (%cars ls)))) (cons x (loop (%cdrs ls))))
+           '())))))
 (define (%all-pairs? ls) (or (null? ls) (and (pair? (car ls)) (%all-pairs? (cdr ls)))))
 (define (%cars ls) (if (null? ls) '() (cons (caar ls) (%cars (cdr ls)))))
 (define (%cdrs ls) (if (null? ls) '() (cons (cdar ls) (%cdrs (cdr ls)))))
-(define (for-each f l . ls)
-  (if (null? ls)
-      (let loop ((l l)) (if (pair? l) (begin (f (car l)) (loop (cdr l)))))
-      (let loop ((ls (cons l ls)))
-        (if (%all-pairs? ls) (begin (apply f (%cars ls)) (loop (%cdrs ls)))))))
+(define for-each
+  (case-lambda
+    ((f l) (let loop ((l l)) (if (pair? l) (begin (f (car l)) (loop (cdr l))))))
+    ((f l1 l2) (let loop ((l1 l1) (l2 l2))
+                 (if (and (pair? l1) (pair? l2)) (begin (f (car l1) (car l2)) (loop (cdr l1) (cdr l2))))))
+    ((f l . ls)
+     (let loop ((ls (cons l ls)))
+       (if (%all-pairs? ls) (begin (apply f (%cars ls)) (loop (%cdrs ls))))))))
 
-(define (values . xs) (%values-list xs))
-(define (call-with-values producer consumer) (apply consumer (%values->list (producer))))
+(define values
+  (case-lambda
+    ((x) x)
+    ((a b) (%values2 a b))
+    (xs (%values-list xs))))
+(define (%values-mismatch v n)
+  (error "let-values: wrong number of values" n (if (%values? v) (%values->list v) (list v))))
+(define (call-with-values producer consumer)
+  (let ((v (producer)))
+    (if (%values? v)
+        (let ((n (%values-length v)))
+          (cond ((= n 2) (consumer (%values-ref v 0) (%values-ref v 1)))
+                ((= n 0) (consumer))
+                ((= n 3) (consumer (%values-ref v 0) (%values-ref v 1) (%values-ref v 2)))
+                (else (apply consumer (%values->list v)))))
+        (consumer v))))
 
 ;;; dynamic-wind: the winders in force, innermost first, each (before . after).
 (define %winders '())
@@ -231,18 +339,7 @@
       (let rewind ((ws to))
         (if (not (eq? ws base))
             (begin (rewind (cdr ws)) ((caar ws)) (set! %winders ws)))))))
-(define (call-with-current-continuation f)
-  (%call/cc
-   (lambda (k)
-     (let ((saved %winders))
-       ; One value, the usual case, without making a list of the values.
-       (f (case-lambda
-            ((result)
-             (if (not (eq? %winders saved)) (%wind-to saved))
-             (k result))
-            (results
-             (if (not (eq? %winders saved)) (%wind-to saved))
-             (apply k results))))))))
+(define call-with-current-continuation %call/cc)
 (define call/cc call-with-current-continuation)
 
 ;;; ---- exceptions ----
@@ -322,7 +419,9 @@
 (define (make-parameter value . converter)
   (let* ((convert (if (null? converter) (lambda (x) x) (car converter)))
          (record (%make-parameter-record (convert value) convert))
-         (p (lambda () (%parameter-value record))))
+         (p (case-lambda
+              (() (%parameter-value record))
+              ((v) (%set-parameter-value! record (convert v))))))
     (set! %parameters (cons (cons p record) %parameters))
     p))
 (define (%parameter-record p)
@@ -375,11 +474,11 @@
 ;;; ---- characters ----
 
 (define (%char-chain cmp x xs) (%chain cmp x xs))
-(define (char=? a . xs) (%char-chain (lambda (a b) (%char-eq a b)) a xs))
-(define (char<? a . xs) (%char-chain (lambda (a b) (%char-lt a b)) a xs))
-(define (char>? a . xs) (%char-chain (lambda (a b) (%char-lt b a)) a xs))
-(define (char<=? a . xs) (%char-chain (lambda (a b) (not (%char-lt b a))) a xs))
-(define (char>=? a . xs) (%char-chain (lambda (a b) (not (%char-lt a b))) a xs))
+(define char=? (case-lambda ((a b) (%char-eq a b)) ((a . xs) (%char-chain (lambda (a b) (%char-eq a b)) a xs))))
+(define char<? (case-lambda ((a b) (%char-lt a b)) ((a . xs) (%char-chain (lambda (a b) (%char-lt a b)) a xs))))
+(define char>? (case-lambda ((a b) (%char-gt a b)) ((a . xs) (%char-chain (lambda (a b) (%char-gt a b)) a xs))))
+(define char<=? (case-lambda ((a b) (%char-le a b)) ((a . xs) (%char-chain (lambda (a b) (%char-le a b)) a xs))))
+(define char>=? (case-lambda ((a b) (%char-ge a b)) ((a . xs) (%char-chain (lambda (a b) (%char-ge a b)) a xs))))
 (define (char-alphabetic? c) (%char-class c 0))
 (define (char-numeric? c) (%char-class c 1))
 (define (char-whitespace? c) (%char-class c 2))
@@ -396,9 +495,16 @@
 
 ;;; ---- strings ----
 
-(define (make-string n . fill) (%make-string-of n (if (null? fill) #\space (car fill))))
-(define (%make-string-of n c) (%prim make-string n c))
-(define (string . chars) (list->string chars))
+(define make-string
+  (case-lambda
+    ((n) (%prim make-string n #\space))
+    ((n c) (%prim make-string n c))))
+(define string
+  (case-lambda
+    (() (make-string 0))
+    ((c) (let ((s (make-string 1))) (string-set! s 0 c) s))
+    ((c1 c2) (let ((s (make-string 2))) (string-set! s 0 c1) (string-set! s 1 c2) s))
+    (chars (list->string chars))))
 (define (list->string l)
   (let ((s (make-string (length l) #\space)))
     (let loop ((l l) (i 0)) (if (null? l) s (begin (string-set! s i (car l)) (loop (cdr l) (+ i 1)))))))
@@ -414,7 +520,13 @@
 (define (substring s start end) (%substring s start end))
 (define (string-copy s . range)
   (let ((r (%range "string-copy" (string-length s) range))) (%substring s (car r) (cdr r))))
-(define (string-append . ss) (%string-append-list ss))
+(define string-append
+  (case-lambda
+    (() (make-string 0))
+    ((a) (%string-append2 a ""))
+    ((a b) (%string-append2 a b))
+    ((a b c) (%string-append3 a b c))
+    (ss (%string-append-list ss))))
 (define (string-copy! to at from . range)
   (let* ((r (%range "string-copy!" (string-length from) range))
          (start (car r)) (end (cdr r)))
@@ -426,11 +538,26 @@
     (let loop ((i (car r))) (if (< i (cdr r)) (begin (string-set! s i c) (loop (+ i 1)))))))
 (define (%string-chain cmp fold a xs)
   (%chain (lambda (x y) (cmp (%string-compare x y fold))) a xs))
-(define (string=? a . xs) (%string-chain (lambda (c) (= c 0)) #f a xs))
-(define (string<? a . xs) (%string-chain (lambda (c) (< c 0)) #f a xs))
-(define (string>? a . xs) (%string-chain (lambda (c) (> c 0)) #f a xs))
-(define (string<=? a . xs) (%string-chain (lambda (c) (<= c 0)) #f a xs))
-(define (string>=? a . xs) (%string-chain (lambda (c) (>= c 0)) #f a xs))
+(define string=?
+  (case-lambda
+    ((a b) (= (%string-compare a b #f) 0))
+    ((a . xs) (%string-chain (lambda (c) (= c 0)) #f a xs))))
+(define string<?
+  (case-lambda
+    ((a b) (< (%string-compare a b #f) 0))
+    ((a . xs) (%string-chain (lambda (c) (< c 0)) #f a xs))))
+(define string>?
+  (case-lambda
+    ((a b) (> (%string-compare a b #f) 0))
+    ((a . xs) (%string-chain (lambda (c) (> c 0)) #f a xs))))
+(define string<=?
+  (case-lambda
+    ((a b) (<= (%string-compare a b #f) 0))
+    ((a . xs) (%string-chain (lambda (c) (<= c 0)) #f a xs))))
+(define string>=?
+  (case-lambda
+    ((a b) (>= (%string-compare a b #f) 0))
+    ((a . xs) (%string-chain (lambda (c) (>= c 0)) #f a xs))))
 (define (string-ci=? a . xs) (%string-chain (lambda (c) (= c 0)) #t a xs))
 (define (string-ci<? a . xs) (%string-chain (lambda (c) (< c 0)) #t a xs))
 (define (string-ci>? a . xs) (%string-chain (lambda (c) (> c 0)) #t a xs))
@@ -448,35 +575,60 @@
 
 ;;; ---- vectors ----
 
-(define (make-vector n . fill) (%make-vector-of n (if (null? fill) #f (car fill))))
-(define (%make-vector-of n x) (%prim make-vector n x))
-(define (vector . xs) (list->vector xs))
-(define (list->vector l)
-  (let ((v (make-vector (length l) #f)))
-    (let loop ((l l) (i 0)) (if (null? l) v (begin (vector-set! v i (car l)) (loop (cdr l) (+ i 1)))))))
+(define make-vector
+  (case-lambda ((n) (%prim %make-vector n))
+               ((n x) (%prim make-vector n x))
+               ((n x . ignored) (%prim make-vector n x))))
+(define (list->vector l) (%list->vector l))
+
 (define (vector->list v . range)
   (let ((r (%range "vector->list" (vector-length v) range)))
     (let loop ((i (- (cdr r) 1)) (acc '())) (if (< i (car r)) acc (loop (- i 1) (cons (vector-ref v i) acc))))))
 (define (vector-fill! v x . range)
   (let ((r (%range "vector-fill!" (vector-length v) range)))
     (let loop ((i (car r))) (if (< i (cdr r)) (begin (vector-set! v i x) (loop (+ i 1)))))))
-(define (vector-copy v . range)
-  (let* ((r (%range "vector-copy" (vector-length v) range))
-         (out (make-vector (- (cdr r) (car r)) #f)))
-    (let loop ((i (car r)) (j 0)) (if (< i (cdr r)) (begin (vector-set! out j (vector-ref v i)) (loop (+ i 1) (+ j 1))) out))))
-(define (vector-copy! to at from . range)
-  (let* ((r (%range "vector-copy!" (vector-length from) range))
-         (start (car r)) (end (cdr r)))
-    (if (< at start)
-        (let loop ((i start) (j at)) (if (< i end) (begin (vector-set! to j (vector-ref from i)) (loop (+ i 1) (+ j 1)))))
-        (let loop ((i (- end 1)) (j (+ at (- end start 1)))) (if (>= i start) (begin (vector-set! to j (vector-ref from i)) (loop (- i 1) (- j 1))))))))
-(define (vector-append . vs) (list->vector (apply append (map vector->list vs))))
-(define (vector-map f v . vs) (list->vector (apply map f (vector->list v) (map vector->list vs))))
-(define (vector-for-each f v . vs) (apply for-each f (vector->list v) (map vector->list vs)))
+(define vector-copy
+  (case-lambda
+    ((v) (%vector-copy v 0 #f))
+    ((v start) (%vector-copy v start #f))
+    ((v start end) (%vector-copy v start end))))
+(define vector-copy!
+  (case-lambda
+    ((to at from) (%vector-copy! to at from 0 #f))
+    ((to at from start) (%vector-copy! to at from start #f))
+    ((to at from start end) (%vector-copy! to at from start end))))
+(define vector-append
+  (case-lambda
+    (() (vector))
+    ((a) (%vector-copy a 0 #f))
+    ((a b) (%vector-append2 a b))
+    (vs
+     (let ((r (make-vector (let count ((vs vs) (n 0))
+                             (if (null? vs) n (count (cdr vs) (+ n (vector-length (car vs)))))))))
+       (let fill ((vs vs) (at 0))
+         (if (null? vs)
+             r
+             (begin (%vector-copy! r at (car vs) 0 #f)
+                    (fill (cdr vs) (+ at (vector-length (car vs)))))))))))
+(define vector-map
+  (case-lambda
+    ((f v)
+     (let* ((n (vector-length v)) (out (make-vector n #f)))
+       (do ((i 0 (+ i 1))) ((= i n) out) (vector-set! out i (f (vector-ref v i))))))
+    ((f v . vs) (list->vector (apply map f (vector->list v) (map vector->list vs))))))
+(define vector-for-each
+  (case-lambda
+    ((f v)
+     (let ((n (vector-length v)))
+       (do ((i 0 (+ i 1))) ((= i n)) (f (vector-ref v i)))))
+    ((f v . vs) (apply for-each f (vector->list v) (map vector->list vs)))))
 
 ;;; ---- bytevectors ----
 
-(define (make-bytevector n . fill) (%make-bytevector n (if (null? fill) 0 (car fill))))
+(define make-bytevector
+  (case-lambda
+    ((n) (%make-bytevector n 0))
+    ((n fill) (%make-bytevector n fill))))
 (define (bytevector . bytes)
   (let ((b (make-bytevector (length bytes) 0)))
     (let loop ((l bytes) (i 0)) (if (null? l) b (begin (bytevector-u8-set! b i (car l)) (loop (cdr l) (+ i 1)))))))
@@ -496,10 +648,16 @@
     (let loop ((bs bs) (at 0))
       (if (null? bs) out
           (begin (bytevector-copy! out at (car bs)) (loop (cdr bs) (+ at (bytevector-length (car bs)))))))))
-(define (utf8->string b . range)
-  (let ((r (%range "utf8->string" (bytevector-length b) range))) (%utf8->string b (car r) (cdr r))))
-(define (string->utf8 s . range)
-  (let ((r (%range "string->utf8" (string-length s) range))) (%string->utf8 s (car r) (cdr r))))
+(define utf8->string
+  (case-lambda
+    ((b) (%utf8->string b 0 (bytevector-length b)))
+    ((b start) (let ((r (%range "utf8->string" (bytevector-length b) (list start)))) (%utf8->string b (car r) (cdr r))))
+    ((b start end) (let ((r (%range "utf8->string" (bytevector-length b) (list start end)))) (%utf8->string b (car r) (cdr r))))))
+(define string->utf8
+  (case-lambda
+    ((s) (%string->utf8 s 0 (string-length s)))
+    ((s start) (let ((r (%range "string->utf8" (string-length s) (list start)))) (%string->utf8 s (car r) (cdr r))))
+    ((s start end) (let ((r (%range "string->utf8" (string-length s) (list start end)))) (%string->utf8 s (car r) (cdr r))))))
 
 ;;; ---- ports ----
 
@@ -538,13 +696,29 @@
     (call-with-values (lambda () (parameterize ((current-output-port port)) (thunk)))
       (lambda results (close-port port) (apply values results)))))
 
-(define (read-char . port) (%read-char (%in port) #f))
-(define (peek-char . port) (%read-char (%in port) #t))
+(define read-char
+  (case-lambda
+    (() (%read-char (current-input-port) #f))
+    ((port) (%read-char port #f))
+    ((port . rest) (%read-char port #f))))
+(define peek-char
+  (case-lambda
+    (() (%read-char (current-input-port) #t))
+    ((port) (%read-char port #t))
+    ((port . rest) (%read-char port #t))))
 (define (read-line . port) (%read-line (%in port)))
 (define (read-string k . port) (%read-string k (%in port)))
 (define (char-ready? . port) (%char-ready? (%in port)))
-(define (read-u8 . port) (%read-u8 (%in port) #f))
-(define (peek-u8 . port) (%read-u8 (%in port) #t))
+(define read-u8
+  (case-lambda
+    (() (%read-u8 (current-input-port) #f))
+    ((port) (%read-u8 port #f))
+    ((port . rest) (%read-u8 port #f))))
+(define peek-u8
+  (case-lambda
+    (() (%read-u8 (current-input-port) #t))
+    ((port) (%read-u8 port #t))
+    ((port . rest) (%read-u8 port #t))))
 (define (u8-ready? . port) (%char-ready? (%in port)))
 (define (read-bytevector k . port) (%read-bytevector k (%in port)))
 (define (read-bytevector! bv . rest)
@@ -554,14 +728,25 @@
     (if (eof-object? got)
         got
         (begin (bytevector-copy! bv (car range) got) (bytevector-length got)))))
-(define (read . port) (%read (%in port)))
+(define read
+  (case-lambda
+    (() (%read (current-input-port)))
+    ((port) (%read port))))
 
-(define (write-char c . port) (%write-char c (%out port)))
+(define write-char
+  (case-lambda
+    ((c) (%write-char c (current-output-port)))
+    ((c port) (%write-char c port))
+    ((c port . rest) (%write-char c port))))
 (define (write-string s . rest)
   (let ((port (%out rest))
         (range (%range "write-string" (string-length s) (if (pair? rest) (cdr rest) '()))))
     (%write-string s port (car range) (cdr range))))
-(define (write-u8 b . port) (%write-u8 b (%out port)))
+(define write-u8
+  (case-lambda
+    ((b) (%write-u8 b (current-output-port)))
+    ((b port) (%write-u8 b port))
+    ((b port . rest) (%write-u8 b port))))
 (define (write-bytevector bv . rest)
   (let ((port (%out rest))
         (range (%range "write-bytevector" (bytevector-length bv) (if (pair? rest) (cdr rest) '()))))

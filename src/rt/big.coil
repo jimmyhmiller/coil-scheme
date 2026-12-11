@@ -5,8 +5,15 @@
 (module scheme.big)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.primitive" :as primitive)
+(import "coil.math" :as math)
+(import "coil.cc" :as cc)
+
+(extern malloc :cc (cc/C) [u64] (-> (ptr i8)))
+(extern free :cc (cc/C) [(ptr i8)] (-> void))
+(extern memcpy :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+(extern memset :cc (cc/C) [(ptr i8) i32 u64] (-> (ptr i8)))
 
 (defstruct Big [(neg bool) (mag (ArrayList u64))])
 
@@ -121,8 +128,9 @@
     (let [(mut i) (- (len a) 1)]
       (while (>= i 0)
         (let [cur (| (<< r 64) (cast u128 (get a i)))]
-          (set! (mut q) i (cast u64 (/ cur (cast u128 d))))
-          (set! r (% cur (cast u128 d))))
+          (let [quot (/ cur (cast u128 d))]
+            (set! (mut q) i (cast u64 quot))
+            (set! r (- cur (* quot (cast u128 d))))))
         (set! i (- i 1))))
     (trim! (mut q))
     (store! rem (cast u64 r))
@@ -170,7 +178,7 @@
         q)
     :else
       (let [s (cast i64 (primitive/clz (get b (- (len b) 1))))
-            v (shift-left b s)
+            (mut v) (shift-left b s)
             (mut u) (shift-left a s)
             n (len v)]
         (while (< (len u) (+ (len a) 1)) (push! (mut u) 0))
@@ -185,7 +193,7 @@
             (while (>= j 0)
               (let [num (| (<< (cast u128 (get u (+ j n))) 64) (cast u128 (get u (+ j (- n 1)))))
                     (mut qhat) (/ num vtop)
-                    (mut rhat) (% num vtop)]
+                    (mut rhat) (- num (* qhat vtop))]
                 (while (and (< rhat base)
                             (or (>= qhat base)
                                 (> (* qhat vnext) (| (<< rhat 64) (cast u128 (get u (+ j (- n 2))))))))
@@ -215,7 +223,11 @@
               (set! j (- j 1))))
           (trim! (mut q))
           (trim! (mut u))
-          (for x (shift-right u s) (push! (mut rem) x))
+          (let [(mut remainder) (shift-right u s)]
+            (for x remainder (push! (mut rem) x))
+            (free! (mut remainder)))
+          (free! (mut u))
+          (free! (mut v))
           q))))
 
 ;;; ---- signed ----
@@ -246,6 +258,7 @@
   (let [(mut r) (mag-new)
         q (mag-divmod (.mag a) (.mag b) (mut r))]
     (set! (.neg rem) (and (.neg a) (> (len r) 0)))
+    (free! (mut (.mag rem)))
     (set! (.mag rem) r)
     (Big :neg (and (!= (.neg a) (.neg b)) (> (len q) 0)) :mag q)))
 
@@ -277,7 +290,7 @@
             (push! (mut digits) (if (< r 10) (+ #\0 (cast u8 r)) (+ #\a (cast u8 (- r 10)))))
             (free! (mut m))
             (set! m q)))
-        (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+        (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
           (when (.neg a) (push! (mut sb) #\-))
           (let [(mut i) (- (len digits) 1)]
             (while (>= i 0) (push! (mut sb) (get digits i)) (set! i (- i 1))))
@@ -368,3 +381,509 @@
     (if (>= (.e d) 0)
         (Big :neg (.neg (.m d)) :mag (shift-left (.mag (.m d)) (.e d)))
         (Big :neg (.neg (.m d)) :mag (shift-right (.mag (.m d)) (- 0 (.e d)))))))
+
+;;; ---- raw limb kernel (zero-malloc for normal sizes, Karatsuba + fast sqr + raw Knuth D) ----
+
+(defn alloc-u64 [(n i64)] (-> (ptr u64))
+  (primitive/cast (ptr u64) (malloc (cast u64 (* (if (< n 1) 1 n) 8)))))
+
+(defn free-u64! [(p (ptr u64))] (-> void)
+  (free (primitive/cast (ptr i8) p)))
+
+(defn zero-limbs! [(p (ptr u64)) (n i64)] (-> void)
+  (when (> n 0) (memset (primitive/cast (ptr i8) p) (: 0 i32) (cast u64 (* n 8))) (do)))
+
+(defn copy-limbs! [(dst (ptr u64)) (src (ptr u64)) (n i64)] (-> void)
+  (when (> n 0) (memcpy (primitive/cast (ptr i8) dst) (primitive/cast (ptr i8) src) (cast u64 (* n 8))) (do)))
+
+(defn limbs-trim [(p (ptr u64)) (n i64)] (-> i64)
+  (let [(mut k) n]
+    (while (and (> k 0) (= (load (index p (- k 1))) 0)) (set! k (- k 1)))
+    k))
+
+(defn limbs-cmp [(a (ptr u64)) (na i64) (b (ptr u64)) (nb i64)] (-> i64)
+  (cond (< na nb) -1
+        (> na nb) 1
+        :else (block :done
+                (let [(mut i) (- na 1)]
+                  (while (>= i 0)
+                    (let [x (load (index a i)) y (load (index b i))]
+                      (when (< x y) (return-from :done -1))
+                      (when (> x y) (return-from :done 1)))
+                    (set! i (- i 1))))
+                0)))
+
+(defn limbs-bit-length [(a (ptr u64)) (na i64)] (-> i64)
+  (if (= na 0) 0
+      (+ (* 64 (- na 1)) (- 64 (cast i64 (primitive/clz (load (index a (- na 1)))))))))
+
+(defn limbs-add! [(dst (ptr u64)) (a0 (ptr u64)) (na0 i64) (b0 (ptr u64)) (nb0 i64)] (-> i64)
+  (let [swap (< na0 nb0)
+        a (if swap b0 a0)
+        na (if swap nb0 na0)
+        b (if swap a0 b0)
+        nb (if swap na0 nb0)
+        (mut carry) (: 0 u64)]
+    (for i (range 0 nb)
+      (let [x (load (index a i))
+            y (load (index b i))
+            s1 (primitive/iadd x y)
+            c1 (if (< s1 x) (: 1 u64) 0)
+            s2 (primitive/iadd s1 carry)
+            c2 (if (< s2 s1) (: 1 u64) 0)]
+        (store! (index dst i) s2)
+        (set! carry (| c1 c2))))
+    (for i (range nb na)
+      (let [x (load (index a i))
+            s (primitive/iadd x carry)]
+        (store! (index dst i) s)
+        (set! carry (if (< s x) (: 1 u64) 0))))
+    (if (!= carry 0)
+        (do (store! (index dst na) carry) (+ na 1))
+        na)))
+
+;;; dst = a - b (assumes a >= b). Works in place if dst == a.
+(defn limbs-sub! [(dst (ptr u64)) (a (ptr u64)) (na i64) (b (ptr u64)) (nb i64)] (-> i64)
+  (let [(mut borrow) (: 0 u64)]
+    (for i (range 0 nb)
+      (let [x (load (index a i))
+            y (load (index b i))
+            d1 (primitive/isub x y)
+            b1 (if (< x y) (: 1 u64) 0)
+            d2 (primitive/isub d1 borrow)
+            b2 (if (< d1 borrow) (: 1 u64) 0)]
+        (store! (index dst i) d2)
+        (set! borrow (| b1 b2))))
+    (for i (range nb na)
+      (let [x (load (index a i))
+            d (primitive/isub x borrow)]
+        (store! (index dst i) d)
+        (set! borrow (if (< x borrow) (: 1 u64) 0))))
+    (limbs-trim dst na)))
+
+(defn limbs-shl! [(dst (ptr u64)) (a (ptr u64)) (na i64) (bits i64)] (-> i64)
+  (if (= na 0)
+      0
+      (let [words (/ bits 64)
+            s (% bits 64)]
+        (zero-limbs! dst words)
+        (if (= s 0)
+            (do (copy-limbs! (index dst words) a na) (+ words na))
+            (let [(mut carry) (: 0 u64)
+                  us (cast u64 s)
+                  rs (cast u64 (- 64 s))]
+              (for i (range 0 na)
+                (let [x (load (index a i))]
+                  (store! (index dst (+ words i)) (| (<< x us) carry))
+                  (set! carry (>> x rs))))
+              (if (!= carry 0)
+                  (do (store! (index dst (+ words na)) carry) (+ (+ words na) 1))
+                  (+ words na)))))))
+
+(defn limbs-shr! [(dst (ptr u64)) (a (ptr u64)) (na i64) (bits i64)] (-> i64)
+  (let [words (/ bits 64)
+        s (% bits 64)]
+    (if (>= words na)
+        0
+        (let [out (- na words)]
+          (if (= s 0)
+              (do (copy-limbs! dst (index a words) out) out)
+              (let [us (cast u64 s)
+                    ls (cast u64 (- 64 s))]
+                (for i (range 0 (- out 1))
+                  (store! (index dst i)
+                          (| (>> (load (index a (+ words i))) us)
+                             (<< (load (index a (+ (+ words i) 1))) ls))))
+                (store! (index dst (- out 1)) (>> (load (index a (- na 1))) us))
+                (limbs-trim dst out)))))))
+
+(defn limbs-mul-limb! [(dst (ptr u64)) (a (ptr u64)) (na i64) (k u64)] (-> i64)
+  (cond
+    (or (= na 0) (= k 0)) 0
+    (= k 1) (do (copy-limbs! dst a na) na)
+    (= (& k (- k 1)) 0) (limbs-shl! dst a na (cast i64 (primitive/ctz k)))
+    :else
+      (let [(mut carry) (: 0 u128)
+            kk (cast u128 k)]
+        (for i (range 0 na)
+          (let [t (+ (* (cast u128 (load (index a i))) kk) carry)]
+            (store! (index dst i) (cast u64 (& t LIMB-MASK)))
+            (set! carry (>> t 64))))
+        (if (!= carry 0)
+            (do (store! (index dst na) (cast u64 carry)) (+ na 1))
+            na))))
+
+;;; dst = a * a (fast upper-triangle squaring). dst must have room for 2*na limbs and not alias a.
+(defn limbs-sqr-base! [(dst (ptr u64)) (a (ptr u64)) (na i64)] (-> i64)
+  (if (= na 0)
+      0
+      (let [out (* 2 na)]
+        (zero-limbs! dst out)
+        (for i (range 0 (- na 1))
+          (let [ai (cast u128 (load (index a i)))
+                (mut carry) (: 0 u128)]
+            (for j (range (+ i 1) na)
+              (let [t (+ (+ (* ai (cast u128 (load (index a j)))) (cast u128 (load (index dst (+ i j))))) carry)]
+                (store! (index dst (+ i j)) (cast u64 (& t LIMB-MASK)))
+                (set! carry (>> t 64))))
+            (store! (index dst (+ i na)) (cast u64 carry))))
+        ; Double off-diagonal terms.
+        (let [(mut c) (: 0 u64)]
+          (for k (range 1 out)
+            (let [x (load (index dst k))]
+              (store! (index dst k) (| (<< x 1) c))
+              (set! c (>> x 63)))))
+        ; Add diagonal squares a[i]^2.
+        (let [(mut carry) (: 0 u128)]
+          (for i (range 0 na)
+            (let [ai (cast u128 (load (index a i)))
+                  sq (* ai ai)
+                  t0 (+ (+ (cast u128 (load (index dst (* 2 i)))) (& sq LIMB-MASK)) carry)
+                  c0 (>> t0 64)
+                  t1 (+ (+ (cast u128 (load (index dst (+ (* 2 i) 1)))) (>> sq 64)) c0)]
+              (store! (index dst (* 2 i)) (cast u64 (& t0 LIMB-MASK)))
+              (store! (index dst (+ (* 2 i) 1)) (cast u64 (& t1 LIMB-MASK)))
+              (set! carry (>> t1 64)))))
+        (limbs-trim dst out))))
+
+(defn limbs-mul-base! [(dst (ptr u64)) (a (ptr u64)) (na i64) (b (ptr u64)) (nb i64)] (-> i64)
+  (cond
+    (or (= na 0) (= nb 0)) 0
+    (and (= (primitive/cast u64 a) (primitive/cast u64 b)) (= na nb)) (limbs-sqr-base! dst a na)
+    (= nb 1) (limbs-mul-limb! dst a na (load b))
+    (= na 1) (limbs-mul-limb! dst b nb (load a))
+    :else
+      (do (zero-limbs! dst (+ na nb))
+          (for i (range 0 na)
+            (let [ai (cast u128 (load (index a i)))
+                  (mut carry) (: 0 u128)]
+              (for j (range 0 nb)
+                (let [t (+ (+ (* ai (cast u128 (load (index b j)))) (cast u128 (load (index dst (+ i j))))) carry)]
+                  (store! (index dst (+ i j)) (cast u64 (& t LIMB-MASK)))
+                  (set! carry (>> t 64))))
+              (store! (index dst (+ i nb)) (cast u64 carry))))
+          (limbs-trim dst (+ na nb)))))
+
+;;; Add src[0..ns] into dst[0..nd] (nd >= ns, carry fits within nd).
+(defn limbs-add-into! [(dst (ptr u64)) (nd i64) (src (ptr u64)) (ns i64)] (-> void)
+  (let [(mut carry) (: 0 u64)]
+    (for i (range 0 ns)
+      (let [x (load (index dst i))
+            y (load (index src i))
+            s1 (primitive/iadd x y)
+            c1 (if (< s1 x) (: 1 u64) 0)
+            s2 (primitive/iadd s1 carry)
+            c2 (if (< s2 s1) (: 1 u64) 0)]
+        (store! (index dst i) s2)
+        (set! carry (| c1 c2))))
+    (let [(mut i) ns]
+      (while (and (!= carry 0) (< i nd))
+        (let [x (load (index dst i))
+              s (primitive/iadd x carry)]
+          (store! (index dst i) s)
+          (set! carry (if (< s x) (: 1 u64) 0))
+          (set! i (+ i 1)))))))
+
+(const KARA-THRESHOLD 20)
+
+;;; Karatsuba multiplication. scratch must have at least 4*max(na,nb)+64 limbs.
+(defn limbs-mul-kara! [(dst (ptr u64)) (a0 (ptr u64)) (na0 i64) (b0 (ptr u64)) (nb0 i64) (scratch (ptr u64))] (-> i64)
+  (let [swap (< na0 nb0)
+        a (if swap b0 a0)
+        na (if swap nb0 na0)
+        b (if swap a0 b0)
+        nb (if swap na0 nb0)]
+    (cond
+      (< nb KARA-THRESHOLD) (limbs-mul-base! dst a na b nb)
+      (>= na (* 2 nb))
+        ; Unbalanced: slice a into nb-limb pieces.
+        (let [tmp scratch
+              sub-scratch (index scratch (* 2 nb))
+              (mut off) 0]
+          (zero-limbs! dst (+ na nb))
+          (while (< off na)
+            (let [chunk (if (< (- na off) nb) (- na off) nb)
+                  cn (limbs-trim (index a off) chunk)]
+              (when (> cn 0)
+                (let [pn (limbs-mul-kara! tmp (index a off) cn b nb sub-scratch)]
+                  (limbs-add-into! (index dst off) (- (+ na nb) off) tmp pn))))
+            (set! off (+ off nb)))
+          (limbs-trim dst (+ na nb)))
+      :else
+        (let [m (/ na 2)
+              na0 (limbs-trim a m)
+              na1 (- na m)
+              nb0 (limbs-trim b m)
+              nb1 (- nb m)
+              a-hi (index a m)
+              b-hi (index b m)
+              sa scratch
+              sb (index scratch (+ m 2))
+              z1 (index scratch (+ (* 2 m) 4))
+              next-scratch (index scratch (+ (* 4 m) 8))]
+          (zero-limbs! dst (+ na nb))
+          ; z0 in dst[0..2*m], z2 in dst[2*m..na+nb].
+          (let [z0n (limbs-mul-kara! dst a na0 b nb0 next-scratch)
+                z2n (limbs-mul-kara! (index dst (* 2 m)) a-hi na1 b-hi nb1 next-scratch)
+                san (limbs-add! sa a na0 a-hi na1)
+                same (and (= (primitive/cast u64 a) (primitive/cast u64 b)) (= na nb))
+                sbn (if same san (limbs-add! sb b nb0 b-hi nb1))
+                (mut z1n) (limbs-mul-kara! z1 sa san (if same sa sb) sbn next-scratch)]
+            (when (> z0n 0) (set! z1n (limbs-sub! z1 z1 z1n dst z0n)))
+            (when (> z2n 0) (set! z1n (limbs-sub! z1 z1 z1n (index dst (* 2 m)) z2n)))
+            (when (> z1n 0) (limbs-add-into! (index dst m) (- (+ na nb) m) z1 z1n))
+            (limbs-trim dst (+ na nb)))))))
+
+(defn limbs-mul! [(dst (ptr u64)) (a (ptr u64)) (na i64) (b (ptr u64)) (nb i64)] (-> i64)
+  (let [mn (if (< na nb) na nb)
+        mx (if (> na nb) na nb)]
+    (if (< mn KARA-THRESHOLD)
+        (limbs-mul-base! dst a na b nb)
+        (let [need (+ (* 4 mx) 64)]
+          (if (<= need 2048)
+              (let [mem (primitive/alloc-stack-bytes (: 16384 u64))
+                    sc (primitive/cast (ptr u64) mem)]
+                (limbs-mul-kara! dst a na b nb sc))
+              (let [sc (alloc-u64 need)
+                    rn (limbs-mul-kara! dst a na b nb sc)]
+                (free-u64! sc)
+                rn))))))
+
+;;; Single-limb divmod on raw pointers.
+(defn limbs-divmod-limb! [(q (ptr u64)) (a (ptr u64)) (na i64) (d u64) (rem (ptr u64))] (-> i64)
+  (cond
+    (= na 0) (do (store! rem 0) 0)
+    (= d 1) (do (copy-limbs! q a na) (store! rem 0) na)
+    (= (& d (- d 1)) 0)
+      (let [s (cast i64 (primitive/ctz d))]
+        (store! rem (& (load a) (- d 1)))
+        (limbs-shr! q a na s))
+    :else
+      (let [(mut r) (: 0 u128)
+            dd (cast u128 d)
+            (mut i) (- na 1)]
+        (while (>= i 0)
+          (let [cur (| (<< r 64) (cast u128 (load (index a i))))
+                quot (/ cur dd)]
+            (store! (index q i) (cast u64 quot))
+            (set! r (- cur (* quot dd))))
+          (set! i (- i 1)))
+        (store! rem (cast u64 r))
+        (limbs-trim q na))))
+
+(defstruct DivLens [(qn i64) (rn i64)])
+
+;;; Raw Knuth D core: u has room for na+1 limbs, v has room for nb limbs.
+(defn limbs-divmod-core! [(q (ptr u64)) (r (ptr u64)) (a (ptr u64)) (na i64) (b (ptr u64)) (nb i64)
+                          (u (ptr u64)) (v (ptr u64))] (-> DivLens)
+  (let [s (cast i64 (primitive/clz (load (index b (- nb 1)))))
+        vn (limbs-shl! v b nb s)
+        un0 (limbs-shl! u a na s)
+        n vn]
+    (for k (range un0 (+ na 1)) (store! (index u k) 0))
+    (let [m (+ (- na n) 1)
+          base (: 18446744073709551616 u128)
+          vtop (cast u128 (load (index v (- n 1))))
+          vnext (cast u128 (load (index v (- n 2))))
+          (mut j) (- m 1)]
+      (while (>= j 0)
+        (let [ujn (load (index u (+ j n)))
+              num (| (<< (cast u128 ujn) 64) (cast u128 (load (index u (+ j (- n 1))))))
+              (mut qhat) (if (>= (cast u128 ujn) vtop) (- base 1) (/ num vtop))
+              (mut rhat) (- num (* qhat vtop))]
+          (while (and (< rhat base)
+                      (or (>= qhat base)
+                          (> (* qhat vnext) (| (<< rhat 64) (cast u128 (load (index u (+ j (- n 2)))))))))
+            (set! qhat (- qhat 1))
+            (set! rhat (+ rhat vtop)))
+          ; u[j..j+n] -= qhat * v
+          (let [(mut carry) (: 0 u128)
+                (mut borrow) (: 0 u64)]
+            (for i (range 0 n)
+              (let [p (+ (* qhat (cast u128 (load (index v i)))) carry)
+                    lo (cast u64 (& p LIMB-MASK))
+                    ui (load (index u (+ i j)))
+                    d1 (primitive/isub ui lo)
+                    b1 (if (< ui lo) (: 1 u64) 0)
+                    d2 (primitive/isub d1 borrow)
+                    b2 (if (< d1 borrow) (: 1 u64) 0)]
+                (set! carry (>> p 64))
+                (store! (index u (+ i j)) d2)
+                (set! borrow (| b1 b2))))
+            (let [hi (cast u64 carry)
+                  ut (load (index u (+ j n)))
+                  d1 (primitive/isub ut hi)
+                  b1 (if (< ut hi) (: 1 u64) 0)
+                  d2 (primitive/isub d1 borrow)
+                  b2 (if (< d1 borrow) (: 1 u64) 0)]
+              (store! (index u (+ j n)) d2)
+              (when (!= (| b1 b2) 0)
+                ; Add v back once.
+                (set! qhat (- qhat 1))
+                (let [(mut c) (: 0 u64)]
+                  (for i (range 0 n)
+                    (let [x (load (index u (+ i j)))
+                          y (load (index v i))
+                          s1 (primitive/iadd x y)
+                          c1 (if (< s1 x) (: 1 u64) 0)
+                          s2 (primitive/iadd s1 c)
+                          c2 (if (< s2 s1) (: 1 u64) 0)]
+                      (store! (index u (+ i j)) s2)
+                      (set! c (| c1 c2))))
+                  (store! (index u (+ j n)) (primitive/iadd (load (index u (+ j n))) c))))))
+          (store! (index q j) (cast u64 qhat)))
+        (set! j (- j 1)))
+      (let [qn (limbs-trim q m)
+            un (limbs-trim u n)
+            rn (if (!= (primitive/cast u64 r) 0) (limbs-shr! r u un s) 0)]
+        (DivLens :qn qn :rn rn)))))
+
+;;; Raw divmod. r may be null if remainder is not wanted.
+(defn limbs-divmod! [(q (ptr u64)) (r (ptr u64)) (a (ptr u64)) (na i64) (b (ptr u64)) (nb i64)] (-> DivLens)
+  (cond
+    (< (limbs-cmp a na b nb) 0)
+      (do (when (!= (primitive/cast u64 r) 0) (copy-limbs! r a na))
+          (DivLens :qn 0 :rn (if (!= (primitive/cast u64 r) 0) na 0)))
+    (= nb 1)
+      (let [(mut rem) (: 0 u64)
+            qn (limbs-divmod-limb! q a na (load b) (mut rem))]
+        (if (and (!= (primitive/cast u64 r) 0) (!= rem 0))
+            (do (store! r rem) (DivLens :qn qn :rn 1))
+            (DivLens :qn qn :rn 0)))
+    :else
+      (if (<= (+ (+ na 1) nb) 512)
+          (let [mem (primitive/alloc-stack-bytes (: 4096 u64))
+                u (primitive/cast (ptr u64) mem)
+                v (index u (+ na 1))]
+            (limbs-divmod-core! q r a na b nb u v))
+          (let [u (alloc-u64 (+ na 1))
+                v (alloc-u64 nb)
+                res (limbs-divmod-core! q r a na b nb u v)]
+            (free-u64! u)
+            (free-u64! v)
+            res))))
+
+;;; Precision-doubling Newton isqrt on raw limbs. dst needs at least (na+1)/2 + 2 limbs.
+(defn limbs-isqrt! [(dst (ptr u64)) (a (ptr u64)) (na i64)] (-> i64)
+  (let [k (limbs-bit-length a na)]
+    (cond
+      (= k 0) 0
+      (<= k 64)
+        (let [v (load a)
+              (mut x) (cast u64 (math/sqrt (cast f64 v)))]
+          (while (> (* (cast u128 x) (cast u128 x)) (cast u128 v)) (set! x (- x 1)))
+          (while (<= (* (cast u128 (+ x 1)) (cast u128 (+ x 1))) (cast u128 v)) (set! x (+ x 1)))
+          (store! dst x)
+          1)
+      :else
+        (let [h (/ (- k 1) 4)
+              sn (+ (/ na 2) 3)
+              hi-cap (+ na 2)
+              q-cap (+ na 2)
+              total (+ hi-cap (+ (* 4 sn) q-cap))
+              use-stack (<= total 1024)
+              mem (if use-stack (primitive/cast (ptr u64) (primitive/alloc-stack-bytes (: 8192 u64))) (alloc-u64 total))
+              hi mem
+              s (index hi hi-cap)
+              x (index s sn)
+              y (index x sn)
+              sum (index y sn)
+              q (index sum sn)
+              hin (limbs-shr! hi a na (* 2 h))
+              s0n (limbs-isqrt! s hi hin)
+              ; x = (s + 1) << h >= true root
+              (mut one) (: 1 u64)
+              s1n (limbs-add! sum s s0n (mut one) 1)
+              (mut xn) (limbs-shl! x sum s1n h)]
+          (loop
+            (let [dl (limbs-divmod! q (primitive/cast (ptr u64) 0) a na x xn)
+                  sumn (limbs-add! sum x xn q (.qn dl))
+                  yn (limbs-shr! y sum sumn 1)]
+              (if (>= (limbs-cmp y yn x xn) 0)
+                  (break)
+                  (do (copy-limbs! x y yn) (set! xn yn)))))
+          (copy-limbs! dst x xn)
+          (unless use-stack (free-u64! mem))
+          xn))))
+
+;;; ---- bitwise operations (infinite two's-complement) ----
+
+(defn u64-popcount [(x u64)] (-> i64)
+  (let [(mut v) x
+        (mut c) 0]
+    (while (!= v 0)
+      (set! v (& v (primitive/isub v (: 1 u64))))
+      (set! c (+ c 1)))
+    c))
+
+(defn bit-not [(a Big)] (-> Big)
+  (let [(mut m1) (from-i64 -1)
+        r (sub m1 a)]
+    (big-free! (mut m1))
+    r))
+
+;;; op: 0 = AND, 1 = IOR, 2 = XOR
+(defn bit-op [(op i64) (a Big) (b Big)] (-> Big)
+  (let [na (len (.mag a))
+        nb (len (.mag b))
+        n (if (> na nb) na nb)
+        aneg (.neg a)
+        bneg (.neg b)
+        rneg (cond (= op 0) (and aneg bneg)
+                   (= op 1) (or aneg bneg)
+                   :else (!= aneg bneg))
+        (mut ca) (: 1 u64)
+        (mut cb) (: 1 u64)
+        (mut cr) (: 1 u64)
+        (mut out) (mag-new)]
+    (for i (range 0 n)
+      (let [ma (if (< i na) (get (.mag a) i) (: 0 u64))
+            mb (if (< i nb) (get (.mag b) i) (: 0 u64))
+            ta (if aneg
+                   (let [inv (^ ma (: 0xFFFFFFFFFFFFFFFF u64))
+                         s (primitive/iadd inv ca)]
+                     (set! ca (if (< s inv) (: 1 u64) (: 0 u64)))
+                     s)
+                   ma)
+            tb (if bneg
+                   (let [inv (^ mb (: 0xFFFFFFFFFFFFFFFF u64))
+                         s (primitive/iadd inv cb)]
+                     (set! cb (if (< s inv) (: 1 u64) (: 0 u64)))
+                     s)
+                   mb)
+            tr (cond (= op 0) (& ta tb)
+                     (= op 1) (| ta tb)
+                     :else (^ ta tb))]
+        (if rneg
+            (let [inv (^ tr (: 0xFFFFFFFFFFFFFFFF u64))
+                  s (primitive/iadd inv cr)]
+              (set! cr (if (< s inv) (: 1 u64) (: 0 u64)))
+              (push! (mut out) s))
+            (push! (mut out) tr))))
+    (when (and rneg (!= cr 0)) (push! (mut out) cr))
+    (trim! (mut out))
+    (Big :neg (and rneg (> (len out) 0)) :mag out)))
+
+(defn ash [(a Big) (k i64)] (-> Big)
+  (cond
+    (= k 0) (copy a)
+    (> k 0) (Big :neg (.neg a) :mag (shift-left (.mag a) k))
+    (not (.neg a)) (Big :neg false :mag (shift-right (.mag a) (- 0 k)))
+    :else
+      (let [(mut na) (bit-not a)
+            (mut sr) (Big :neg false :mag (shift-right (.mag na) (- 0 k)))
+            r (bit-not sr)]
+        (big-free! (mut na))
+        (big-free! (mut sr))
+        r)))
+
+(defn bit-count [(a Big)] (-> i64)
+  (if (.neg a)
+      (let [(mut na) (bit-not a)
+            (mut c) 0]
+        (for x (.mag na) (set! c (+ c (u64-popcount x))))
+        (big-free! (mut na))
+        (- (- 0 c) 1))
+      (let [(mut c) 0]
+        (for x (.mag a) (set! c (+ c (u64-popcount x))))
+        c)))

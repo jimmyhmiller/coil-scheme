@@ -62,20 +62,29 @@
                   (sys_icache_invalidate base (- (.used a) start))
                   (do)))))
 
+;;; The entry stays aligned. Its preceding word describes which parameters
+;;; accept a continuation token. Stubs and other entries use zero.
+(const ENTRY-CERTIFICATE -8)
+(const ENTRY-PREFIX 16)
+
+(defn certificate [(entry u64)] (-> u64)
+  (load (primitive/cast (ptr u64) (primitive/index (primitive/cast (ptr u8) entry) ENTRY-CERTIFICATE))))
+
 ;;; Where `code` will run; it is written now, runnable once the batch ends.
-(defn place! [(a (ptr Arena)) (code (ArrayList u8))] (-> u64)
+(defn place! [(a (ptr Arena)) (code (ArrayList u8)) (certificate u64)] (-> u64)
   (let [n (len code)
-        at (round-up (.used a) 16)]
-    (when (> (+ at n) (.size a))
-      ; The rest of the batch in a new chunk: the part written so far made runnable first.
+        at (round-up (.used a) 16)
+        bytes (+ ENTRY-PREFIX n)]
+    (when (> (+ at bytes) (.size a))
       (protect-batch! a)
-      (new-chunk! a n)
+      (new-chunk! a bytes)
       (set! (.batch-chunk a) (.chunk a))
       (set! (.batch-start a) 0))
     (let [start (round-up (.used a) 16)
-          p (primitive/index (.chunk a) start)]
+          p (primitive/index (.chunk a) (+ start ENTRY-PREFIX))]
+      (store! (primitive/cast (ptr u64) (primitive/index p ENTRY-CERTIFICATE)) certificate)
       (for i (range 0 n) (set! (index p i) (get code i)))
-      (set! (.used a) (+ start n))
+      (set! (.used a) (+ start bytes))
       (set! (.bytes a) (+ (.bytes a) n))
       (primitive/cast u64 p))))
 

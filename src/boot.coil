@@ -4,6 +4,7 @@
 (module scheme.boot)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "native.cir" :as cir)
@@ -53,8 +54,8 @@
     ; Continuations copy the native stack from where they are captured up to here.
     (primitive/volatile-store! (primitive/cast (ptr u64) (mut marker)) 1)
     (when (= saved-native 0) (set! (.native-base ctx) (primitive/cast u64 (primitive/cast (ptr u64) (mut marker)))))
-    (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))
-          v (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 base) closure 0)]
+    (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))
+          v (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 base) closure 0 0 0 0 0)]
       (set! (.top ctx) base)
       (set! (.native-base ctx) saved-native)
       v)))
@@ -82,6 +83,127 @@
     (let [code (comp/compile-top! (.compiler vm) top body)]
       (call-closure vm (closure! (.ctx vm) code)))))
 
+(defn pure-define-form? [(w (ptr a/World)) (globals i64) (d u64) (def-sym u64) (lam-sym u64) (clam-sym u64)] (-> bool)
+  (and (o/pair? d) (= (o/car d) def-sym) (o/pair? (o/cdr d))
+       (match (a/lookup-global w globals def-sym)
+         (Some [b] (= (.kind b) a/B-SPECIAL))
+         (None [] false))
+       (let [head (o/car (o/cdr d))
+             rest (o/cdr (o/cdr d))]
+         (or (o/pair? head)
+             (and (o/symbol? head) (o/pair? rest) (= (o/cdr rest) o/NULL)
+                  (let [rhs (o/car rest)]
+                    (and (o/pair? rhs) (or (= (o/car rhs) lam-sym) (= (o/car rhs) clam-sym)))))))))
+
+(defn scan-mutated-datum! [(c (ptr comp/Compiler)) (d u64) (set-sym u64) (quote-sym u64)] (-> void)
+  (cond
+    (o/pair? d)
+      (let [head (o/car d) tail (o/cdr d)]
+        (unless (= head quote-sym)
+          (when (and (= head set-sym) (o/pair? tail) (o/symbol? (o/car tail)))
+            (set! (mut (.mutated-syms c)) (o/car tail) true))
+          (let [(mut p) d]
+            (while (o/pair? p)
+              (scan-mutated-datum! c (o/car p) set-sym quote-sym)
+              (set! p (o/cdr p)))
+            (when (!= p o/NULL) (scan-mutated-datum! c p set-sym quote-sym)))))
+    (o/vector? d)
+      (for j (range 0 (o/vector-length d))
+        (scan-mutated-datum! c (o/vector-ref d j) set-sym quote-sym))
+    :else (do)))
+
+;;; Pre-scan top-level forms so globals that are mutated via `set!` or defined
+;;; more than once are guarded by comparing their value at each use, not
+;;; by the using procedure's guard slot, which a mutation would invalidate.
+(defn mark-mutated-globals! [(vm (ptr Vm)) (forms (slice u64))] (-> void)
+  (let [c (.compiler vm)
+        ctx (.ctx vm)
+        def-sym (d/intern! ctx "define")
+        set-sym (d/intern! ctx "set!")
+        quote-sym (d/intern! ctx "quote")
+        (mut seen) (HashMap::new [u64 bool] (malloc-allocator))]
+    (for d forms
+      (when (and (o/pair? d) (= (o/car d) def-sym) (o/pair? (o/cdr d)))
+        (let [head (o/car (o/cdr d))
+              sym (if (o/pair? head) (o/car head) head)]
+          (when (o/symbol? sym)
+            (if (contains? seen sym)
+                (set! (mut (.mutated-syms c)) sym true)
+                (set! (mut seen) sym true)))))
+      (scan-mutated-datum! c d set-sym quote-sym))
+    (free! (mut seen))))
+
+;;; Runs a list of top-level forms. At -O1/-O2, contiguous pure procedure
+;;; definitions `(define (f ...) ...)` / `(define f (lambda ...))` with distinct
+;;; names are expanded and compiled in two passes so forward-referenced helpers
+;;; are visible for inlining and defined-cell checks.
+(defn run-program! [(vm (ptr Vm)) (forms (slice u64)) (globals i64)] (-> void)
+  (let [c (.compiler vm)
+        w (.w vm)
+        ctx (.ctx vm)]
+    (when (> (.level c) 0) (mark-mutated-globals! vm forms))
+    (if (= (.level c) 0)
+        (for d forms (run-top! vm d globals))
+        (let [def-sym (d/intern! ctx "define")
+              lam-sym (d/intern! ctx "lambda")
+              clam-sym (d/intern! ctx "case-lambda")
+              n (len forms)
+              (mut i) 0]
+          (while (< i n)
+            (if (not (pure-define-form? w globals (get forms i) def-sym lam-sym clam-sym))
+                (do (run-top! vm (get forms i) globals)
+                    (set! i (+ i 1)))
+                (let [(mut cells) (ArrayList::new [u64] (malloc-allocator))
+                      (mut lam-nodes) (ArrayList::new [i64] (malloc-allocator))
+                      (mut lams) (ArrayList::new [i64] (malloc-allocator))
+                      (mut tops) (ArrayList::new [i64] (malloc-allocator))
+                      (mut ends) (ArrayList::new [i64] (malloc-allocator))
+                      (mut deferred-top) (cast i64 -1)
+                      (mut deferred-body) (cast i64 -1)
+                      (mut stop) false]
+                  (while (and (< i n) (not stop) (pure-define-form? w globals (get forms i) def-sym lam-sym clam-sym))
+                    (let [datum (get forms i)
+                          buffer (esc/push!)
+                          mark (h/root-mark ctx)]
+                      (if (= (esc/_setjmp buffer) 0)
+                          (let [top (a/lam! w -1 (d/intern! ctx "top"))
+                                clause (a/clause! w top [] -1 -1)
+                                body (ex/expand-top (.x vm) datum globals top)
+                                end (len (.lams w))
+                                bn (a/node w body)]
+                            (a/set-body! w clause body)
+                            (esc/pop!)
+                            (set! i (+ i 1))
+                            (let [ok (and (= (.kind bn) a/N-DEFINE)
+                                          (= (.kind (a/node w (.b bn))) a/N-LAMBDA)
+                                          (not (block :dup
+                                                 (for prev cells (when (= prev (.value bn)) (return-from :dup true)))
+                                                 false)))]
+                              (if ok
+                                  (do (push! (mut cells) (.value bn))
+                                      (push! (mut lam-nodes) (.b bn))
+                                      (push! (mut lams) (.a (a/node w (.b bn))))
+                                      (push! (mut tops) top)
+                                      (push! (mut ends) end))
+                                  (do (set! deferred-top top)
+                                      (set! deferred-body body)
+                                      (set! stop true)))))
+                          (do (esc/pop!)
+                              (h/release! ctx mark)
+                              (fmt (io/stderr) "{}\n  in: {}\n" (esc/message) (clip (wr/text-of datum wr/MODE-WRITE)))
+                              (set! i (+ i 1))
+                              (set! stop true)))))
+                  (when (> (len lams) 0)
+                    (comp/compile-define-batch! c (slice cells) (slice lam-nodes) (slice lams) (slice tops) (slice ends)))
+                  (when (>= deferred-top 0)
+                    (let [code (comp/compile-top! c deferred-top deferred-body)]
+                      (call-closure vm (closure! ctx code))))
+                  (free! (mut cells))
+                  (free! (mut lam-nodes))
+                  (free! (mut lams))
+                  (free! (mut tops))
+                  (free! (mut ends)))))))))
+
 ;;; A library's body form, run as the expander defines the library.
 (defn run-form :cc (cc/C) [(env (ptr i8)) (datum u64) (globals i64)] (-> u64)
   (run-top! (primitive/cast (ptr Vm) env) datum globals))
@@ -101,9 +223,11 @@
             (push! (mut refs) (a/add-node! w (a/simple a/N-LOCAL v 0 0 0)))))
         (let [body (a/with-kids! w a/N-PRIM p 0 (slice refs))
               clause (a/clause! w l (slice params) -1 body)
-              code (comp/compile-top! (.compiler vm) l body)]
+              code (comp/compile-top! (.compiler vm) l body)
+              cl (let [ic (get (.immortal-closure (.compiler vm)) l)]
+                   (if (!= ic 0) ic (closure! (.ctx vm) code)))]
           (match (a/lookup-global w (.base x) (d/intern! (.ctx vm) (prims/name p)))
-            (Some [b] (o/set-cell-value! (.value b) (closure! (.ctx vm) code)))
+            (Some [b] (o/set-cell-value! (.value b) cl))
             (None [] (panic "scheme: the primitive {} has no binding" (prims/name p)))))))))
 
 ;;; ---- eval ----
@@ -162,18 +286,28 @@
     g))
 
 (defn boot [(level i64)] (-> (ptr Vm))
-  (let [ctx (h/ctx-new 1048576 67108864)
+  (let [ctx (h/ctx-new 2097152 67108864)
         w (a/world-new ctx)
         x (ex/expander-new w)
         raise-cell (ex/global-cell! x (d/intern! ctx "%raise") 0)
         c (comp/compiler-new w level raise-cell)
         vm (alloc/box! (malloc-allocator) Vm (Vm :ctx ctx :w w :x x :compiler c :unused 0))]
     (set VM (primitive/cast u64 vm))
+    (set! (.winders-cell c) (ex/global-cell! x (d/intern! ctx "%winders") 0))
     (code/begin-batch! (.arena c))
+    (set! (.tail-return c) (comp/stub! c comp/STUB-TAIL-TOKEN))
+    (set! (.tail-forward c) (comp/stub! c comp/STUB-TAIL-FORWARD))
     (o/set-cell-value! raise-cell (closure! ctx (comp/stub! c comp/STUB-UNCAUGHT)))
     (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "apply") 0) (closure! ctx (comp/stub! c comp/STUB-APPLY)))
-    (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "%call/cc") 0) (closure! ctx (comp/stub! c comp/STUB-CALLCC)))
-    (rt/set-reinstate-code! (comp/stub! c comp/STUB-REINSTATE))
+    (set! (.callcc-code c) (comp/stub! c comp/STUB-CALLCC))
+    (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "%call/cc") 0) (closure! ctx (.callcc-code c)))
+    (set! (.vector-code c) (comp/stub! c comp/STUB-VECTOR))
+    (let [vcl (closure! ctx (.vector-code c))]
+      (set! (.vector-closure c) vcl)
+      (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "vector") 0) vcl))
+    (rt/set-continuation-entries! (comp/stub! c comp/STUB-REINSTATE)
+      (.winders-cell c)
+      (ex/global-cell! x (d/intern! ctx "%wind-to") 0))
     (code/end-batch! (.arena c))
     (set! (.runner x) (primitive/cast (ptr i8) vm))
     (set! (.run x) (fnptr-of run-form))
@@ -183,7 +317,10 @@
     (push! (mut (.bundled-names x)) "(chibi test)")
     (push! (mut (.bundled-sources x)) chibi-test/SOURCE)
     (primitive-procedures! vm)
-    (for datum (rd/read-all ctx prelude/SOURCE "prelude.scm")
-      (run-top! vm datum (.base x)))
+    (let [pforms (rd/read-all ctx prelude/SOURCE "prelude.scm")]
+      (run-program! vm (slice pforms) (.base x)))
+    (match (a/lookup-global w (.base x) (d/intern! ctx "string-append"))
+      (Some [b] (store! (.sa-slot c) (o/cell-value (.value b))))
+      (None [] (do)))
     vm))
 

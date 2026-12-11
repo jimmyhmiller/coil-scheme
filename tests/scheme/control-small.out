@@ -7,3 +7,10 @@ done
 (in body out in body out)
 3000
 (outer sym)
+(before (first 1) after before (second 2) after before-again (second 2) after)
+initial
+#t
+returned
+(in first out in second out)
+(result normal)
+(result (replacement normal))

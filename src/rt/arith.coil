@@ -10,6 +10,7 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.primitive" :as primitive)
+(import "coil.math" :as math)
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
@@ -75,8 +76,22 @@
 (defn to-double [(v u64)] (-> f64)
   (cond (o/fixnum? v) (cast f64 (o/fixnum-value v))
         (o/flonum? v) (d/flonum-value v)
-        (o/bignum? v) (big/to-f64 (to-big v))
-        :else (big/ratio-to-f64 (to-big (o/ratnum-numerator v)) (to-big (o/ratnum-denominator v)))))
+        (o/bignum? v)
+          (if (and (= (o/bignum-length v) 1) (<= (o/bignum-ref v 0) (: 9007199254740992 u64)))
+              (let [x (cast f64 (o/bignum-ref v 0))]
+                (if (o/flag? v o/FLAG-NEGATIVE) (- 0.0 x) x))
+              (big/to-f64 (to-big v)))
+        :else
+          (let [num (o/ratnum-numerator v)
+                den (o/ratnum-denominator v)]
+            (if (and (o/fixnum? num) (o/fixnum? den))
+                (let [nv (o/fixnum-value num)
+                      dv (o/fixnum-value den)
+                      lim (: 9007199254740992 i64)]
+                  (if (and (>= nv (- 0 lim)) (<= nv lim) (<= dv lim))
+                      (/ (cast f64 nv) (cast f64 dv))
+                      (big/ratio-to-f64 (to-big num) (to-big den))))
+                (big/ratio-to-f64 (to-big num) (to-big den))))))
 
 (defn real-value [(v u64)] (-> f64) (to-double v))
 
@@ -101,10 +116,65 @@
 
 ;;; ---- the four operations ----
 
+(defstruct LimbView [(p (ptr u64)) (n i64) (neg bool)])
+
+(defn limbs-of [(v u64) (buf1 (ptr u64))] (-> LimbView)
+  (if (o/fixnum? v)
+      (let [x (o/fixnum-value v)]
+        (cond (> x 0) (do (store! buf1 (cast u64 x)) (LimbView :p buf1 :n 1 :neg false))
+              (< x 0) (do (store! buf1 (primitive/isub (: 0 u64) (primitive/cast u64 x))) (LimbView :p buf1 :n 1 :neg true))
+              :else (LimbView :p buf1 :n 0 :neg false)))
+      (LimbView :p (o/bignum-data v) :n (o/bignum-length v) :neg (o/flag? v o/FLAG-NEGATIVE))))
+
+(defn limbs-to-integer! [(ctx (ptr h/Ctx)) (p (ptr u64)) (n i64) (neg bool) (immortal bool)] (-> u64)
+  (cond
+    (= n 0) (o/fixnum 0)
+    (and (= n 1) (if neg (<= (load p) (: 4611686018427387904 u64)) (< (load p) (: 4611686018427387904 u64))))
+      (let [m (load p)]
+        (o/fixnum (if neg (primitive/cast i64 (primitive/isub (: 0 u64) m)) (primitive/cast i64 m))))
+    :else
+      (let [flags (if neg o/FLAG-NEGATIVE 0)
+            v (if immortal
+                  (h/immortal-object! ctx o/KIND-BIGNUM n (| flags o/FLAG-IMMUTABLE))
+                  (h/raw-object! ctx o/KIND-BIGNUM n flags))]
+        (big/copy-limbs! (o/bignum-data v) p n)
+        v)))
+
+(defn exact-int-binary [(ctx (ptr h/Ctx)) (op i64) (a u64) (b u64)] (-> u64)
+  (let [(mut ba) (: 0 u64)
+        (mut bb) (: 0 u64)
+        va (limbs-of a (mut ba))
+        vb (limbs-of b (mut bb))]
+    (if (= op MUL)
+        (let [cap (+ (.n va) (.n vb))
+              use-stack (<= cap 512)
+              out (if use-stack (primitive/cast (ptr u64) (primitive/alloc-stack-bytes (: 4096 u64))) (big/alloc-u64 cap))
+              rn (big/limbs-mul! out (.p va) (.n va) (.p vb) (.n vb))
+              res (limbs-to-integer! ctx out rn (and (!= (.neg va) (.neg vb)) (> rn 0)) false)]
+          (unless use-stack (big/free-u64! out))
+          res)
+        (let [bneg (if (= op SUB) (and (not (.neg vb)) (> (.n vb) 0)) (.neg vb))
+              cap (+ (if (> (.n va) (.n vb)) (.n va) (.n vb)) 1)
+              use-stack (<= cap 512)
+              out (if use-stack (primitive/cast (ptr u64) (primitive/alloc-stack-bytes (: 4096 u64))) (big/alloc-u64 cap))]
+          (let [res
+                (if (= (.neg va) bneg)
+                    (let [rn (big/limbs-add! out (.p va) (.n va) (.p vb) (.n vb))]
+                      (limbs-to-integer! ctx out rn (and (.neg va) (> rn 0)) false))
+                    (let [c (big/limbs-cmp (.p va) (.n va) (.p vb) (.n vb))]
+                      (cond (= c 0) (o/fixnum 0)
+                            (> c 0)
+                              (let [rn (big/limbs-sub! out (.p va) (.n va) (.p vb) (.n vb))]
+                                (limbs-to-integer! ctx out rn (and (.neg va) (> rn 0)) false))
+                            :else
+                              (let [rn (big/limbs-sub! out (.p vb) (.n vb) (.p va) (.n va))]
+                                (limbs-to-integer! ctx out rn (and bneg (> rn 0)) false)))))]
+            (unless use-stack (big/free-u64! out))
+            res)))))
+
 (defn exact-binary [(ctx (ptr h/Ctx)) (op i64) (a u64) (b u64)] (-> u64)
   (if (and (exact-integer? a) (exact-integer? b) (!= op DIV))
-      (let [x (to-big a) y (to-big b)]
-        (integer! ctx (cond (= op ADD) (big/add x y) (= op SUB) (big/sub x y) :else (big/mul x y)) false))
+      (exact-int-binary ctx op a b)
       ; n1/d1 op n2/d2
       (let [n1 (to-big (numerator-of a)) d1 (to-big (denominator-of a))
             n2 (to-big (numerator-of b)) d2 (to-big (denominator-of b))]
@@ -163,7 +233,49 @@
 (defn op! [(ctx (ptr h/Ctx)) (op i64) (a u64) (b u64)] (-> i64)
   (h/protect! ctx (binary ctx op "complex arithmetic" a b)))
 
+;;; Fast complex arithmetic for inexact operands. Keep intermediates
+;;; unboxed and allocate the two components and their container together.
+(defn float-complex? [(v u64)] (-> bool)
+  (and (o/compnum? v) (o/flonum? (o/compnum-real v)) (o/flonum? (o/compnum-imag v))))
+
+(defn float-real-part [(v u64)] (-> f64)
+  (d/flonum-value (real-part v)))
+
+(defn float-imag-part [(v u64)] (-> f64)
+  (if (o/compnum? v) (d/flonum-value (o/compnum-imag v)) 0.0))
+
+(defn boxed-float-complex! [(ctx (ptr h/Ctx)) (re f64) (im f64)] (-> u64)
+  (let [component (o/words-of o/KIND-FLONUM 0)
+        p (h/heap-words! ctx (+ (* 2 component) (o/words-of o/KIND-COMPNUM 0)))
+        ip (index p component)
+        zp (index ip component)
+        r (o/object-value p)
+        i (o/object-value ip)
+        z (o/object-value zp)]
+    (store! p (o/header o/KIND-FLONUM 0 0))
+    (store! ip (o/header o/KIND-FLONUM 0 0))
+    (store! zp (o/header o/KIND-COMPNUM 0 0))
+    (o/set-flonum-bits! r (d/f64-bits re))
+    (o/set-flonum-bits! i (d/f64-bits im))
+    (o/set-compnum-real! z r)
+    (o/set-compnum-imag! z i)
+    z))
+
+(defn float-complex-binary [(ctx (ptr h/Ctx)) (op i64) (a u64) (b u64)] (-> u64)
+  (let [ar (float-real-part a) ai (float-imag-part a)
+        br (float-real-part b) bi (float-imag-part b)]
+    (cond (= op ADD) (boxed-float-complex! ctx (+ ar br) (+ ai bi))
+          (= op SUB) (boxed-float-complex! ctx (- ar br) (- ai bi))
+          :else (boxed-float-complex! ctx (- (* ar br) (* ai bi)) (+ (* ar bi) (* ai br))))))
+
 (defn complex-binary [(ctx (ptr h/Ctx)) (op i64) (a u64) (b u64)] (-> u64)
+  (if (and (!= op DIV)
+           (or (o/flonum? a) (float-complex? a))
+           (or (o/flonum? b) (float-complex? b)))
+      (float-complex-binary ctx op a b)
+      (general-complex-binary ctx op a b)))
+
+(defn general-complex-binary [(ctx (ptr h/Ctx)) (op i64) (a u64) (b u64)] (-> u64)
   (let [mark (h/root-mark ctx)
         ra (h/protect! ctx a)
         rb (h/protect! ctx b)]
@@ -203,8 +315,19 @@
 
 ;;; -1, 0 or 1; a and b exact.
 (defn exact-compare [(a u64) (b u64)] (-> i64)
-  (if (and (o/fixnum? a) (o/fixnum? b))
+  (cond
+    (and (o/fixnum? a) (o/fixnum? b))
       (let [x (o/fixnum-value a) y (o/fixnum-value b)] (cond (< x y) -1 (> x y) 1 :else 0))
+    (and (exact-integer? a) (exact-integer? b))
+      (let [(mut ba) (: 0 u64)
+            (mut bb) (: 0 u64)
+            va (limbs-of a (mut ba))
+            vb (limbs-of b (mut bb))]
+        (cond (and (.neg va) (not (.neg vb))) -1
+              (and (not (.neg va)) (.neg vb)) 1
+              (.neg va) (- 0 (big/limbs-cmp (.p va) (.n va) (.p vb) (.n vb)))
+              :else (big/limbs-cmp (.p va) (.n va) (.p vb) (.n vb))))
+    :else
       (big/cmp (big/mul (to-big (numerator-of a)) (to-big (denominator-of b)))
                (big/mul (to-big (numerator-of b)) (to-big (denominator-of a))))))
 
@@ -222,6 +345,10 @@
     (o/flonum? a)
       (let [x (d/flonum-value a)]
         (cond (= x (/ 1.0 0.0)) 1 (= x (/ -1.0 0.0)) -1
+              ; A fixnum within 2^53 of zero is exactly a double: compared
+              ; as doubles the answer is the exact one, with no ratio made.
+              (and (o/fixnum? b) (<= (o/fixnum-value b) 9007199254740992) (>= (o/fixnum-value b) -9007199254740992))
+                (let [y (cast f64 (o/fixnum-value b))] (cond (< x y) -1 (> x y) 1 :else 0))
               :else (let [mark (h/root-mark ctx)
                           rb (h/protect! ctx b)
                           e (exact-of-flonum ctx x)
@@ -269,12 +396,32 @@
     (not (and (integer? a) (integer? b))) (err/raise! ctx (err/message-irritant ctx who "needs integers" (if (integer? a) b a)))
     (if (o/flonum? b) (= (d/flonum-value b) 0.0) (exact-zero? b)) (err/raise! ctx (err/message ctx (err/cat who ": division by zero")))
     (and (exact-integer? a) (exact-integer? b))
-      (let [x (to-big a) y (to-big b)
-            (mut r) (big/from-i64 0)
-            q (big/quotient x y (mut r))]
-        (cond (= which 0) (integer! ctx q false)
-              (= which 1) (integer! ctx r false)
-              :else (integer! ctx (if (and (not (big/zero? r)) (!= (.neg r) (.neg y))) (big/add r y) r) false)))
+      (let [(mut ba) (: 0 u64)
+            (mut bb) (: 0 u64)
+            va (limbs-of a (mut ba))
+            vb (limbs-of b (mut bb))
+            qcap (+ (.n va) 1)
+            rcap (+ (.n vb) 1)
+            total (+ qcap rcap)
+            use-stack (<= total 512)
+            mem (if use-stack (primitive/cast (ptr u64) (primitive/alloc-stack-bytes (: 4096 u64))) (big/alloc-u64 total))
+            qp mem
+            rp (if (= which 0) (primitive/cast (ptr u64) 0) (index mem qcap))
+            dl (big/limbs-divmod! qp rp (.p va) (.n va) (.p vb) (.n vb))]
+        (let [res
+              (cond
+                (= which 0)
+                  (limbs-to-integer! ctx qp (.qn dl) (and (!= (.neg va) (.neg vb)) (> (.qn dl) 0)) false)
+                (= which 1)
+                  (limbs-to-integer! ctx rp (.rn dl) (and (.neg va) (> (.rn dl) 0)) false)
+                :else
+                  (if (and (> (.rn dl) 0) (!= (.neg va) (.neg vb)))
+                      ; r and b have opposite signs and |r| < |b|, so r + b has sign of b and mag |b| - |r|.
+                      (let [mn (big/limbs-sub! qp (.p vb) (.n vb) rp (.rn dl))]
+                        (limbs-to-integer! ctx qp mn (.neg vb) false))
+                      (limbs-to-integer! ctx rp (.rn dl) (and (.neg va) (> (.rn dl) 0)) false)))]
+          (unless use-stack (big/free-u64! mem))
+          res))
     :else
       (let [x (to-double a)
             y (to-double b)
@@ -366,33 +513,144 @@
 
 ;;; ---- powers and roots ----
 
-(defn expt-exact [(ctx (ptr h/Ctx)) (b u64) (e i64)] (-> u64)
-  (let [(mut acc) (big/from-i64 1)
-        (mut base) (to-big (numerator-of b))
-        (mut dacc) (big/from-i64 1)
-        (mut dbase) (to-big (denominator-of b))
-        (mut n) (if (< e 0) (- 0 e) e)]
-    (while (> n 0)
-      (when (= (& n 1) 1)
-        (set! acc (big/mul acc base))
-        (set! dacc (big/mul dacc dbase)))
-      (set! n (>> n 1))
-      (when (> n 0)
-        (set! base (big/mul base base))
-        (set! dbase (big/mul dbase dbase))))
-    (if (< e 0)
-        (if (big/zero? acc) (err/raise! ctx (err/message ctx "expt: division by zero")) (ratio! ctx dacc acc false))
-        (ratio! ctx acc dacc false))))
+;;; Nonnegative powers of integers need no denominator or normalization.
+(defn integer-power! [(ctx (ptr h/Ctx)) (b u64) (e i64)] (-> u64)
+  (cond
+    (= e 0) (o/fixnum 1)
+    (= e 1) b
+    (and (o/fixnum? b) (= (o/fixnum-value b) 0)) (o/fixnum 0)
+    (and (o/fixnum? b) (= (o/fixnum-value b) 1)) (o/fixnum 1)
+    (and (o/fixnum? b) (= (o/fixnum-value b) -1)) (o/fixnum (if (= (& e 1) 0) 1 -1))
+    (and (o/fixnum? b) (= (o/fixnum-value b) 2))
+      (if (< e 62)
+          (o/fixnum (<< 1 e))
+          (let [words (+ (/ e 64) 1)
+                v (h/raw-object! ctx o/KIND-BIGNUM words 0)
+                p (o/bignum-data v)]
+            (big/zero-limbs! p words)
+            (store! (index p (/ e 64)) (<< (: 1 u64) (cast u64 (% e 64))))
+            v))
+    :else
+      (block :done
+        (when (and (o/fixnum? b) (<= e 62))
+          (let [(mut acc) 1
+                (mut base) (o/fixnum-value b)
+                (mut n) e
+                (mut ok) true]
+            (while (> n 0)
+              (when (= (& n 1) 1)
+                (if (primitive/imul-overflow? acc base)
+                    (do (set! ok false) (break))
+                    (set! acc (* acc base))))
+              (set! n (>> n 1))
+              (when (> n 0)
+                (if (primitive/imul-overflow? base base)
+                    (do (set! ok false) (break))
+                    (set! base (* base base)))))
+            (when (and ok (o/fits-fixnum? acc))
+              (return-from :done (o/fixnum acc)))))
+        (let [(mut b0) (: 0 u64)
+              vb (limbs-of b (mut b0))
+              rneg (and (.neg vb) (= (& e 1) 1))
+              bits (big/limbs-bit-length (.p vb) (.n vb))
+              cap (+ (/ (* bits e) 64) 4)
+              use-stack (<= (* 3 cap) 1536)
+              mem (if use-stack (primitive/cast (ptr u64) (primitive/alloc-stack-bytes (: 12288 u64))) (big/alloc-u64 (* 3 cap)))
+              (mut acc) mem
+              (mut base) (index mem cap)
+              (mut tmp) (index base cap)
+              (mut accn) 1
+              (mut basen) (.n vb)
+              (mut n) e]
+          (store! (index acc 0) (: 1 u64))
+          (big/copy-limbs! base (.p vb) basen)
+          (while (> n 0)
+            (when (= (& n 1) 1)
+              (let [nextn (big/limbs-mul! tmp acc accn base basen)]
+                (let [swap acc] (set! acc tmp) (set! tmp swap) (set! accn nextn))))
+            (set! n (>> n 1))
+            (when (> n 0)
+              (let [nextn (big/limbs-mul! tmp base basen base basen)]
+                (let [swap base] (set! base tmp) (set! tmp swap) (set! basen nextn)))))
+          (let [res (limbs-to-integer! ctx acc accn rneg false)]
+            (unless use-stack (big/free-u64! mem))
+            res)))))
 
-;;; The integer square root of a non-negative exact integer.
+(defn exact-integer-sqrt! [(ctx (ptr h/Ctx)) (n u64)] (-> u64)
+  (if (o/fixnum? n)
+      (let [v (o/fixnum-value n)
+            (mut s) (cast i64 (math/sqrt (cast f64 v)))]
+        (while (> (* s s) v) (set! s (- s 1)))
+        (while (<= (* (+ s 1) (+ s 1)) v) (set! s (+ s 1)))
+        (h/cons! ctx (o/fixnum s) (o/fixnum (- v (* s s)))))
+      (let [ap (o/bignum-data n)
+            na (o/bignum-length n)
+            scap (+ (/ na 2) 3)
+            sqcap (+ na 2)
+            total (+ scap (+ sqcap na))
+            use-stack (<= total 1024)
+            mem (if use-stack (primitive/cast (ptr u64) (primitive/alloc-stack-bytes (: 8192 u64))) (big/alloc-u64 total))
+            sp mem
+            sqp (index sp scap)
+            rp (index sqp sqcap)
+            sn (big/limbs-isqrt! sp ap na)
+            sqn (big/limbs-mul! sqp sp sn sp sn)
+            rn (big/limbs-sub! rp ap na sqp sqn)
+            mark (h/root-mark ctx)
+            rs (h/protect! ctx (limbs-to-integer! ctx sp sn false false))
+            rr (h/protect! ctx (limbs-to-integer! ctx rp rn false false))
+            pair (h/cons! ctx (h/protected ctx rs) (h/protected ctx rr))]
+        (unless use-stack (big/free-u64! mem))
+        (h/release! ctx mark)
+        pair)))
+
+(defn expt-exact [(ctx (ptr h/Ctx)) (b u64) (e i64)] (-> u64)
+  (if (and (>= e 0) (exact-integer? b))
+      (integer-power! ctx b e)
+      (let [(mut acc) (big/from-i64 1)
+            (mut base) (to-big (numerator-of b))
+            (mut dacc) (big/from-i64 1)
+            (mut dbase) (to-big (denominator-of b))
+            (mut n) (if (< e 0) (- 0 e) e)]
+        (while (> n 0)
+          (when (= (& n 1) 1)
+            (set! acc (big/mul acc base))
+            (set! dacc (big/mul dacc dbase)))
+          (set! n (>> n 1))
+          (when (> n 0)
+            (set! base (big/mul base base))
+            (set! dbase (big/mul dbase dbase))))
+        (if (< e 0)
+            (if (big/zero? acc) (err/raise! ctx (err/message ctx "expt: division by zero")) (ratio! ctx dacc acc false))
+            (ratio! ctx acc dacc false)))))
+
+;;; Return the integer square root of n. The top at most 62 bits give a
+;;; close seed from hardware sqrt. An exact square check rounds that seed
+;;; up over the discarded bits before Newton iteration begins.
 (defn isqrt [(n big/Big)] (-> big/Big)
   (if (big/zero? n)
-      n
-      (let [(mut x) (big/Big :neg false :mag (big/shift-left (.mag (big/from-i64 1)) (+ (/ (big/bit-length (.mag n)) 2) 1)))]
+      (big/from-i64 0)
+      (let [shift (max 0 (/ (+ (- (big/bit-length (.mag n)) 62) 1) 2))
+            (mut leading) (big/shift-right (.mag n) (* 2 shift))
+            top (get leading 0)
+            upper (if (= shift 0) top (+ top 1))
+            floor (cast u64 (math/sqrt (cast f64 upper)))
+            seed (if (< (* floor floor) upper) (+ floor 1) floor)
+            (mut start) (big/from-u64 seed)
+            (mut x) (big/Big :neg false :mag (big/shift-left (.mag start) shift))]
+        (free! (mut leading))
+        (big/big-free! (mut start))
         (loop
           (let [(mut r) (big/from-i64 0)
-                y (big/Big :neg false :mag (big/shift-right (.mag (big/add x (big/quotient n x (mut r)))) 1))]
-            (if (>= (big/cmp y x) 0) (break) (set! x y))))
+                (mut q) (big/quotient n x (mut r))
+                (mut sum) (big/add x q)
+                (mut y) (big/Big :neg false :mag (big/shift-right (.mag sum) 1))]
+            (big/big-free! (mut r))
+            (big/big-free! (mut q))
+            (big/big-free! (mut sum))
+            (if (>= (big/cmp y x) 0)
+                (do (big/big-free! (mut y)) (break))
+                (do (big/big-free! (mut x)) (set! x y)))))
         x)))
 
 ;;; ---- text ----

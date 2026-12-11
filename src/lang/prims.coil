@@ -4,13 +4,15 @@
 ;;; that does whatever no case did, raising the errors.
 ;;;
 ;;;   runtime MODULE                      where the slow paths are
-;;;   prim "NAME" (PARAM …) [slow ROUTINE]
+;;;   prim "NAME" (PARAM …) [try ROUTINE] [slow ROUTINE | error ROUTINE]
 ;;;     case GUARD … => EXPR
 ;;;
 ;;; A guard and an expression are written in the operations of scheme.emit:
 ;;; `op(arg, …)`, a parameter, a number, or an UPPERCASE constant of
 ;;; scheme.objects. A primitive with no slow path must end with a case that
 ;;; has no guards. `do(e, …, e)` is each in turn, its value the last's.
+;;;
+;;; A try routine cannot collect and returns UNDEFINED to invoke the slow path.
 ;;;
 ;;; One file makes two modules: `.prims` the table (names, arities) the
 ;;; expander needs, `.primcode` (whose text is `same FILE.prims`) the code
@@ -29,9 +31,9 @@
 
 (defstruct Expr [(kind i64) (name (slice u8)) (num i64) (first i64) (count i64) (line i64) (col i64)])
 
-(defstruct Case [(guards (ArrayList i64)) (result i64)])
+(defstruct Case [(guards (ArrayList i64)) (result i64) (cold bool)])
 
-(defstruct Prim [(name (slice u8)) (params (ArrayList (slice u8))) (slow (slice u8)) (cases (ArrayList Case)) (line i64)])
+(defstruct Prim [(name (slice u8)) (params (ArrayList (slice u8))) (try-routine (slice u8)) (slow (slice u8)) (error-only bool) (cases (ArrayList Case)) (line i64)])
 
 (defstruct Spec [(runtime (slice u8)) (prims (ArrayList Prim)) (exprs (ArrayList Expr)) (kids (ArrayList i64)) (path (slice u8))])
 
@@ -40,9 +42,13 @@
 (defn op-shape [(name (slice u8))] (-> (slice u8))
   (cond
     (= name "ld") "vi"
+    (= name "buffered-char") "vv"
+    (= name "buffer-ascii!") "vv"
     (= name "ld32") "vi"
     (= name "ld8") "vi"
     (= name "st!") "viv"
+    (= name "st-wb!") "vviv"
+    (= name "st-wb-old!") "vviv"
     (= name "st32!") "viv"
     (= name "st8!") "viv"
     (= name "add") "vv"
@@ -54,6 +60,7 @@
     (= name "shl") "vv"
     (= name "sar") "vv"
     (= name "shr") "vv"
+    (= name "popcnt") "v"
     (= name "eq") "vv"
     (= name "ne") "vv"
     (= name "lt") "vv"
@@ -64,18 +71,66 @@
     (= name "ule") "vv"
     (= name "select") "vvv"
     (= name "bool") "v"
+    (= name "flonums!") "vv"
+    (= name "compnums!") "vv"
+    (= name "f-add") "vv"
+    (= name "f-sub") "vv"
+    (= name "f-mul") "vv"
+    (= name "f-div") "vv"
+    (= name "f-add-if") "vv"
+    (= name "f-add-fi") "vv"
+    (= name "f-sub-if") "vv"
+    (= name "f-sub-fi") "vv"
+    (= name "f-mul-if") "vv"
+    (= name "f-mul-fi") "vv"
+    (= name "f-div-if") "vv"
+    (= name "f-div-fi") "vv"
+    (= name "f-from-fixnum") "v"
+    (= name "f-abs") "v"
+    (= name "f-sqrt") "v"
+    (= name "f-lt") "vv"
+    (= name "f-le") "vv"
+    (= name "f-gt") "vv"
+    (= name "f-ge") "vv"
+    (= name "f-eq") "vv"
+    (= name "f-eq-zero") "v"
+    (= name "f-gt-zero") "v"
+    (= name "f-lt-zero") "v"
+    (= name "f-ge-zero") "v"
+    (= name "c-add") "vv"
+    (= name "c-sub") "vv"
+    (= name "c-mul") "vv"
+    (= name "alloc-compnum") "vv"
+    (= name "alloc-vector") "vv"
     (= name "addo") "vv"
     (= name "subo") "vv"
     (= name "mulo") "vv"
     (= name "alloc-pair") "vv"
+    (= name "alloc-values2") "vv"
+    (= name "string-cmp-fast") "vv"
+    (= name "memq-fast") "vv"
+    (= name "length-fast") "v"
+    (= name "in-bailout?") ""
+    (= name "gc-count") ""
+    (= name "append-vectors") "vv"
+    (= name "copy-subvector") "vvv"
+    (= name "assq-fast") "vv"
+    (= name "non-number-object?") "v"
     (= name "header") "v"
+    (= name "untag-obj") "v"
+    (= name "untag-pair") "v"
     (= name "length") "v"
+    (= name "in-bounds?") "vv"
+    (= name "rt-depth-known?") "v"
+    (= name "ancestor-at-depth") "vv"
     (= name "kind-is") "vi"
     (= name "sdiv") "vv"
     (= name "srem") "vv"
     (= name "mutable-kind-is") "vi"
     (= name "ctx") ""
     (= name "in-heap?") "v"
+    (= name "in-nursery?") "v"
+    (= name "in-old?") "v"
     (= name "fixnum?") "v"
     (= name "pair?") "v"
     (= name "object?") "v"
@@ -139,18 +194,30 @@
               (unless (= (.kind ntok) t/T-STR) (t/die (mut c) ntok "a primitive's name is a string"))
               (let [(mut params) (ArrayList::new [(slice u8)] a)
                     (mut cases) (ArrayList::new [Case] a)
-                    (mut slow) ""]
+                    (mut slow) ""
+                    (mut try-routine) ""
+                    (mut error-only) false]
                 (t/expect! (mut c) "(")
                 (while (not (t/accept! (mut c) ")")) (push! (mut params) (t/name! (mut c) "a parameter")))
-                (when (t/accept! (mut c) "slow") (set! slow (t/name! (mut c) "a routine")))
-                (while (t/accept! (mut c) "case")
-                  (let [(mut guards) (ArrayList::new [i64] a)]
-                    (while (not (t/accept! (mut c) "=>")) (push! (mut guards) (expr! (mut c) (mut s) params)))
-                    (push! (mut cases) (Case :guards guards :result (expr! (mut c) (mut s) params)))))
+                (when (t/accept! (mut c) "try") (set! try-routine (t/name! (mut c) "a non-collecting routine")))
+                (cond
+                  (t/accept! (mut c) "slow") (set! slow (t/name! (mut c) "a routine"))
+                  (t/accept! (mut c) "error") (do (set! error-only true) (set! slow (t/name! (mut c) "an error routine")))
+                  :else (do))
+                (loop
+                  (let [is-cold (t/accept! (mut c) "cold")]
+                    (unless (t/accept! (mut c) "case")
+                      (when is-cold (t/die (mut c) (t/peek (mut c)) "expected case after cold"))
+                      (break))
+                    (let [(mut guards) (ArrayList::new [i64] a)]
+                      (while (not (t/accept! (mut c) "=>")) (push! (mut guards) (expr! (mut c) (mut s) params)))
+                      (push! (mut cases) (Case :guards guards :result (expr! (mut c) (mut s) params) :cold is-cold)))))
+                (when (and (!= try-routine "") (= slow ""))
+                  (t/die (mut c) tok "a try routine needs a slow or error fallback"))
                 (when (and (= (len cases) 0) (= slow "")) (t/die (mut c) tok "a primitive needs a case or a slow path"))
                 (when (and (= slow "") (> (len (.guards (get cases (- (len cases) 1)))) 0))
                   (t/die (mut c) tok "a primitive with no slow path must end with a case that has no guards"))
-                (push! (mut (.prims s)) (Prim :name (.text ntok) :params params :slow slow :cases cases :line (.line tok)))))
+                (push! (mut (.prims s)) (Prim :name (.text ntok) :params params :try-routine try-routine :slow slow :error-only error-only :cases cases :line (.line tok)))))
           :else (t/die (mut c) tok "expected runtime or prim"))))
     (when (= (.runtime s) "") (t/fail-at path 1 1 "say which module the slow paths are in: runtime MODULE"))
     s))
@@ -185,6 +252,41 @@
           (push! (mut parts) ")")
           (cat (slice parts))))))
 
+;;; A normal return proves the first argument is a pair if there is no
+;;; returning fallback and every successful case checks that argument.
+(defn pair-argument? [(s Spec) (p Prim)] (-> bool)
+  (and (= (.try-routine p) "") (> (len (.params p)) 0) (> (len (.cases p)) 0)
+       (or (= (.slow p) "") (.error-only p))
+       (block :all
+         (for c (.cases p)
+           (let [checked (block :case
+                           (for i (.guards c)
+                             (let [g (get (.exprs s) i)]
+                               (when (and (= (.kind g) E-CALL) (= (.name g) "pair?") (= (.count g) 1))
+                                 (let [arg (get (.exprs s) (get (.kids s) (.first g)))]
+                                   (when (and (= (.kind arg) E-PARAM) (= (.name arg) (get (.params p) 0)))
+                                     (return-from :case true))))))
+                           false)]
+             (unless checked (return-from :all false))))
+         true)))
+
+;;; An operation whose inline result updates the heap bump pointer.
+(defn inline-allocation? [(s Spec) (i i64)] (-> bool)
+  (let [x (get (.exprs s) i)]
+    (and (= (.kind x) E-CALL)
+         (let [name (.name x)]
+           (or (= name "alloc-pair") (= name "alloc-values2") (= name "alloc-vector") (= name "alloc-compnum")
+               (= name "f-add") (= name "f-sub") (= name "f-mul") (= name "f-div")
+               (= name "f-add-if") (= name "f-add-fi") (= name "f-sub-if") (= name "f-sub-fi")
+               (= name "f-mul-if") (= name "f-mul-fi") (= name "f-div-if") (= name "f-div-fi")
+               (= name "f-from-fixnum") (= name "f-abs") (= name "f-sqrt")
+               (= name "c-add") (= name "c-sub") (= name "c-mul")
+               (block :found
+                 (for j (range 0 (.count x))
+                   (when (inline-allocation? s (get (.kids s) (+ (.first x) j)))
+                     (return-from :found true)))
+                 false))))))
+
 (defn table-text [(s Spec)] (-> (slice u8))
   (let [(mut o) (t/out-new)
         n (len (.prims s))]
@@ -198,6 +300,18 @@
     (t/emit! (mut o) "(def SLOW [")
     (for p (.prims s) (t/emit! (mut o) (if (= (.slow p) "") "false " "true ")))
     (t/line! (mut o) "])")
+    (t/emit! (mut o) "(def INLINE-ALLOCATION [")
+    (for p (.prims s)
+      (t/emit! (mut o) (block :found
+                         (for c (.cases p)
+                           (when (inline-allocation? s (.result c)) (return-from :found "true ")))
+                         "false ")))
+    (t/line! (mut o) "])")
+    (t/line! (mut o) "(defn inline-allocation? [(i i64)] (-> bool) (get INLINE-ALLOCATION i))")
+    (t/emit! (mut o) "(def PAIR-ARGUMENT [")
+    (for p (.prims s) (t/emit! (mut o) (if (pair-argument? s p) "true " "false ")))
+    (t/line! (mut o) "])")
+    (t/line! (mut o) "(defn pair-argument? [(i i64)] (-> bool) (get PAIR-ARGUMENT i))")
     (t/line! (mut o) "(defn name [(i i64)] (-> (slice u8)) (get NAMES i))")
     (t/line! (mut o) "(defn arity [(i i64)] (-> i64) (get ARITIES i))")
     (t/line! (mut o) "(defn takes? [(i i64) (n i64)] (-> bool) (= (get ARITIES i) n))")
@@ -224,16 +338,21 @@
         (t/line! (mut o) "]")
         (t/line! (mut o) "    (e/prim-begin! g)")
         (for cs (.cases p)
-          (t/line! (mut o) "    (e/case-begin! g)")
-          (for gd (.guards cs) (t/line! (mut o) (cat ["    (e/guard! g " (code sp gd false) ")"])))
+          (t/line! (mut o) (if (.cold cs) "    (e/case-begin-cold! g)" "    (e/case-begin! g)"))
+          (for gd (.guards cs) (t/line! (mut o) (cat ["    (unless (.case-dead g) (e/guard! g " (code sp gd false) "))"])))
           ; A result #t-or-#f, bool(c), can be a branch on c.
           (let [r (get (.exprs sp) (.result cs))]
             (if (and (= (.kind r) E-CALL) (= (.name r) "bool") (= (.count r) 1))
-                (t/line! (mut o) (cat ["    (e/case-end-test! g " (code sp (get (.kids sp) (.first r)) false) ")"]))
-                (t/line! (mut o) (cat ["    (e/case-end! g " (code sp (.result cs) false) ")"])))))
-        (if (= (.slow p) "")
-            (t/line! (mut o) "    (e/no-slow-case! g)")
-            (t/line! (mut o) (cat ["    (e/slow-case! g (primitive/cast (ptr i8) (fnptr-of rt/" (.slow p) ")) args)"])))
+                (t/line! (mut o) (cat ["    (if (.case-dead g) (e/case-end-test! g (e/k g 0)) (e/case-end-test! g " (code sp (get (.kids sp) (.first r)) false) "))"]))
+                (t/line! (mut o) (cat ["    (if (.case-dead g) (e/case-end! g (e/k g 0)) (e/case-end! g " (code sp (.result cs) false) "))"])))))
+        (unless (= (.try-routine p) "")
+          (t/line! (mut o) (cat ["    (e/try-case! g (primitive/cast (ptr i8) (fnptr-of rt/" (.try-routine p) ")) args)"])))
+        (cond
+          (= (.slow p) "") (t/line! (mut o) "    (e/no-slow-case! g)")
+          (.error-only p)
+            (t/line! (mut o) (cat ["    (e/error-case! g (primitive/cast (ptr i8) (fnptr-of rt/" (.slow p) ")) args)"]))
+          :else
+            (t/line! (mut o) (cat ["    (e/slow-case! g (primitive/cast (ptr i8) (fnptr-of rt/" (.slow p) ")) args " (if (or (> (len (.cases p)) 0) (!= (.try-routine p) "")) "true" "false") ")"])))
         (t/line! (mut o) "    (e/prim-end! g)))")))
     (t/line! (mut o) "(defn emit! [(g (ptr e/Gen)) (i i64) (args (slice u32))] (-> u32)")
     (t/emit! (mut o) "  (cond")

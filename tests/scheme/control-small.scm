@@ -34,3 +34,53 @@
 (display (guard (e (#t (list 'outer e)))
   (guard (e ((string? e) 'inner)) (raise 'sym))))
 (newline)
+; Reenter a continuation captured while running a before thunk on wind-in.
+(define (resume-during-winding)
+  (let ((resume #f) (before-k #f) (armed #f) (state (vector #f)) (trace '()))
+    (define (record x) (set! trace (cons x trace)))
+    (dynamic-wind
+      (lambda ()
+        (record (call/cc (lambda (k) (when armed (set! before-k k)) 'before))))
+      (lambda ()
+        (call-with-values
+          (lambda () (call/cc (lambda (k) (set! resume k) (values 'first 1))))
+          (lambda (event n) (record (list event n)))))
+      (lambda () (record 'after)))
+    (cond
+      ((not armed) (set! armed #t) (resume 'second 2))
+      ((not (vector-ref state 0)) (vector-set! state 0 #t) (before-k 'before-again))
+      (else (reverse trace)))))
+(write (resume-during-winding)) (newline)
+; A continuation passed down tail calls must become an ordinary continuation
+; before an unknown receiver can store it. Replaying an inner continuation
+; must hand the receiver the same outer procedure.
+(let ((inner #f) (first #f) (phase (vector 0)))
+  (define (expose k)
+    (if first (eq? first k) (begin (set! first k) 'initial)))
+  (define (relay n k)
+    (if (= n 0) (expose k) (relay (- n 1) k)))
+  (let ((result (call/cc (lambda (k)
+                           (call/cc (lambda (again) (set! inner again)))
+                           (relay 5000 k)))))
+    (write result) (newline)
+    (cond ((= (vector-ref phase 0) 0) (vector-set! phase 0 1) (inner #f))
+          ((= (vector-ref phase 0) 1) (vector-set! phase 0 2) (first 'returned)))))
+; A reified tail continuation must still wind across its original boundary.
+(let ((saved #f) (again? (vector #f)) (events '()))
+  (define (record x) (set! events (cons x events)))
+  (define (save k) (set! saved k) 'first)
+  (dynamic-wind
+    (lambda () (record 'in))
+    (lambda () (record (call/cc (lambda (k) (save k)))))
+    (lambda () (record 'out)))
+  (if (vector-ref again? 0)
+      (begin (write (reverse events)) (newline))
+      (begin (vector-set! again? 0 #t) (saved 'second))))
+; A direct call with a literal callback must honor a replacement operator.
+(define select-continuation call/cc)
+(define (use-selected)
+  (list 'result (select-continuation (lambda (k) (k 'normal)))))
+(write (use-selected)) (newline)
+(set! select-continuation (lambda (callback)
+                           (callback (lambda (x) (list 'replacement x)))))
+(write (use-selected)) (newline)

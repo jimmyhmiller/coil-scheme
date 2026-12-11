@@ -2,7 +2,11 @@
 ;;; the collector.
 ;;;
 ;;; The collector is Cheney's: live objects are copied from one space to the
-;;; other, breadth first, and the copies scanned in order. What it starts from
+;;; other, breadth first, and the copies scanned in order. It is generational:
+;;; objects are made in the young region's eden, and a minor collection copies
+;;; what is live there into a survivor space, and what is live in the survivor
+;;; space into old-space, so an object is promoted only once it has lived
+;;; through two minor collections (see minor-collect!). What it starts from
 ;;; (its roots) is the Scheme stack up to `(.top ctx)`, the global cells, the
 ;;; runtime's root stack, and the context's own value fields. Objects in the
 ;;; immortal space (symbols, global cells, the program's literals) are never
@@ -13,10 +17,10 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.hashmap" :use [HashMap])
-(import "coil.str" :as str :use [keyops])
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "coil.os" :as os)
+(import "coil.libc" :as libc)
 (import "scheme.objects" :as o)
 
 (extern calloc :cc (cc/C) [u64 u64] (-> (ptr i8)))
@@ -29,29 +33,65 @@
 ;;; fields at fixed offsets (the CTX- constants below): keep them first and in
 ;;; this order.
 (defstruct Ctx
-  [(hp (ptr u64))            ; the next free word of the heap
-   (limit (ptr u64))         ; the end of the heap's current space
-   (top (ptr u64))           ; the first word above the live part of the Scheme stack
-   (stack-base (ptr u64))
-   (stack-limit (ptr u64))   ; frames must end this far below the stack's end
-   (pending u64)             ; an object runtime code raised, for compiled code to raise
-   (scratch u64)             ; a value runtime code hands to compiled code
-   (space (ptr u64))         ; the current space and its size in words
-   (aux u64)                 ; a raw word runtime code hands to compiled code
-   (native-base u64)         ; where on the native stack Scheme was entered: what a continuation copies up to
+  [(hp (ptr u64))            ; 0: the next free word of the nursery
+   (limit (ptr u64))         ; 8: the end of the nursery (or hp under stress)
+   (top (ptr u64))           ; 16: the first word above the live part of the Scheme stack
+   (stack-base (ptr u64))    ; 24
+   (stack-limit (ptr u64))   ; 32: frames must end this far below the stack's end
+   (pending u64)             ; 40: an object runtime code raised, for compiled code to raise
+   (scratch u64)             ; 48: a value runtime code hands to compiled code
+   (space (ptr u64))         ; 56: the nursery base
+   (aux u64)                 ; 64: a raw word runtime code hands to compiled code
+   (native-base u64)         ; 72: where on the native stack Scheme was entered
+   (nursery-bytes u64)       ; 80: nursery size in bytes (for inline write barrier)
+   (old-space (ptr u64))     ; 88: current old-generation semispace base
+   (old-limit (ptr u64))     ; 96: end of current old-generation semispace
+   (rem-hp (ptr u64))        ; 104: next free slot in remembered set
+   (rem-limit (ptr u64))     ; 112: end of remembered set buffer
+   (rt-table (ptr u64))      ; 120: runtime routine address table (keeps 64-bit addresses out of hot prologues)
+   (guards (ptr u64))        ; 128: validity words (guard-slot!): 0 while the code that checks one may still assume what it assumed
+   (collections i64)         ; 136: collections finished, minor and major (%gc-count)
    ; The rest is the runtime's own.
+   (guard-count i64)
+   (guard-cap i64)
+   (guard-head (HashMap u64 i64)) ; a watched cell -> its first dependence edge
+   (guard-edge-slot (ArrayList i64))
+   (guard-edge-next (ArrayList i64))
+   (rt-count i64)
+   (rt-cap i64)
    (stack-words i64)
-   (space-words i64)
-   (spare (ptr u64))         ; the other semispace, collected into next, and its size in words
+   (space-words i64)         ; nursery size in words
+   (old-hp (ptr u64))        ; next free word in old-space
+   (old-words i64)
+   (spare (ptr u64))         ; the other old-generation semispace
    (spare-words i64)
+   (rem-base (ptr u64))
+   (rem-cap i64)
    (roots (ArrayList u64))
    (cells (ArrayList u64))
-   (symbols (HashMap (slice u8) u64))
+   (symbols (HashMap (slice u8) u64)) ; a key is a view of text intern! copied and never frees
+   (sym-buf (ArrayList u8))
    (immortal-hp (ptr u64))
    (immortal-end (ptr u64))
    (stress bool)
-   (collections i64)
-   (copied-words i64)])
+   ; The young region is eden (`space`, `space-words`) and then two survivor
+   ; spaces of `surv-words` each: compiled code's write barrier and
+   ; in-space? take all of it, `nursery-bytes`, as young.
+   (surv-words i64)
+   (surv-from (ptr u64))     ; the survivor space holding the last minor collection's survivors
+   (surv-hp (ptr u64))       ; the end of those
+   (surv-to (ptr u64))       ; the other survivor space, empty between collections
+   (surv-to-hp (ptr u64))    ; during a minor collection: the next free word of surv-to
+   ; The objects made straight in old-space since the last collection, which
+   ; their makers fill without the write barrier: the next minor collection
+   ; takes every slot of each as remembered.
+   (fresh-large (ArrayList u64))
+   (minor-since-major i64)
+   (copied-words i64)
+   ; Every weak pair and ephemeron, in two lists (see "weak pairs" below):
+   ; the young ones and those holding a young key or value, and the rest.
+   (weak-young (ArrayList u64))
+   (weak-old (ArrayList u64))])
 
 (const CTX-HP 0)
 (const CTX-LIMIT 8)
@@ -62,6 +102,14 @@
 (const CTX-SCRATCH 48)
 (const CTX-SPACE 56)
 (const CTX-AUX 64)
+(const CTX-NURSERY-BYTES 80)
+(const CTX-OLD-SPACE 88)
+(const CTX-OLD-LIMIT 96)
+(const CTX-REM-HP 104)
+(const CTX-REM-LIMIT 112)
+(const CTX-RT-TABLE 120)
+(const CTX-GUARDS 128)
+(const CTX-COLLECTIONS 136)
 
 ;;; Room kept above every frame for the frame of the call it makes.
 (const STACK-SLACK 4096)
@@ -81,20 +129,97 @@
 
 (extern mmap :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
 
+(const REM-INITIAL 16384)
+
 (defn ctx-new [(heap-words i64) (stack-words i64)] (-> (ptr Ctx))
   (let [a (malloc-allocator)
-        space (words heap-words)
+        surv-words (/ heap-words 4)
+        nursery (words (+ heap-words (* 2 surv-words)))
+        old-sz (* 8 heap-words)
+        old (words old-sz)
+        spare (words old-sz)
+        rem (words REM-INITIAL)
+        rtab (words 256)
+        guards (words 1024)
         stack (reserve-stack stack-words)]
     (alloc/box! a Ctx
-                (Ctx :hp space :limit (index space heap-words) :top stack
+                (Ctx :hp nursery :limit (index nursery heap-words) :top stack
                      :stack-base stack :stack-limit (index stack (- stack-words STACK-SLACK))
-                     :pending o/FALSE :scratch o/FALSE :space space :aux 0 :native-base 0 :stack-words stack-words
-                     :space-words heap-words :spare (words heap-words) :spare-words heap-words
+                     :pending o/FALSE :scratch o/FALSE :space nursery :aux 0 :native-base 0
+                     :nursery-bytes (cast u64 (* (+ heap-words (* 2 surv-words)) 8))
+                     :old-space old :old-limit (index old old-sz)
+                     :rem-hp rem :rem-limit (index rem REM-INITIAL)
+                     :rt-table rtab :guards guards :guard-count 1 :guard-cap 1024
+                     :guard-head (HashMap::new [u64 i64] a)
+                     :guard-edge-slot (ArrayList::new [i64] a) :guard-edge-next (ArrayList::new [i64] a)
+                     :rt-count 0 :rt-cap 256
+                     :stack-words stack-words :space-words heap-words
+                     :old-hp old :old-words old-sz :spare spare :spare-words old-sz
+                     :rem-base rem :rem-cap REM-INITIAL
                      :roots (ArrayList::new [u64] a) :cells (ArrayList::new [u64] a)
-                     :symbols (HashMap::new [(slice u8) u64] a (keyops))
+                     :symbols (HashMap::new [(slice u8) u64] a)
+                     :sym-buf (ArrayList::new [u8] a)
                      :immortal-hp (primitive/cast (ptr u64) 0) :immortal-end (primitive/cast (ptr u64) 0)
-                     :stress (!= (primitive/cast u64 (os/getenv c"SCHEME_GC_STRESS")) 0)
-                     :collections 0 :copied-words 0))))
+                     :stress (!= (primitive/cast u64 (libc/getenv c"SCHEME_GC_STRESS")) 0)
+                     :surv-words surv-words
+                     :surv-from (index nursery heap-words) :surv-hp (index nursery heap-words)
+                     :surv-to (index nursery (+ heap-words surv-words))
+                     :surv-to-hp (index nursery (+ heap-words surv-words))
+                     :fresh-large (ArrayList::new [u64] a)
+                     :minor-since-major 0 :collections 0 :copied-words 0
+                     :weak-young (ArrayList::new [u64] a) :weak-old (ArrayList::new [u64] a)))))
+
+;;; ---- guards on global cells ----
+;;; Compiled code may assume what a global cell holds -- that a procedure it
+;;; inlined is still the cell's value, or that what the cell holds does not
+;;; collect. Each compiled unit that does checks one validity word of its own,
+;;; a slot of (.guards ctx), and each cell such an assumption rests on is
+;;; watched (FLAG-WATCHED) and lists the slots of the units that rely on it.
+;;; Changing a watched cell sets those slots, and only those, and forgets
+;;; them; code compiled later watches the cell anew.
+
+;;; A new validity word, valid. Slot 0 is never used.
+(defn guard-slot! [(ctx (ptr Ctx))] (-> i64)
+  (when (>= (.guard-count ctx) (.guard-cap ctx))
+    (let [cap (* 2 (.guard-cap ctx))
+          p (primitive/cast (ptr u64) (realloc (primitive/cast (ptr i8) (.guards ctx)) (cast u64 (* cap 8))))]
+      (when (= (primitive/cast u64 p) 0) (panic "scheme: out of memory (guard slots)"))
+      (set! (.guards ctx) p)
+      (set! (.guard-cap ctx) cap)))
+  (let [s (.guard-count ctx)]
+    (store! (index (.guards ctx) s) 0)
+    (set! (.guard-count ctx) (+ s 1))
+    s))
+
+(defn guard-valid? [(ctx (ptr Ctx)) (slot i64)] (-> bool)
+  (= (load (index (.guards ctx) slot)) 0))
+
+;;; Code checking `slot` relies on what `cell` holds now.
+(defn guard-depend! [(ctx (ptr Ctx)) (cell u64) (slot i64)] (-> void)
+  (o/set-flag! cell o/FLAG-WATCHED)
+  (let [head (match (get (.guard-head ctx) cell) (Some [e] e) (None [] -1))]
+    (unless (and (>= head 0) (= (get (.guard-edge-slot ctx) head) slot))
+      (push! (mut (.guard-edge-slot ctx)) slot)
+      (push! (mut (.guard-edge-next ctx)) head)
+      (set! (mut (.guard-head ctx)) cell (- (len (.guard-edge-slot ctx)) 1)))))
+
+;;; How many still-valid slots rely on `cell`.
+(defn guard-dependents [(ctx (ptr Ctx)) (cell u64)] (-> i64)
+  (let [(mut e) (match (get (.guard-head ctx) cell) (Some [e] e) (None [] -1))
+        (mut n) 0]
+    (while (>= e 0)
+      (when (guard-valid? ctx (get (.guard-edge-slot ctx) e)) (set! n (+ n 1)))
+      (set! e (get (.guard-edge-next ctx) e)))
+    n))
+
+;;; `cell` is about to change: what relied on it may no longer.
+(defn guard-invalidate! [(ctx (ptr Ctx)) (cell u64)] (-> void)
+  (let [(mut e) (match (get (.guard-head ctx) cell) (Some [e] e) (None [] -1))]
+    (while (>= e 0)
+      (store! (index (.guards ctx) (get (.guard-edge-slot ctx) e)) 1)
+      (set! e (get (.guard-edge-next ctx) e))))
+  (remove! (mut (.guard-head ctx)) cell)
+  (primitive/store! (o/object-address cell) (& (o/header-of cell) (^ o/FLAG-WATCHED (: 0xFFFFFFFFFFFFFFFF u64)))))
 
 ;;; ---- the runtime's roots ----
 
@@ -141,12 +266,53 @@
     (store! (index p 1) d)
     (o/pair-value p)))
 
-;;; ---- allocation ----
+;;; ---- allocation & write barrier ----
+
+(defn in-nursery-addr? [(ctx (ptr Ctx)) (a u64)] (-> bool)
+  (let [lo (primitive/cast u64 (.space ctx))]
+    (< (primitive/isub a lo) (.nursery-bytes ctx))))
+
+(defn in-old-addr? [(ctx (ptr Ctx)) (a u64)] (-> bool)
+  (let [lo (primitive/cast u64 (.old-space ctx))
+        hi (primitive/cast u64 (.old-limit ctx))]
+    (and (>= a lo) (< a hi))))
 
 (defn in-space? [(ctx (ptr Ctx)) (p (ptr u64))] (-> bool)
-  (let [a (primitive/cast u64 p)
-        lo (primitive/cast u64 (.space ctx))]
-    (and (>= a lo) (< a (primitive/cast u64 (index (.space ctx) (.space-words ctx)))))))
+  (let [a (primitive/cast u64 p)]
+    (or (in-nursery-addr? ctx a) (in-old-addr? ctx a))))
+
+(defn remember-slow! :cc (cc/C) [(ctx (ptr Ctx)) (slot u64)] (-> u64)
+  (when (= (primitive/cast u64 (.rem-hp ctx)) (primitive/cast u64 (.rem-limit ctx)))
+    (let [old-cap (.rem-cap ctx)
+          new-cap (* 2 old-cap)
+          new-buf (primitive/cast (ptr u64) (realloc (primitive/cast (ptr i8) (.rem-base ctx)) (cast u64 (* new-cap 8))))]
+      (when (= (primitive/cast u64 new-buf) 0) (panic "scheme: out of memory (remembered set)"))
+      (set! (.rem-base ctx) new-buf)
+      (set! (.rem-hp ctx) (index new-buf old-cap))
+      (set! (.rem-limit ctx) (index new-buf new-cap))
+      (set! (.rem-cap ctx) new-cap)))
+  (store! (.rem-hp ctx) slot)
+  (set! (.rem-hp ctx) (index (.rem-hp ctx) 1))
+  0)
+
+(defn write-barrier! [(ctx (ptr Ctx)) (obj u64) (slot (ptr u64)) (val u64)] (-> void)
+  (when (and (not (in-nursery-addr? ctx obj)) (in-nursery-addr? ctx val))
+    (let [rhp (.rem-hp ctx)]
+      (if (= (primitive/cast u64 rhp) (primitive/cast u64 (.rem-limit ctx)))
+          (do (remember-slow! ctx (primitive/cast u64 slot)) (do))
+          (do (store! rhp (primitive/cast u64 slot))
+              (set! (.rem-hp ctx) (index rhp 1)))))))
+
+(extern memmove :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+
+;;; Copies n values from `from` to `to` (which may overlap), the slots of
+;;; object `obj`, keeping the remembered set right.
+(defn copy-values! [(ctx (ptr Ctx)) (obj u64) (to (ptr u64)) (from (ptr u64)) (n i64)] (-> void)
+  (when (> n 0)
+    (memmove (primitive/cast (ptr i8) to) (primitive/cast (ptr i8) from) (cast u64 (* n 8)))
+    (unless (in-nursery-addr? ctx obj)
+      (for i (range 0 n)
+        (write-barrier! ctx obj (index to i) (load (index to i)))))))
 
 (defn fill-values! [(p (ptr u64)) (h u64)] (-> void)
   (let [start (o/value-start h)]
@@ -154,14 +320,27 @@
 
 ;;; `n` words of the heap, collecting first if there is not room.
 (defn heap-words! [(ctx (ptr Ctx)) (n i64)] (-> (ptr u64))
-  (when (or (.stress ctx)
-            (> (primitive/cast u64 (index (.hp ctx) n)) (primitive/cast u64 (.limit ctx))))
-    (collect! ctx n))
-  (let [p (.hp ctx)]
-    (set! (.hp ctx) (index p n))
-    ; Under stress no room is left, so compiled code's next allocation collects too.
-    (when (.stress ctx) (set! (.limit ctx) (.hp ctx)))
-    p))
+  (let [large (> n (/ (.space-words ctx) 4))]
+    (if large
+        ; Made straight in old-space, where callers fill it without the write
+        ; barrier (rt-make-vector, rt-vector-args, a continuation's stack
+        ; copy), before anything else is allocated: so the next minor
+        ; collection scans all of it (`fresh-large`).
+        (do (when (> (primitive/cast u64 (index (.old-hp ctx) n)) (primitive/cast u64 (.old-limit ctx)))
+              (major-collect! ctx n))
+            (let [p (.old-hp ctx)]
+              (set! (.old-hp ctx) (index p n))
+              (push! (mut (.fresh-large ctx)) (primitive/cast u64 p))
+              (when (.stress ctx) (set! (.limit ctx) (.hp ctx)))
+              p))
+        (do (when (or (.stress ctx)
+                      (> (primitive/cast u64 (index (.hp ctx) n)) (primitive/cast u64 (.limit ctx))))
+              (collect! ctx n))
+            (let [p (.hp ctx)]
+              (set! (.hp ctx) (index p n))
+              ; Under stress no room is left, so compiled code's next allocation collects too.
+              (when (.stress ctx) (set! (.limit ctx) (.hp ctx)))
+              p)))))
 
 ;;; A new object of a kind that holds no values, its words left as they are
 ;;; (the collector never reads them): for one the caller fills completely.
@@ -192,123 +371,582 @@
     (release! ctx mark)
     (o/pair-value p)))
 
-;;; ---- the collector ----
+;;; ---- the generational collector ----
 
-;;; The word at `slot`, if it points into the old space, made to point to its
-;;; object's copy, the object copied if it has not been.
-(defn forward! [(ctx (ptr Ctx)) (old-lo u64) (old-hi u64) (slot (ptr u64))] (-> void)
+;;; Copy one object from [lo, hi) into `(.old-hp ctx)`.
+(defn forward-to-old! [(ctx (ptr Ctx)) (lo u64) (hi u64) (slot (ptr u64))] (-> void)
+  (let [v (load slot)
+        sz (primitive/isub hi lo)]
+    (when (!= (& v 1) 0)
+      (cond
+        (o/pair? v)
+          (let [p (o/pair-address v)
+                a (primitive/cast u64 p)]
+            (when (< (primitive/isub a lo) sz)
+              (let [first (load p)]
+                (if (and (o/header? first) (= (o/header-kind first) o/KIND-FORWARD))
+                    (store! slot (load (index p 1)))
+                    (let [q (.old-hp ctx)]
+                      (store! q first)
+                      (store! (index q 1) (load (index p 1)))
+                      (set! (.old-hp ctx) (index q 2))
+                      (let [moved (o/pair-value q)]
+                        (store! p (o/header o/KIND-FORWARD 0 0))
+                        (store! (index p 1) moved)
+                        (store! slot moved)))))))
+        (o/object? v)
+          (let [p (o/object-address v)
+                a (primitive/cast u64 p)]
+            (when (< (primitive/isub a lo) sz)
+              (let [h (load p)]
+                (if (= (o/header-kind h) o/KIND-FORWARD)
+                    (store! slot (load (index p 1)))
+                    (let [n (o/object-words h)
+                          q (.old-hp ctx)]
+                      (if (<= n 16)
+                          (for i (range 0 n) (store! (index q i) (load (index p i))))
+                          (do (memcpy (primitive/cast (ptr i8) q) (primitive/cast (ptr i8) p) (cast u64 (* n 8))) (do)))
+                      (set! (.old-hp ctx) (index q n))
+                      (let [moved (o/object-value q)]
+                        (store! p (o/header o/KIND-FORWARD 0 0))
+                        (store! (index p 1) moved)
+                        (store! slot moved)))))))
+        :else (do)))))
+
+;;; Copy one object from either nursery [nlo, nhi) or old-space [olo, ohi) into `(.old-hp ctx)`.
+(defn forward-major! [(ctx (ptr Ctx)) (nlo u64) (nhi u64) (olo u64) (ohi u64) (slot (ptr u64))] (-> void)
+  (let [v (load slot)
+        nsz (primitive/isub nhi nlo)
+        osz (primitive/isub ohi olo)]
+    (when (!= (& v 1) 0)
+      (cond
+        (o/pair? v)
+          (let [p (o/pair-address v)
+                a (primitive/cast u64 p)]
+            (when (or (< (primitive/isub a nlo) nsz) (< (primitive/isub a olo) osz))
+              (let [first (load p)]
+                (if (and (o/header? first) (= (o/header-kind first) o/KIND-FORWARD))
+                    (store! slot (load (index p 1)))
+                    (let [q (.old-hp ctx)]
+                      (store! q first)
+                      (store! (index q 1) (load (index p 1)))
+                      (set! (.old-hp ctx) (index q 2))
+                      (let [moved (o/pair-value q)]
+                        (store! p (o/header o/KIND-FORWARD 0 0))
+                        (store! (index p 1) moved)
+                        (store! slot moved)))))))
+        (o/object? v)
+          (let [p (o/object-address v)
+                a (primitive/cast u64 p)]
+            (when (or (< (primitive/isub a nlo) nsz) (< (primitive/isub a olo) osz))
+              (let [h (load p)]
+                (if (= (o/header-kind h) o/KIND-FORWARD)
+                    (store! slot (load (index p 1)))
+                    (let [n (o/object-words h)
+                          q (.old-hp ctx)]
+                      (if (<= n 16)
+                          (for i (range 0 n) (store! (index q i) (load (index p i))))
+                          (do (memcpy (primitive/cast (ptr i8) q) (primitive/cast (ptr i8) p) (cast u64 (* n 8))) (do)))
+                      (set! (.old-hp ctx) (index q n))
+                      (let [moved (o/object-value q)]
+                        (store! p (o/header o/KIND-FORWARD 0 0))
+                        (store! (index p 1) moved)
+                        (store! slot moved)))))))
+        :else (do)))))
+
+(defn scan-minor! [(ctx (ptr Ctx)) (lo u64) (hi u64) (from (ptr u64))] (-> void)
+  (let [(mut scan) from
+        sz (primitive/isub hi lo)]
+    (while (< (primitive/cast u64 scan) (primitive/cast u64 (.old-hp ctx)))
+      (let [w (load (index scan 0))]
+        (if (o/header? w)
+            (let [start (o/value-start w)]
+              (for i (range start (+ start (o/value-words w)))
+                (let [slot (index scan i)
+                      v (load slot)]
+                  (when (and (!= (& v 1) 0) (< (primitive/isub v lo) sz))
+                    (forward-to-old! ctx lo hi slot))))
+              (set! scan (index scan (o/object-words w))))
+            (do (when (and (!= (& w 1) 0) (< (primitive/isub w lo) sz))
+                  (forward-to-old! ctx lo hi scan))
+                (let [s1 (index scan 1)
+                      w1 (load s1)]
+                  (when (and (!= (& w1 1) 0) (< (primitive/isub w1 lo) sz))
+                    (forward-to-old! ctx lo hi s1)))
+                (set! scan (index scan 2))))))))
+
+(defn scan-major! [(ctx (ptr Ctx)) (nlo u64) (nhi u64) (olo u64) (ohi u64) (from (ptr u64))] (-> void)
+  (let [(mut scan) from]
+    (while (< (primitive/cast u64 scan) (primitive/cast u64 (.old-hp ctx)))
+      (let [w (load (index scan 0))]
+        (if (o/header? w)
+            (let [start (o/value-start w)]
+              (for i (range start (+ start (o/value-words w)))
+                (let [slot (index scan i)]
+                  (when (!= (& (load slot) 1) 0)
+                    (forward-major! ctx nlo nhi olo ohi slot))))
+              (set! scan (index scan (o/object-words w))))
+            (do (when (!= (& w 1) 0)
+                  (forward-major! ctx nlo nhi olo ohi scan))
+                (let [s1 (index scan 1)]
+                  (when (!= (& (load s1) 1) 0)
+                    (forward-major! ctx nlo nhi olo ohi s1)))
+                (set! scan (index scan 2))))))))
+
+;;; ---- minor collections ----
+;;;
+;;; What a minor collection copies is what is live in eden [elo, elo+esz) and
+;;; in the from-survivor space [flo, flo+fsz). An eden object goes to the
+;;; to-survivor space while there is room there, and anything else to
+;;; old-space.
+;;;
+;;; Promoting every survivor at once kept dead old objects' young referents
+;;; alive: a lazy sequence's cell, live when a collection came and so old, is
+;;; later forced, its new rest remembered, and the whole chain made after it
+;;; then survives the next collection through that dead cell. Ageing, the cell
+;;; the program is at waits in a survivor space, young, and is gone by the
+;;; next collection.
+;;;
+;;; An object too big for eden is made in old-space. Promoting everything young
+;;; first, so that no slot of it could point to a young object unremembered,
+;;; set that going: the cell the program was at was made old. The next minor
+;;; collection instead takes the new object's slots as remembered.
+
+;;; Where an object of `n` words that is moving goes.
+(defn young-dest! [(ctx (ptr Ctx)) (to-survivor bool) (n i64)] (-> (ptr u64))
+  (let [q (.surv-to-hp ctx)
+        end (index (.surv-to ctx) (.surv-words ctx))]
+    (if (and to-survivor (<= (primitive/cast u64 (index q n)) (primitive/cast u64 end)))
+        (do (set! (.surv-to-hp ctx) (index q n)) q)
+        (let [o (.old-hp ctx)]
+          (set! (.old-hp ctx) (index o n))
+          o))))
+
+;;; Move what `slot` points to, if it is in eden or the from-survivor space.
+(defn forward-young! [(ctx (ptr Ctx)) (slot (ptr u64)) (elo u64) (esz u64) (flo u64) (fsz u64)] (-> void)
   (let [v (load slot)]
-    (cond
-      (o/pair? v)
-        (let [p (o/pair-address v)
-              a (primitive/cast u64 p)]
-          (when (and (>= a old-lo) (< a old-hi))
-            (let [first (load p)]
-              (if (and (o/header? first) (= (o/header-kind first) o/KIND-FORWARD))
-                  (store! slot (load (index p 1)))
-                  (let [q (.hp ctx)]
-                    (store! q first)
-                    (store! (index q 1) (load (index p 1)))
-                    (set! (.hp ctx) (index q 2))
-                    (let [moved (o/pair-value q)]
-                      (store! p (o/header o/KIND-FORWARD 0 0))
-                      (store! (index p 1) moved)
-                      (store! slot moved)))))))
-      (o/object? v)
-        (let [p (o/object-address v)
-              a (primitive/cast u64 p)]
-          (when (and (>= a old-lo) (< a old-hi))
-            (let [h (load p)]
-              (if (= (o/header-kind h) o/KIND-FORWARD)
-                  (store! slot (load (index p 1)))
-                  (let [n (o/object-words h)
-                        q (.hp ctx)]
-                    (memcpy (primitive/cast (ptr i8) q) (primitive/cast (ptr i8) p) (cast u64 (* n 8)))
-                    (set! (.hp ctx) (index q n))
-                    (let [moved (o/object-value q)]
-                      (store! p (o/header o/KIND-FORWARD 0 0))
-                      (store! (index p 1) moved)
-                      (store! slot moved)))))))
-      :else (do))))
+    (when (!= (& v 1) 0)
+      (cond
+        (o/pair? v)
+          (let [p (o/pair-address v)
+                a (primitive/cast u64 p)
+                in-eden (< (primitive/isub a elo) esz)]
+            (when (or in-eden (< (primitive/isub a flo) fsz))
+              (let [first (load p)]
+                (if (and (o/header? first) (= (o/header-kind first) o/KIND-FORWARD))
+                    (store! slot (load (index p 1)))
+                    (let [q (young-dest! ctx in-eden 2)]
+                      (store! q first)
+                      (store! (index q 1) (load (index p 1)))
+                      (let [moved (o/pair-value q)]
+                        (store! p (o/header o/KIND-FORWARD 0 0))
+                        (store! (index p 1) moved)
+                        (store! slot moved)))))))
+        (o/object? v)
+          (let [p (o/object-address v)
+                a (primitive/cast u64 p)
+                in-eden (< (primitive/isub a elo) esz)]
+            (when (or in-eden (< (primitive/isub a flo) fsz))
+              (let [h (load p)]
+                (if (= (o/header-kind h) o/KIND-FORWARD)
+                    (store! slot (load (index p 1)))
+                    (let [n (o/object-words h)
+                          q (young-dest! ctx in-eden n)]
+                      (if (<= n 16)
+                          (for i (range 0 n) (store! (index q i) (load (index p i))))
+                          (do (memcpy (primitive/cast (ptr i8) q) (primitive/cast (ptr i8) p) (cast u64 (* n 8))) (do)))
+                      (let [moved (o/object-value q)]
+                        (store! p (o/header o/KIND-FORWARD 0 0))
+                        (store! (index p 1) moved)
+                        (store! slot moved)))))))
+        :else (do)))))
 
-;;; Copies everything live into the spare space, which is made big enough for
-;;; it and `need` more words; the old space becomes the spare.
-(defn collect! [(ctx (ptr Ctx)) (need i64)] (-> void)
-  (let [old (.space ctx)
-        old-words (.space-words ctx)
-        ; Room for everything that might be live: all of this space. Room for
-        ; what is asked for is made after, if what is live leaves too little.
-        size (take-spare! ctx old-words)
-        new (.spare ctx)
-        lo (primitive/cast u64 old)
-        hi (primitive/cast u64 (index old old-words))]
-    (set! (.hp ctx) new)
-    ; The roots.
+;;; `slot`, of an object that is not young, now points into the to-survivor
+;;; space [tlo, tlo+tsz): the next minor collection must find it there.
+(defn remember-young! [(ctx (ptr Ctx)) (slot (ptr u64)) (tlo u64) (tsz u64)] (-> void)
+  (let [v (load slot)]
+    (when (and (!= (& v 1) 0) (< (primitive/isub v tlo) tsz))
+      (let [rhp (.rem-hp ctx)]
+        (if (= (primitive/cast u64 rhp) (primitive/cast u64 (.rem-limit ctx)))
+            (do (remember-slow! ctx (primitive/cast u64 slot)) (do))
+            (do (store! rhp (primitive/cast u64 slot))
+                (set! (.rem-hp ctx) (index rhp 1))))))))
+
+;;; The objects copied from `from` on into old-space (`old` true) or the
+;;; to-survivor space, up to where that space is filled now: each one's values
+;;; moved, and an old one's that now point into the survivor space remembered.
+;;; Returns where it stopped.
+(defn scan-young! [(ctx (ptr Ctx)) (from (ptr u64)) (old bool)
+                   (elo u64) (esz u64) (flo u64) (fsz u64) (tlo u64) (tsz u64)] (-> (ptr u64))
+  (let [(mut scan) from
+        ylo (primitive/cast u64 (.space ctx))
+        ysz (.nursery-bytes ctx)]
+    (while (< (primitive/cast u64 scan)
+              (primitive/cast u64 (if old (.old-hp ctx) (.surv-to-hp ctx))))
+      (let [w (load (index scan 0))]
+        (if (o/header? w)
+            (let [start (o/value-start w)]
+              (for i (range start (+ start (o/value-words w)))
+                (let [slot (index scan i)
+                      v (load slot)]
+                  (when (and (!= (& v 1) 0) (< (primitive/isub v ylo) ysz))
+                    (forward-young! ctx slot elo esz flo fsz)
+                    (when old (remember-young! ctx slot tlo tsz)))))
+              (set! scan (index scan (o/object-words w))))
+            (let [s1 (index scan 1)
+                  w1 (load s1)]
+              (when (and (!= (& w 1) 0) (< (primitive/isub w ylo) ysz))
+                (forward-young! ctx scan elo esz flo fsz)
+                (when old (remember-young! ctx scan tlo tsz)))
+              (when (and (!= (& w1 1) 0) (< (primitive/isub w1 ylo) ysz))
+                (forward-young! ctx s1 elo esz flo fsz)
+                (when old (remember-young! ctx s1 tlo tsz)))
+              (set! scan (index scan 2))))))
+    scan))
+
+;;; Minor collection: what is live in eden ages into a survivor space, and what
+;;; lived through the last one too is promoted.
+(defn minor-collect! [(ctx (ptr Ctx)) (need i64)] (-> void)
+  (let [used (+ (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 (.space ctx))) 8)
+                (/ (- (primitive/cast i64 (.surv-hp ctx)) (primitive/cast i64 (.surv-from ctx))) 8))
+        old-free (/ (- (primitive/cast i64 (.old-limit ctx)) (primitive/cast i64 (.old-hp ctx))) 8)]
+    (if (or (< old-free used)
+            (and (.stress ctx) (>= (.minor-since-major ctx) 7)))
+        (major-collect! ctx need)
+        (let [elo (primitive/cast u64 (.space ctx))
+              esz (cast u64 (* 8 (.space-words ctx)))
+              flo (primitive/cast u64 (.surv-from ctx))
+              fsz (primitive/isub (primitive/cast u64 (.surv-hp ctx)) flo)
+              tlo (primitive/cast u64 (.surv-to ctx))
+              tsz (cast u64 (* 8 (.surv-words ctx)))
+              start (.old-hp ctx)]
+          (set! (.surv-to-hp ctx) (.surv-to ctx))
+          (let [(mut p) (.stack-base ctx)
+                ylo (primitive/cast u64 (.space ctx))
+                ysz (.nursery-bytes ctx)]
+            (while (< (primitive/cast u64 p) (primitive/cast u64 (.top ctx)))
+              (let [v (load (index p 0))]
+                (when (and (!= (& v 1) 0) (< (primitive/isub v ylo) ysz))
+                  (forward-young! ctx p elo esz flo fsz)))
+              (set! p (index p 1))))
+          (let [roots (primitive/cast (ptr u64) (.data (.roots ctx)))]
+            (for i (range 0 (len (.roots ctx)))
+              (forward-young! ctx (index roots i) elo esz flo fsz)))
+          ; The remembered slots, kept (in place) where they now point into
+          ; the to-survivor space; what the scans below remember comes after.
+          (let [base (.rem-base ctx)
+                count (/ (- (primitive/cast i64 (.rem-hp ctx)) (primitive/cast i64 base)) 8)
+                (mut kept) 0]
+            (for i (range 0 count)
+              (let [slot (primitive/cast (ptr u64) (load (index base i)))]
+                (forward-young! ctx slot elo esz flo fsz)
+                (let [v (load slot)]
+                  (when (and (!= (& v 1) 0) (< (primitive/isub v tlo) tsz))
+                    (store! (index base kept) (primitive/cast u64 slot))
+                    (set! kept (+ kept 1))))))
+            (set! (.rem-hp ctx) (index base kept)))
+          (for a (.fresh-large ctx)
+            (let [p (primitive/cast (ptr u64) a)
+                  h (load p)
+                  start (o/value-start h)]
+              (for i (range start (+ start (o/value-words h)))
+                (let [slot (index p i)]
+                  (forward-young! ctx slot elo esz flo fsz)
+                  (remember-young! ctx slot tlo tsz)))))
+          (clear! (mut (.fresh-large ctx)))
+          (forward-young! ctx (field ctx pending) elo esz flo fsz)
+          (forward-young! ctx (field ctx scratch) elo esz flo fsz)
+          (let [(mut os) start
+                (mut ts) (.surv-to ctx)]
+            (drain-young! ctx (mut os) (mut ts) elo esz flo fsz tlo tsz)
+            (weak-minor! ctx (mut os) (mut ts) elo esz flo fsz tlo tsz))
+          (let [promoted (/ (- (primitive/cast i64 (.old-hp ctx)) (primitive/cast i64 start)) 8)
+                aged (/ (- (primitive/cast i64 (.surv-to-hp ctx)) (primitive/cast i64 (.surv-to ctx))) 8)
+                was-from (.surv-from ctx)]
+            (set! (.collections ctx) (+ (.collections ctx) 1))
+            (set! (.copied-words ctx) (+ (.copied-words ctx) (+ promoted aged)))
+            (set! (.minor-since-major ctx) (+ (.minor-since-major ctx) 1))
+            ; The survivors are the from-space's now, and the space they came
+            ; from is the next collection's to-space.
+            (set! (.surv-from ctx) (.surv-to ctx))
+            (set! (.surv-hp ctx) (.surv-to-hp ctx))
+            (set! (.surv-to ctx) was-from)
+            (set! (.surv-to-hp ctx) was-from)
+            (set! (.hp ctx) (.space ctx))
+            (set! (.limit ctx) (index (.space ctx) (.space-words ctx))))))))
+
+;;; Major collection: copy live nursery + old-space into spare old semispace.
+(defn major-collect! [(ctx (ptr Ctx)) (need i64)] (-> void)
+  (let [nlo (primitive/cast u64 (.space ctx))
+        nhi (primitive/iadd nlo (.nursery-bytes ctx))
+        old (.old-space ctx)
+        old-words (.old-words ctx)
+        olo (primitive/cast u64 old)
+        ohi (primitive/cast u64 (index old old-words))
+        max-live (+ (+ (/ (- (primitive/cast i64 (.old-hp ctx)) (primitive/cast i64 old)) 8)
+                       (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 (.space ctx))) 8))
+                    (/ (- (primitive/cast i64 (.surv-hp ctx)) (primitive/cast i64 (.surv-from ctx))) 8))
+        want (let [a old-words b (+ (+ max-live need) (.space-words ctx))] (if (> a b) a b))
+        size (take-spare! ctx want)
+        new (.spare ctx)]
+    (set! (.old-hp ctx) new)
     (let [(mut p) (.stack-base ctx)]
       (while (< (primitive/cast u64 p) (primitive/cast u64 (.top ctx)))
-        (forward! ctx lo hi p)
+        (forward-major! ctx nlo nhi olo ohi p)
         (set! p (index p 1))))
     (let [roots (primitive/cast (ptr u64) (.data (.roots ctx)))]
-      (for i (range 0 (len (.roots ctx))) (forward! ctx lo hi (index roots i))))
+      (for i (range 0 (len (.roots ctx))) (forward-major! ctx nlo nhi olo ohi (index roots i))))
     (for c (.cells ctx)
-      (forward! ctx lo hi (primitive/cast (ptr u64) (primitive/iadd c (primitive/cast u64 o/CELL-VALUE)))))
-    (forward! ctx lo hi (field ctx pending))
-    (forward! ctx lo hi (field ctx scratch))
-    ; Everything they lead to, scanning the copies in order.
-    (let [(mut scan) new]
-      (while (< (primitive/cast u64 scan) (primitive/cast u64 (.hp ctx)))
-        (let [w (load (index scan 0))]
-          (if (o/header? w)
-              (let [start (o/value-start w)]
-                (for i (range start (+ start (o/value-words w))) (forward! ctx lo hi (index scan i)))
-                (set! scan (index scan (o/object-words w))))
-              (do (forward! ctx lo hi scan)
-                  (forward! ctx lo hi (index scan 1))
-                  (set! scan (index scan 2)))))))
-    (let [live (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 new)) 8)]
+      (forward-major! ctx nlo nhi olo ohi (primitive/cast (ptr u64) (primitive/iadd c (primitive/cast u64 o/CELL-VALUE)))))
+    (forward-major! ctx nlo nhi olo ohi (field ctx pending))
+    (forward-major! ctx nlo nhi olo ohi (field ctx scratch))
+    (scan-major! ctx nlo nhi olo ohi new)
+    (weak-major! ctx nlo nhi olo ohi)
+    (let [live (/ (- (primitive/cast i64 (.old-hp ctx)) (primitive/cast i64 new)) 8)]
       (set! (.collections ctx) (+ (.collections ctx) 1))
       (set! (.copied-words ctx) (+ (.copied-words ctx) live))
+      (set! (.minor-since-major ctx) 0)
       (set! (.spare ctx) old)
       (set! (.spare-words ctx) old-words)
-      (set! (.space ctx) new)
-      (set! (.space-words ctx) size)
-      (set! (.limit ctx) (index new size))
-      ; A space at least four times what is live, so collections stay rare.
-      (when (> (* 4 (+ live need)) size)
-        (let [bigger (take-spare! ctx (* 4 (+ live need)))
-              fresh (.spare ctx)]
-          (set! (.hp ctx) fresh)
-          (set! (.space ctx) fresh)
-          (set! (.space-words ctx) bigger)
-          (set! (.limit ctx) (index fresh bigger))
-          (copy-again! ctx new size))))))
+      (set! (.old-space ctx) new)
+      (set! (.old-words ctx) size)
+      (set! (.old-limit ctx) (index new size))
+      (set! (.hp ctx) (.space ctx))
+      (set! (.limit ctx) (index (.space ctx) (.space-words ctx)))
+      (set! (.surv-hp ctx) (.surv-from ctx))
+      (set! (.rem-hp ctx) (.rem-base ctx))
+      (clear! (mut (.fresh-large ctx)))
+      ; Room for as much again as is live, beyond the live data, `need` and a
+      ; nursery: a major collection copies everything live, so it must wait
+      ; for at least that much promotion to cost amortized constant time per
+      ; word. Short of that room, re-copy into a semispace twice that size.
+      (let [min-ok (+ (* 2 live) (+ need (.space-words ctx)))]
+        (when (> min-ok size)
+          (let [target (* 2 min-ok)
+                bigger (take-spare! ctx target)
+                fresh (.spare ctx)]
+            (set! (.old-hp ctx) fresh)
+            (set! (.old-space ctx) fresh)
+            (set! (.old-words ctx) bigger)
+            (set! (.old-limit ctx) (index fresh bigger))
+            (copy-again! ctx new size)))))))
 
-;;; Everything in the space at `from` (of `size` words, just collected into)
-;;; copied into the current space, which is bigger; `from` becomes the spare.
+;;; ---- weak pairs and ephemerons ----
+;;;
+;;; A weak pair's or an ephemeron's key and value are raw words, so no scan
+;;; traces them: the collector finds each such object through its own lists.
+;;; `weak-young` has every one that is young or holds a young key or value
+;;; (each with FLAG-WEAK-LISTED), `weak-old` every other, so a minor
+;;; collection looks at the first alone. Once a collection has traced all it
+;;; otherwise reaches, each object on the lists it looks at that is itself
+;;; live has its value traced -- a weak pair's always, an ephemeron's once its
+;;; key is live -- and the tracing goes on from there, round after round,
+;;; until a round finds nothing more. Then a key that is not live becomes
+;;; #!bwp, and an ephemeron's value with it.
+
+;;; Never a value (its low bits are a header's): what `now` answers for
+;;; something the collection has not reached.
+(const DEAD (: 7 u64))
+
+;;; Where v is during a collection of [lo1, lo1+sz1) and [lo2, lo2+sz2): v
+;;; itself if it is not in them, the copy if it has been copied, else DEAD.
+(defn now [(v u64) (lo1 u64) (sz1 u64) (lo2 u64) (sz2 u64)] (-> u64)
+  (cond
+    (o/pair? v)
+      (let [p (o/pair-address v)
+            a (primitive/cast u64 p)]
+        (if (or (< (primitive/isub a lo1) sz1) (< (primitive/isub a lo2) sz2))
+            (let [first (load p)]
+              (if (and (o/header? first) (= (o/header-kind first) o/KIND-FORWARD)) (load (index p 1)) DEAD))
+            v))
+    (o/object? v)
+      (let [p (o/object-address v)
+            a (primitive/cast u64 p)]
+        (if (or (< (primitive/isub a lo1) sz1) (< (primitive/isub a lo2) sz2))
+            (if (= (o/header-kind (load p)) o/KIND-FORWARD) (load (index p 1)) DEAD)
+            v))
+    :else v))
+
+(defn ephemeron-object? [(w u64)] (-> bool) (= (o/header-kind (o/header-of w)) o/KIND-EPHEMERON))
+
+;;; A weak object's key and value words (a weak pair's and an ephemeron's are
+;;; at the same places).
+(defn weak-key-slot [(w u64)] (-> (ptr u64)) (index (o/object-address w) 1))
+(defn weak-value-slot [(w u64)] (-> (ptr u64)) (index (o/object-address w) 2))
+
+;;; Whether v points into the young region [ylo, ylo+ysz).
+(defn young-ref? [(v u64) (ylo u64) (ysz u64)] (-> bool)
+  (and (!= (& v 1) 0) (< (primitive/isub v ylo) ysz)))
+
+(defn set-weak-listed! [(w u64) (on bool)] (-> void)
+  (let [p (o/object-address w)
+        h (load p)]
+    (store! p (cond on (| h o/FLAG-WEAK-LISTED)
+                    (!= (& h o/FLAG-WEAK-LISTED) 0) (primitive/isub h o/FLAG-WEAK-LISTED)
+                    :else h))))
+
+;;; The scans of a minor collection, from os in old-space and ts in the
+;;; to-survivor space, until neither has anything more to scan.
+(defn drain-young! [(ctx (ptr Ctx)) (os (ptr (ptr u64))) (ts (ptr (ptr u64)))
+                    (elo u64) (esz u64) (flo u64) (fsz u64) (tlo u64) (tsz u64)] (-> void)
+  (while (or (< (primitive/cast u64 (load os)) (primitive/cast u64 (.old-hp ctx)))
+             (< (primitive/cast u64 (load ts)) (primitive/cast u64 (.surv-to-hp ctx))))
+    (store! os (scan-young! ctx (load os) true elo esz flo fsz tlo tsz))
+    (store! ts (scan-young! ctx (load ts) false elo esz flo fsz tlo tsz))))
+
+;;; A minor collection's part: the objects on `weak-young`.
+(defn weak-minor! [(ctx (ptr Ctx)) (os (ptr (ptr u64))) (ts (ptr (ptr u64)))
+                   (elo u64) (esz u64) (flo u64) (fsz u64) (tlo u64) (tsz u64)] (-> void)
+  (let [n (len (.weak-young ctx))
+        ylo (primitive/cast u64 (.space ctx))
+        ysz (.nursery-bytes ctx)
+        (mut traced) (ArrayList::new [bool] (malloc-allocator))
+        (mut more) true]
+    (for i (range 0 n) (push! (mut traced) false))
+    (while more
+      (set! more false)
+      (for i (range 0 n)
+        (unless (get traced i)
+          (let [w (now (get (.weak-young ctx) i) elo esz flo fsz)]
+            (when (and (!= w DEAD)
+                       (or (not (ephemeron-object? w))
+                           (!= (now (load (weak-key-slot w)) elo esz flo fsz) DEAD)))
+              (set! (mut traced) i true)
+              (set! more true)
+              (forward-young! ctx (weak-value-slot w) elo esz flo fsz)))))
+      (when more (drain-young! ctx os ts elo esz flo fsz tlo tsz)))
+    ; What is live now stays live: settle each live object's key, and list it
+    ; by whether it is still young or holds anything young.
+    (let [(mut keep) (ArrayList::new [u64] (malloc-allocator))]
+      (for i (range 0 n)
+        (let [w (now (get (.weak-young ctx) i) elo esz flo fsz)]
+          (when (!= w DEAD)
+            (let [kslot (weak-key-slot w)
+                  vslot (weak-value-slot w)
+                  k (now (load kslot) elo esz flo fsz)]
+              (if (= k DEAD)
+                  (do (store! kslot o/BWP)
+                      (when (ephemeron-object? w) (store! vslot o/BWP)))
+                  (store! kslot k))
+              (if (or (young-ref? w ylo ysz) (young-ref? (load kslot) ylo ysz) (young-ref? (load vslot) ylo ysz))
+                  (do (set-weak-listed! w true) (push! (mut keep) w))
+                  (do (set-weak-listed! w false) (push! (mut (.weak-old ctx)) w)))))))
+      (free! (mut (.weak-young ctx)))
+      (set! (.weak-young ctx) keep))
+    (free! (mut traced))))
+
+;;; A major collection's part: the objects on both lists, every one of which
+;;; is old afterwards.
+(defn weak-major! [(ctx (ptr Ctx)) (nlo u64) (nhi u64) (olo u64) (ohi u64)] (-> void)
+  (let [nsz (primitive/isub nhi nlo)
+        osz (primitive/isub ohi olo)
+        (mut all) (ArrayList::new [u64] (malloc-allocator))]
+    (for w (.weak-young ctx) (push! (mut all) w))
+    (for w (.weak-old ctx) (push! (mut all) w))
+    (let [n (len all)
+          (mut traced) (ArrayList::new [bool] (malloc-allocator))
+          (mut more) true]
+      (for i (range 0 n) (push! (mut traced) false))
+      (while more
+        (set! more false)
+        (let [from (.old-hp ctx)]
+          (for i (range 0 n)
+            (unless (get traced i)
+              (let [w (now (get all i) nlo nsz olo osz)]
+                (when (and (!= w DEAD)
+                           (or (not (ephemeron-object? w))
+                               (!= (now (load (weak-key-slot w)) nlo nsz olo osz) DEAD)))
+                  (set! (mut traced) i true)
+                  (set! more true)
+                  (forward-major! ctx nlo nhi olo ohi (weak-value-slot w))))))
+          (when more (scan-major! ctx nlo nhi olo ohi from))))
+      (clear! (mut (.weak-young ctx)))
+      (clear! (mut (.weak-old ctx)))
+      (for i (range 0 n)
+        (let [w (now (get all i) nlo nsz olo osz)]
+          (when (!= w DEAD)
+            (let [kslot (weak-key-slot w)
+                  k (now (load kslot) nlo nsz olo osz)]
+              (if (= k DEAD)
+                  (do (store! kslot o/BWP)
+                      (when (ephemeron-object? w) (store! (weak-value-slot w) o/BWP)))
+                  (store! kslot k))
+              (set-weak-listed! w false)
+              (push! (mut (.weak-old ctx)) w)))))
+      (free! (mut traced))
+      (free! (mut all)))))
+
+;;; copy-again!'s part: a major collection has just settled every key, so
+;;; each key and value left is live and is traced as any value is, once the
+;;; object holding it is reached.
+(defn weak-again! [(ctx (ptr Ctx)) (lo u64) (hi u64)] (-> void)
+  (when (!= (len (.weak-young ctx)) 0) (panic "scheme: young weak objects after a major collection"))
+  (let [sz (primitive/isub hi lo)
+        n (len (.weak-old ctx))
+        (mut traced) (ArrayList::new [bool] (malloc-allocator))
+        (mut more) true]
+    (for i (range 0 n) (push! (mut traced) false))
+    (while more
+      (set! more false)
+      (let [from (.old-hp ctx)]
+        (for i (range 0 n)
+          (unless (get traced i)
+            (let [w (now (get (.weak-old ctx) i) lo sz 0 0)]
+              (when (!= w DEAD)
+                (set! (mut traced) i true)
+                (set! more true)
+                (forward-to-old! ctx lo hi (weak-key-slot w))
+                (forward-to-old! ctx lo hi (weak-value-slot w))))))
+        (when more (scan-minor! ctx lo hi from))))
+    (let [(mut keep) (ArrayList::new [u64] (malloc-allocator))]
+      (for i (range 0 n)
+        (let [w (now (get (.weak-old ctx) i) lo sz 0 0)]
+          (when (!= w DEAD) (push! (mut keep) w))))
+      (free! (mut (.weak-old ctx)))
+      (set! (.weak-old ctx) keep))
+    (free! (mut traced))))
+
+;;; A new weak pair (kind KIND-WEAK-PAIR) or ephemeron (KIND-EPHEMERON).
+(defn weak-object! [(ctx (ptr Ctx)) (kind i64) (k u64) (v u64)] (-> u64)
+  (let [mark (root-mark ctx)
+        rk (protect! ctx k)
+        rv (protect! ctx v)
+        w (raw-object! ctx kind 0 o/FLAG-WEAK-LISTED)]
+    (store! (weak-key-slot w) (protected ctx rk))
+    (store! (weak-value-slot w) (protected ctx rv))
+    (release! ctx mark)
+    (push! (mut (.weak-young ctx)) w)
+    w))
+
+;;; Store v as weak object w's key (`key` true) or value. An old object not
+;;; listed as young goes on `weak-young` when v is young.
+(defn weak-set! [(ctx (ptr Ctx)) (w u64) (key bool) (v u64)] (-> void)
+  (store! (if key (weak-key-slot w) (weak-value-slot w)) v)
+  (when (and (young-ref? v (primitive/cast u64 (.space ctx)) (.nursery-bytes ctx))
+             (not (o/flag? w o/FLAG-WEAK-LISTED)))
+    (set-weak-listed! w true)
+    (push! (mut (.weak-young ctx)) w)))
+
+(defn collect! [(ctx (ptr Ctx)) (need i64)] (-> void)
+  (minor-collect! ctx need))
+
+;;; Everything in `from` (of `size` words) copied into the bigger current old-space.
 (defn copy-again! [(ctx (ptr Ctx)) (from (ptr u64)) (size i64)] (-> void)
   (let [lo (primitive/cast u64 from)
         hi (primitive/cast u64 (index from size))
-        new (.hp ctx)]
+        new (.old-hp ctx)]
     (let [(mut p) (.stack-base ctx)]
       (while (< (primitive/cast u64 p) (primitive/cast u64 (.top ctx)))
-        (forward! ctx lo hi p)
+        (forward-to-old! ctx lo hi p)
         (set! p (index p 1))))
     (let [roots (primitive/cast (ptr u64) (.data (.roots ctx)))]
-      (for i (range 0 (len (.roots ctx))) (forward! ctx lo hi (index roots i))))
+      (for i (range 0 (len (.roots ctx))) (forward-to-old! ctx lo hi (index roots i))))
     (for c (.cells ctx)
-      (forward! ctx lo hi (primitive/cast (ptr u64) (primitive/iadd c (primitive/cast u64 o/CELL-VALUE)))))
-    (forward! ctx lo hi (field ctx pending))
-    (forward! ctx lo hi (field ctx scratch))
-    (let [(mut scan) new]
-      (while (< (primitive/cast u64 scan) (primitive/cast u64 (.hp ctx)))
-        (let [w (load (index scan 0))]
-          (if (o/header? w)
-              (let [start (o/value-start w)]
-                (for i (range start (+ start (o/value-words w))) (forward! ctx lo hi (index scan i)))
-                (set! scan (index scan (o/object-words w))))
-              (do (forward! ctx lo hi scan)
-                  (forward! ctx lo hi (index scan 1))
-                  (set! scan (index scan 2)))))))
+      (forward-to-old! ctx lo hi (primitive/cast (ptr u64) (primitive/iadd c (primitive/cast u64 o/CELL-VALUE)))))
+    (forward-to-old! ctx lo hi (field ctx pending))
+    (forward-to-old! ctx lo hi (field ctx scratch))
+    (scan-minor! ctx lo hi new)
+    (weak-again! ctx lo hi)
     (set! (.spare ctx) from)
     (set! (.spare-words ctx) size)))
 
@@ -321,6 +959,17 @@
     (set! (.spare-words ctx) want))
   (.spare-words ctx))
 
+
+(defn register-rt! [(ctx (ptr Ctx)) (addr u64)] (-> i64)
+  (let [tab (.rt-table ctx)
+        n (.rt-count ctx)]
+    (block :found
+      (for i (range 0 n)
+        (when (= (load (index tab i)) addr) (return-from :found (* i 8))))
+      (when (>= n (.rt-cap ctx)) (panic "scheme: runtime routine table full"))
+      (store! (index tab n) addr)
+      (set! (.rt-count ctx) (+ n 1))
+      (* n 8))))
 
 (defn copy-bytes! [(to (ptr u8)) (from (ptr u8)) (n i64)] (-> void)
   (memcpy (primitive/cast (ptr i8) to) (primitive/cast (ptr i8) from) (cast u64 n))

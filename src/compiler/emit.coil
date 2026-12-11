@@ -2,7 +2,7 @@
 ;;; places where the collector can run, and the small operations primitives
 ;;; are written in.
 ;;;
-;;; A procedure's code is code(ctx, fp, closure, n) -> value: a call is a
+;;; A procedure's code is code(ctx, fp, closure, n, retry) -> value: a call is a
 ;;; native call (so the machine predicts its return), a tail call a native
 ;;; tail call. Its frame at fp, on the Scheme stack, is [self, args…,
 ;;; locals…], and holds only values, which is all the collector sees. Its
@@ -19,6 +19,22 @@
 (import "native.cir-ops" :as cop)
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
+(import "scheme.ports" :as pt)
+
+(const TY-NONE 0)
+(const TY-PAIR 1)
+(const TY-FIXNUM 2)
+(const TY-FLONUM 3)
+(const TY-VECTOR 4)
+(const TY-STRING 5)
+(const TY-CHAR 6)
+(const TY-CLOSURE 7)
+(const TY-MUT-VECTOR 8)
+(const TY-NURSERY-VECTOR 9)
+(const TY-INDEX 10)
+(const TY-NC-CLOSURE 11)
+(const TY-BOOL 12)
+(const TY-RECORD 13)
 
 (defstruct Gen
   [(ctx (ptr h/Ctx))
@@ -27,10 +43,17 @@
    (fpv u32)       ; the fp argument as it came
    (xv u32)
    (nv u32)
+   (a0v u32)
+   (a1v u32)
+   (a2v u32)
+   (a3v u32)
    (frame u32)     ; the CIR variable holding this procedure's frame pointer
    ; The frame's size in bytes, a constant filled in once the frame is laid out.
    (frame-bytes u32)
    (slots i64)     ; slots in use so far
+   (cached-heap bool)
+   (heap-next u32)
+   (heap-limit u32)
    ; The variables now in scope, their slots, and which Scheme variable each
    ; is (TEMP for a temporary, SELF for the closure): what a safepoint stores and reloads.
    (scope-vars (ArrayList u32))
@@ -40,12 +63,28 @@
    ; variables (and SELF), or everything if `live-all`. Temporaries always are.
    (live (HashMap i64 bool))
    (live-all bool)
+   (packed-roots bool)
+   (entry-roots i64)
    (raise-block u32)
+   (uses-raise bool)
+   (has-slow-call bool)
+   (has-mutated bool)
+   (bailout-block u32)
    (raise-cell u64)
    ; For the primitive being written: its result, where its cases end, where a failing case goes.
    (prim-result (ArrayList u32))
    (prim-join (ArrayList u32))
    (prim-fail (ArrayList u32))
+   (prim-live (ArrayList bool))
+   (case-dead bool)
+   (case-cold bool)
+   (known-types (HashMap u32 u8))
+   (known-bounds (HashMap u32 Bounds)) ; a prim's operand: the bounds of its word
+   (known-lengths (HashMap u32 u32))
+   (known-min-lens (HashMap u32 i64))
+   ; Record types the compiler knows the depth of, each below
+   ; RECORD-TYPE-MIN-PART: a descent test from one is one compare.
+   (known-rt-depths (HashMap u32 i64))
    ; For each primitive being written, where it branches if it is an `if`'s
    ; test (NO-TEST if it is not): its cases go to these blocks, not to a value.
    (prim-yes (ArrayList u32))
@@ -60,17 +99,18 @@
 
 (defn gen-new [(ctx (ptr h/Ctx)) (fp (ptr cir/Func)) (raise-cell u64)] (-> Gen)
   (let [a (malloc-allocator)]
-    (Gen :ctx ctx :fp fp :ctxv 0 :fpv 0 :xv 0 :nv 0 :frame 0 :frame-bytes 0 :slots 1
+    (Gen :ctx ctx :fp fp :ctxv 0 :fpv 0 :xv 0 :nv 0 :a0v 0 :a1v 0 :a2v 0 :a3v 0 :frame 0 :frame-bytes 0 :slots 1
+         :cached-heap false :heap-next 0 :heap-limit 0
          :scope-vars (ArrayList::new [u32] a) :scope-slots (ArrayList::new [i64] a) :scope-ids (ArrayList::new [i64] a)
-         :live (HashMap::new-scalar [i64 bool] a) :live-all true :raise-block 0 :raise-cell raise-cell
-         :prim-result (ArrayList::new [u32] a) :prim-join (ArrayList::new [u32] a) :prim-fail (ArrayList::new [u32] a)
+         :live (HashMap::new [i64 bool] a) :live-all true :packed-roots false :entry-roots 0 :raise-block 0xFFFFFFFF :uses-raise false :has-slow-call false :has-mutated false :bailout-block 0xFFFFFFFF :raise-cell raise-cell
+         :prim-result (ArrayList::new [u32] a) :prim-join (ArrayList::new [u32] a) :prim-fail (ArrayList::new [u32] a) :prim-live (ArrayList::new [bool] a) :case-dead false :case-cold false :known-types (HashMap::new [u32 u8] a) :known-bounds (HashMap::new [u32 Bounds] a) :known-lengths (HashMap::new [u32 u32] a) :known-min-lens (HashMap::new [u32 i64] a) :known-rt-depths (HashMap::new [u32 i64] a)
          :prim-yes (ArrayList::new [u32] a) :prim-no (ArrayList::new [u32] a) :test-yes 0 :test-no 0 :test-pending false
          :cargs (ArrayList::new [u32] a) :cflags (ArrayList::new [u32] a) :ctypes (ArrayList::new [u8] a))))
 
 (defn gen-free! [(g (ptr Gen))] (-> void)
   (free! (mut (.scope-vars g))) (free! (mut (.scope-slots g))) (free! (mut (.scope-ids g))) (free! (mut (.live g)))
-  (free! (mut (.prim-result g))) (free! (mut (.prim-join g))) (free! (mut (.prim-fail g)))
-  (free! (mut (.prim-yes g))) (free! (mut (.prim-no g)))
+  (free! (mut (.prim-result g))) (free! (mut (.prim-join g))) (free! (mut (.prim-fail g))) (free! (mut (.prim-live g)))
+  (free! (mut (.prim-yes g))) (free! (mut (.prim-no g))) (free! (mut (.known-types g))) (free! (mut (.known-bounds g))) (free! (mut (.known-lengths g))) (free! (mut (.known-min-lens g))) (free! (mut (.known-rt-depths g)))
   (free! (mut (.cargs g))) (free! (mut (.cflags g))) (free! (mut (.ctypes g))))
 
 ;;; ---- plain operations ----
@@ -87,7 +127,11 @@
 (defn shl [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-SHL a b))
 (defn sar [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-ASHR a b))
 (defn shr [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (op2 g cop/OP-LSHR a b))
-(defn cmp [(g (ptr Gen)) (pred i64) (a u32) (b u32)] (-> u32) (cir/op2! (.fp g) cop/OP-ICMP cop/T-I64 a b pred 0))
+(defn popcnt [(g (ptr Gen)) (a u32)] (-> u32) (cir/op1! (.fp g) cop/OP-POPCNT cop/T-I64 a 64 0))
+(defn cmp [(g (ptr Gen)) (pred i64) (a u32) (b u32)] (-> u32)
+  (match (decide g pred a b)
+    (Some [t] (k g (if t 1 0)))
+    (None [] (cir/op2! (.fp g) cop/OP-ICMP cop/T-I64 a b pred 0))))
 (defn eq [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-EQ a b))
 (defn ne [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-NE a b))
 (defn lt [(g (ptr Gen)) (a u32) (b u32)] (-> u32) (cmp g cir/P-SLT a b))
@@ -101,10 +145,28 @@
 (defn select [(g (ptr Gen)) (c u32) (a u32) (b u32)] (-> u32) (cir/op3! (.fp g) cop/OP-SELECT cop/T-I64 c a b 0 0))
 (defn bool [(g (ptr Gen)) (c u32)] (-> u32) (select g c (ku g o/TRUE) (ku g o/FALSE)))
 
-(defn ld [(g (ptr Gen)) (p u32) (off i64)] (-> u32) (cir/load-mem! (.fp g) cop/T-I64 p off 8 false))
+(defn untag-obj [(g (ptr Gen)) (v u32)] (-> u32) (sub g v (ku g o/OBJECT-TAG)))
+(defn untag-pair [(g (ptr Gen)) (v u32)] (-> u32) (sub g v (ku g o/PAIR-TAG)))
+
+(defn ld [(g (ptr Gen)) (p u32) (off i64)] (-> u32)
+  (let [rem (& off 7)]
+    (cond
+      (= rem 0) (cir/load-mem! (.fp g) cop/T-I64 p off 8 false)
+      (constant? g p) (cir/load-mem! (.fp g) cop/T-I64 (ku g (primitive/iadd (primitive/cast u64 (constant g p)) (primitive/cast u64 off))) 0 8 false)
+      (= rem 3) (cir/load-mem! (.fp g) cop/T-I64 (untag-obj g p) (+ off 5) 8 false)
+      (= rem 7) (cir/load-mem! (.fp g) cop/T-I64 (untag-pair g p) (+ off 1) 8 false)
+      :else (cir/load-mem! (.fp g) cop/T-I64 p off 8 false))))
 (defn ld32 [(g (ptr Gen)) (p u32) (off i64)] (-> u32) (cir/load-mem! (.fp g) cop/T-I64 p off 4 false))
 (defn ld8 [(g (ptr Gen)) (p u32) (off i64)] (-> u32) (cir/load-mem! (.fp g) cop/T-I64 p off 1 false))
-(defn st! [(g (ptr Gen)) (p u32) (off i64) (v u32)] (-> void) (cir/store-mem! (.fp g) p v off 8) (do))
+(defn st! [(g (ptr Gen)) (p u32) (off i64) (v u32)] (-> void)
+  (let [rem (& off 7)]
+    (cond
+      (= rem 0) (cir/store-mem! (.fp g) p v off 8)
+      (constant? g p) (cir/store-mem! (.fp g) (ku g (primitive/iadd (primitive/cast u64 (constant g p)) (primitive/cast u64 off))) v 0 8)
+      (= rem 3) (cir/store-mem! (.fp g) (untag-obj g p) v (+ off 5) 8)
+      (= rem 7) (cir/store-mem! (.fp g) (untag-pair g p) v (+ off 1) 8)
+      :else (cir/store-mem! (.fp g) p v off 8)))
+  (do))
 (defn st32! [(g (ptr Gen)) (p u32) (off i64) (v u32)] (-> void) (cir/store-mem! (.fp g) p v off 4) (do))
 (defn st8! [(g (ptr Gen)) (p u32) (off i64) (v u32)] (-> void) (cir/store-mem! (.fp g) p v off 1) (do))
 
@@ -120,44 +182,341 @@
 
 (defn frame [(g (ptr Gen))] (-> u32) (use g (.frame g)))
 
+;;; ---- what a value can be ----
+;;; The signed bounds of a word from the operations that made it, a few deep:
+;;; enough to decide, while emitting, the checks a prim's case makes of a word
+;;; that is already known to pass them, as `fxsll` checks its count and its
+;;; overflow for a count masked by `fxand`.
+
+(defstruct Bounds [(lo i64) (hi i64)])
+
+(const WORD-MIN (- 0 9223372036854775807 1))
+(const WORD-MAX 9223372036854775807)
+;;; A quarter of the words: sums and differences of words within it are words.
+(const WORD-QUARTER 4611686018427387904)
+(const BOUNDS-DEPTH 4)
+
+(defn any-word [] (-> Bounds) (Bounds :lo WORD-MIN :hi WORD-MAX))
+
+;;; Whether every word of `a` shifted left by up to `s` (0 to 62) places
+;;; stays a word.
+(defn shl-fits? [(a Bounds) (s i64)] (-> bool)
+  (or (= s 0)
+      (let [limit (<< 1 (- 63 s))]
+        (and (>= (.lo a) (- 0 limit)) (< (.hi a) limit)))))
+
+(defn bounds [(g (ptr Gen)) (v u32) (depth i64)] (-> Bounds)
+  (let [f (.fp g)
+        x (cir/val f v)
+        op (cast i64 (.op x))]
+    (cond
+      (= op cop/OP-CONST) (Bounds :lo (.imm x) :hi (.imm x))
+      (contains? (.known-bounds g) v) (match (get (.known-bounds g) v) (Some [b] b) (None [] (any-word)))
+      (or (<= depth 0) (!= (cast i64 (.ty x)) cop/T-I64)) (any-word)
+      (= op cop/OP-POPCNT) (Bounds :lo 0 :hi 64)
+      (= op cop/OP-SELECT)
+        (let [a (bounds g (cir/operand f x 1) (- depth 1))
+              b (bounds g (cir/operand f x 2) (- depth 1))]
+          (Bounds :lo (if (< (.lo a) (.lo b)) (.lo a) (.lo b)) :hi (if (> (.hi a) (.hi b)) (.hi a) (.hi b))))
+      (or (= op cop/OP-AND) (= op cop/OP-ASHR) (= op cop/OP-SHL) (= op cop/OP-ADD) (= op cop/OP-SUB))
+        (let [a (bounds g (cir/operand f x 0) (- depth 1))
+              b (bounds g (cir/operand f x 1) (- depth 1))]
+          (cond
+            ; Either word non-negative: the and is between 0 and it.
+            (= op cop/OP-AND)
+              (cond (and (>= (.lo a) 0) (>= (.lo b) 0)) (Bounds :lo 0 :hi (if (< (.hi a) (.hi b)) (.hi a) (.hi b)))
+                    (>= (.lo a) 0) (Bounds :lo 0 :hi (.hi a))
+                    (>= (.lo b) 0) (Bounds :lo 0 :hi (.hi b))
+                    :else (any-word))
+            ; Shifting right moves a word toward 0 (or -1) the further it shifts.
+            (= op cop/OP-ASHR)
+              (if (and (>= (.lo b) 0) (<= (.hi b) 63))
+                  (Bounds :lo (if (>= (.lo a) 0) (>> (.lo a) (.hi b)) (>> (.lo a) (.lo b)))
+                          :hi (if (>= (.hi a) 0) (>> (.hi a) (.lo b)) (>> (.hi a) (.hi b))))
+                  (any-word))
+            (= op cop/OP-SHL)
+              (if (and (>= (.lo b) 0) (<= (.hi b) 62) (shl-fits? a (.hi b)))
+                  (Bounds :lo (<< (.lo a) (if (>= (.lo a) 0) (.lo b) (.hi b)))
+                          :hi (<< (.hi a) (if (>= (.hi a) 0) (.hi b) (.lo b))))
+                  (any-word))
+            :else
+              ; A sum or difference of words within a quarter of the words.
+              (if (and (> (.lo a) (- 0 WORD-QUARTER)) (< (.hi a) WORD-QUARTER)
+                       (> (.lo b) (- 0 WORD-QUARTER)) (< (.hi b) WORD-QUARTER))
+                  (if (= op cop/OP-ADD)
+                      (Bounds :lo (+ (.lo a) (.lo b)) :hi (+ (.hi a) (.hi b)))
+                      (Bounds :lo (- (.lo a) (.hi b)) :hi (- (.hi a) (.lo b))))
+                  (any-word))))
+      :else (any-word))))
+
+;;; Whether `a` and `b` are the same word by how they were made: one value,
+;;; equal constants, or the same pure operation of the same words. A shift
+;;; right by what a word was shifted left by, the shift having lost nothing,
+;;; is that word.
+(defn same-word? [(g (ptr Gen)) (a u32) (b u32) (depth i64)] (-> bool)
+  (or (= a b)
+      (and (> depth 0)
+           (let [f (.fp g)
+                 x (cir/val f a)
+                 y (cir/val f b)
+                 op (cast i64 (.op x))]
+             (or (and (= op (cast i64 (.op y))) (= (.ty x) (.ty y)) (= (.imm x) (.imm y)) (= (.imm2 x) (.imm2 y))
+                      (cond
+                        (= op cop/OP-CONST) true
+                        (or (= op cop/OP-AND) (= op cop/OP-OR) (= op cop/OP-XOR) (= op cop/OP-ADD) (= op cop/OP-SUB)
+                            (= op cop/OP-SHL) (= op cop/OP-ASHR) (= op cop/OP-LSHR))
+                          (and (same-word? g (cir/operand f x 0) (cir/operand f y 0) (- depth 1))
+                               (same-word? g (cir/operand f x 1) (cir/operand f y 1) (- depth 1)))
+                        :else false))
+                 (shifted-back? g a b depth)
+                 (shifted-back? g b a depth))))))
+
+;;; Whether `a` is `b` shifted left and back right by the same count, the
+;;; left shift losing nothing.
+(defn shifted-back? [(g (ptr Gen)) (a u32) (b u32) (depth i64)] (-> bool)
+  (let [f (.fp g)
+        x (cir/val f a)]
+    (and (= (cast i64 (.op x)) cop/OP-ASHR) (= (cast i64 (.ty x)) cop/T-I64)
+         (let [y (cir/val f (cir/operand f x 0))]
+           (and (= (cast i64 (.op y)) cop/OP-SHL) (= (cast i64 (.ty y)) cop/T-I64)
+                (same-word? g (cir/operand f x 1) (cir/operand f y 1) (- depth 1))
+                (same-word? g (cir/operand f y 0) b (- depth 1))
+                (let [s (bounds g (cir/operand f y 1) BOUNDS-DEPTH)]
+                  (and (>= (.lo s) 0) (<= (.hi s) 62)
+                       (shl-fits? (bounds g (cir/operand f y 0) BOUNDS-DEPTH) (.hi s)))))))))
+
+;;; What compare `pred` of `a` and `b` answers, when their bounds or their
+;;; making decide it.
+(defn decide [(g (ptr Gen)) (pred i64) (a u32) (b u32)] (-> (Option bool))
+  (let [ra (bounds g a BOUNDS-DEPTH)
+        rb (bounds g b BOUNDS-DEPTH)
+        ; Non-negative words compare the same either way.
+        unsigned-ok (and (>= (.lo ra) 0) (>= (.lo rb) 0))]
+    (cond
+      (or (= pred cir/P-SLT) (and unsigned-ok (= pred cir/P-ULT)))
+        (cond (< (.hi ra) (.lo rb)) (Some true) (>= (.lo ra) (.hi rb)) (Some false) :else (None))
+      (or (= pred cir/P-SLE) (and unsigned-ok (= pred cir/P-ULE)))
+        (cond (<= (.hi ra) (.lo rb)) (Some true) (> (.lo ra) (.hi rb)) (Some false) :else (None))
+      (or (= pred cir/P-SGT) (and unsigned-ok (= pred cir/P-UGT)))
+        (cond (> (.lo ra) (.hi rb)) (Some true) (<= (.hi ra) (.lo rb)) (Some false) :else (None))
+      (or (= pred cir/P-SGE) (and unsigned-ok (= pred cir/P-UGE)))
+        (cond (>= (.lo ra) (.hi rb)) (Some true) (< (.hi ra) (.lo rb)) (Some false) :else (None))
+      (or (= pred cir/P-EQ) (= pred cir/P-NE))
+        (let [eq (cond (or (< (.hi ra) (.lo rb)) (< (.hi rb) (.lo ra))) (Some false)
+                       (same-word? g a b BOUNDS-DEPTH) (Some true)
+                       :else (None))]
+          (match eq
+            (Some [t] (Some (if (= pred cir/P-EQ) t (not t))))
+            (None [] (None))))
+      :else (None))))
+
 ;;; ---- tests of values ----
 
-(defn tag-is [(g (ptr Gen)) (v u32) (mask u64) (tag u64)] (-> u32) (eq g (band g v (ku g mask)) (ku g tag)))
-(defn fixnum? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v o/FIXNUM-MASK o/FIXNUM-TAG))
-(defn pair? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v o/PAIR-MASK o/PAIR-TAG))
-(defn object? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v o/OBJECT-MASK o/OBJECT-TAG))
-(defn char? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v 0xff o/CHAR-BITS))
-(defn header [(g (ptr Gen)) (v u32)] (-> u32) (ld g v (- 0 (primitive/cast i64 o/OBJECT-TAG))))
-(defn length [(g (ptr Gen)) (v u32)] (-> u32) (shr g (header g v) (k g 16)))
+(defn known-ty [(g (ptr Gen)) (v u32)] (-> u8)
+  (match (get (.known-types g) v) (Some [t] t) (None [] 0)))
+
+(defn tag-is [(g (ptr Gen)) (v u32) (mask u64) (tag u64)] (-> u32)
+  (if (constant? g v)
+      (k g (if (= (& (primitive/cast u64 (constant g v)) mask) tag) 1 0))
+      (eq g (band g v (ku g mask)) (ku g tag))))
+(defn fixnum? [(g (ptr Gen)) (v u32)] (-> u32)
+  (let [t (known-ty g v)]
+    (cond (or (= t TY-FIXNUM) (= t TY-INDEX)) (k g 1)
+          (!= t 0) (k g 0)
+          :else (tag-is g v o/FIXNUM-MASK o/FIXNUM-TAG))))
+(defn pair? [(g (ptr Gen)) (v u32)] (-> u32)
+  (let [t (known-ty g v)]
+    (cond (= t TY-PAIR) (k g 1)
+          (!= t 0) (k g 0)
+          :else (tag-is g v o/PAIR-MASK o/PAIR-TAG))))
+(defn object? [(g (ptr Gen)) (v u32)] (-> u32)
+  (let [t (known-ty g v)]
+    (cond (or (= t TY-FLONUM) (= t TY-VECTOR) (= t TY-MUT-VECTOR) (= t TY-NURSERY-VECTOR) (= t TY-STRING) (= t TY-CLOSURE) (= t TY-NC-CLOSURE) (= t TY-RECORD)) (k g 1)
+          (or (= t TY-FIXNUM) (= t TY-INDEX) (= t TY-PAIR) (= t TY-CHAR) (= t TY-BOOL)) (k g 0)
+          :else (tag-is g v o/OBJECT-MASK o/OBJECT-TAG))))
+(defn char? [(g (ptr Gen)) (v u32)] (-> u32)
+  (let [t (known-ty g v)]
+    (cond (= t TY-CHAR) (k g 1)
+          (!= t 0) (k g 0)
+          :else (tag-is g v 0xff o/CHAR-BITS))))
+(defn header [(g (ptr Gen)) (v u32)] (-> u32) (ld g (untag-obj g v) 0))
+(defn length [(g (ptr Gen)) (v u32)] (-> u32)
+  (match (get (.known-lengths g) v)
+    (Some [lv] lv)
+    (None [] (shr g (header g v) (k g 16)))))
+(defn in-bounds? [(g (ptr Gen)) (v u32) (i u32)] (-> u32)
+  (if (and (constant? g i)
+           (let [iv (>> (constant g i) 1)]
+             (and (>= iv 0)
+                  (match (get (.known-min-lens g) v)
+                    (Some [ml] (< iv ml))
+                    (None [] false)))))
+      (k g 1)
+      (ult g (sar g i (k g 1)) (length g v))))
+(defn rt-depth-known? [(g (ptr Gen)) (t u32)] (-> u32)
+  (if (contains? (.known-rt-depths g) t) (k g 1) (k g 0)))
+;;; The record x's type's ancestor at record type t's depth, which the compiler
+;;; knows (rt-depth-known?): t itself if x's type is t or descends from it.
+(defn ancestor-at-depth [(g (ptr Gen)) (x u32) (t u32)] (-> u32)
+  (match (get (.known-rt-depths g) t)
+    (Some [d] (ld g (ld g x o/RECORD-TYPE) (+ o/RECORD-TYPE-DATA (* 8 d))))
+    (None [] (panic "scheme: compiler: ancestor-at-depth of a record type of unknown depth"))))
 (defn kind-is [(g (ptr Gen)) (v u32) (kind i64)] (-> u32)
-  (eq g (band g (header g v) (k g 0xff00)) (k g (<< kind 8))))
-;;; Whether a and b are both fixnums; a constant one is known.
+  (let [t (known-ty g v)]
+    (cond
+      (and (= t TY-FLONUM) (= kind o/KIND-FLONUM)) (k g 1)
+      (and (or (= t TY-VECTOR) (= t TY-MUT-VECTOR) (= t TY-NURSERY-VECTOR)) (= kind o/KIND-VECTOR)) (k g 1)
+      (and (= t TY-STRING) (= kind o/KIND-STRING)) (k g 1)
+      (and (or (= t TY-CLOSURE) (= t TY-NC-CLOSURE)) (= kind o/KIND-CLOSURE)) (k g 1)
+      (and (= t TY-RECORD) (= kind o/KIND-RECORD)) (k g 1)
+      (or (= t TY-FLONUM) (= t TY-VECTOR) (= t TY-MUT-VECTOR) (= t TY-NURSERY-VECTOR) (= t TY-STRING) (= t TY-CLOSURE) (= t TY-NC-CLOSURE) (= t TY-RECORD)) (k g 0)
+      :else (eq g (band g (header g v) (k g 0xff00)) (k g (<< kind 8))))))
+;;; Whether a and b are both fixnums; a constant or known-typed one is folded.
 (defn both-fixnums? [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
-  (cond
-    (and (constant? g b) (= (& (primitive/cast u64 (constant g b)) o/FIXNUM-MASK) o/FIXNUM-TAG)) (fixnum? g a)
-    (and (constant? g a) (= (& (primitive/cast u64 (constant g a)) o/FIXNUM-MASK) o/FIXNUM-TAG)) (fixnum? g b)
-    :else (eq g (band g (bor g a b) (ku g o/FIXNUM-MASK)) (ku g o/FIXNUM-TAG))))
+  (let [ta (known-ty g a)
+        tb (known-ty g b)
+        fa (or (= ta TY-FIXNUM) (= ta TY-INDEX) (and (constant? g a) (= (& (primitive/cast u64 (constant g a)) o/FIXNUM-MASK) o/FIXNUM-TAG)))
+        fb (or (= tb TY-FIXNUM) (= tb TY-INDEX) (and (constant? g b) (= (& (primitive/cast u64 (constant g b)) o/FIXNUM-MASK) o/FIXNUM-TAG)))]
+    (cond
+      (and fa fb) (k g 1)
+      fa (fixnum? g b)
+      fb (fixnum? g a)
+      (or (and (!= ta 0) (!= ta TY-FIXNUM) (!= ta TY-INDEX)) (and (!= tb 0) (!= tb TY-FIXNUM) (!= tb TY-INDEX))) (k g 0)
+      :else (eq g (band g (bor g a b) (ku g o/FIXNUM-MASK)) (ku g o/FIXNUM-TAG)))))
+(defn non-number-object? [(g (ptr Gen)) (v u32)] (-> u32)
+  (ge g (band g (header g v) (k g 0xff00)) (k g 1280)))
 (defn mutable-kind-is [(g (ptr Gen)) (v u32) (kind i64)] (-> u32)
-  (eq g (band g (header g v) (ku g (| (: 0xff00 u64) o/FLAG-IMMUTABLE))) (k g (<< kind 8))))
+  (let [t (known-ty g v)]
+    (if (and (or (= t TY-MUT-VECTOR) (= t TY-NURSERY-VECTOR)) (= kind o/KIND-VECTOR))
+        (k g 1)
+        (eq g (band g (header g v) (ku g (| (: 0xff00 u64) o/FLAG-IMMUTABLE))) (k g (<< kind 8))))))
 (defn ctx [(g (ptr Gen))] (-> u32) (.ctxv g))
-;;; Whether a pair or object is in the heap (not immortal, so changeable).
+;;; Whether a pair or object is in the nursery or old-space.
+(defn in-nursery? [(g (ptr Gen)) (v u32)] (-> u32)
+  (let [lo (ld g (.ctxv g) h/CTX-SPACE)
+        sz (ld g (.ctxv g) h/CTX-NURSERY-BYTES)]
+    (ult g (sub g v lo) sz)))
+(defn in-old? [(g (ptr Gen)) (v u32)] (-> u32)
+  (let [lo (ld g (.ctxv g) h/CTX-OLD-SPACE)
+        hi (ld g (.ctxv g) h/CTX-OLD-LIMIT)]
+    (ult g (sub g v lo) (sub g hi lo))))
 (defn in-heap? [(g (ptr Gen)) (v u32)] (-> u32)
-  (let [lo (ld g (.ctxv g) h/CTX-SPACE)]
-    (ult g (sub g v lo) (sub g (ld g (.ctxv g) h/CTX-LIMIT) lo))))
+  (bor g (in-nursery? g v) (in-old? g v)))
+(defn write-barrier-loaded! [(g (ptr Gen)) (obj u32) (slot u32) (val u32) (lo u32) (sz u32)] (-> void)
+  (let [check-val (block! g) record (block! g) grow (block! g) store-rem (block! g) done (block! g)]
+    (branch! g (ult g (sub g obj lo) sz) done check-val)
+    (at! g check-val)
+    (branch! g (ult g (sub g val lo) sz) record done)
+    (at! g record)
+    (cir/mark-cold! (.fp g) record)
+    (let [rhp (ld g (.ctxv g) h/CTX-REM-HP)
+          rlim (ld g (.ctxv g) h/CTX-REM-LIMIT)]
+      (branch! g (eq g rhp rlim) grow store-rem)
+      (at! g store-rem)
+      (st! g rhp 0 slot)
+      (st! g (.ctxv g) h/CTX-REM-HP (add g rhp (k g 8)))
+      (br! g done)
+      (at! g grow)
+      (cir/mark-cold! (.fp g) grow)
+      (plain-call! g (primitive/cast (ptr i8) (fnptr-of h/remember-slow!)) [slot])
+      (unless (terminated? g) (br! g done)))
+    (at! g done)))
+(defn write-barrier! [(g (ptr Gen)) (obj u32) (slot u32) (val u32)] (-> void)
+  ; Compile-time constants, known immediates, and freshly-allocated nursery containers need no barrier.
+  (let [tv (known-ty g val)
+        to (known-ty g obj)]
+    (unless (or (constant? g val) (= tv TY-FIXNUM) (= tv TY-INDEX) (= tv TY-CHAR) (= tv TY-BOOL) (= to TY-NURSERY-VECTOR))
+      (let [lo (ld g (.ctxv g) h/CTX-SPACE)
+            sz (ld g (.ctxv g) h/CTX-NURSERY-BYTES)]
+        (write-barrier-loaded! g obj slot val lo sz)))))
+(defn st-wb! [(g (ptr Gen)) (obj u32) (base u32) (off i64) (val u32)] (-> void)
+  (let [tv (known-ty g val)
+        to (known-ty g obj)]
+    (if (or (constant? g val) (= tv TY-FIXNUM) (= tv TY-INDEX) (= tv TY-CHAR) (= tv TY-BOOL) (= to TY-NURSERY-VECTOR))
+        (st! g base off val)
+        (let [lo (ld g (.ctxv g) h/CTX-SPACE)
+              sz (ld g (.ctxv g) h/CTX-NURSERY-BYTES)
+              rem (& off 7)
+              slot (cond (= rem 3) (add g (untag-obj g base) (k g (+ off 5)))
+                         (= rem 7) (add g (untag-pair g base) (k g (+ off 1)))
+                         :else (add g base (k g off)))]
+          (if (!= (.bailout-block g) 0xFFFFFFFF)
+              ; In fast-tail-entry, ensure rem-set has room before committing the store.
+              (do (write-barrier-loaded! g obj slot val lo sz)
+                  (st! g base off val))
+              (do (st! g base off val)
+                  (write-barrier-loaded! g obj slot val lo sz)))))))
+
+(defn st-wb-old! [(g (ptr Gen)) (obj u32) (base u32) (off i64) (val u32)] (-> void)
+  (let [tv (known-ty g val)]
+    (if (or (constant? g val) (= tv TY-FIXNUM) (= tv TY-INDEX) (= tv TY-CHAR) (= tv TY-BOOL))
+        (st! g base off val)
+        (let [check (block! g)
+              record (block! g) grow (block! g) store-rem (block! g) done (block! g)]
+          (st! g base off val)
+          (branch! g (fixnum? g val) done check)
+          (at! g check)
+          (let [lo (ld g (.ctxv g) h/CTX-SPACE)
+                sz (ld g (.ctxv g) h/CTX-NURSERY-BYTES)
+                rem (& off 7)
+                slot (cond (= rem 3) (add g (untag-obj g base) (k g (+ off 5)))
+                           (= rem 7) (add g (untag-pair g base) (k g (+ off 1)))
+                           :else (add g base (k g off)))]
+            (branch! g (ult g (sub g val lo) sz) record done)
+            (at! g record)
+            (cir/mark-cold! (.fp g) record)
+            (let [rhp (ld g (.ctxv g) h/CTX-REM-HP)
+                  rlim (ld g (.ctxv g) h/CTX-REM-LIMIT)]
+              (branch! g (eq g rhp rlim) grow store-rem)
+              (at! g store-rem)
+              (st! g rhp 0 slot)
+              (st! g (.ctxv g) h/CTX-REM-HP (add g rhp (k g 8)))
+              (br! g done)
+              (at! g grow)
+              (cir/mark-cold! (.fp g) grow)
+              (plain-call! g (primitive/cast (ptr i8) (fnptr-of h/remember-slow!)) [slot])
+              (unless (terminated? g) (br! g done))))
+          (at! g done)))))
 (defn truthy [(g (ptr Gen)) (v u32)] (-> u32) (ne g v (ku g o/FALSE)))
 (defn error? [(g (ptr Gen)) (v u32)] (-> u32) (tag-is g v o/HEADER-MASK o/HEADER-TAG))
 
+;;; An allocating loop can keep the bump pointer and limit in CIR variables.
+;;; Every call publishes the pointer first and reloads both afterwards.
+(defn refresh-heap! [(g (ptr Gen))] (-> void)
+  (when (.cached-heap g)
+    (def! g (.heap-next g) (ld g (.ctxv g) h/CTX-HP))
+    (def! g (.heap-limit g) (ld g (.ctxv g) h/CTX-LIMIT))))
+
+(defn publish-heap! [(g (ptr Gen))] (-> void)
+  (when (.cached-heap g)
+    (st! g (.ctxv g) h/CTX-HP (use g (.heap-next g)))))
+
+(defn cache-heap! [(g (ptr Gen))] (-> void)
+  (set! (.cached-heap g) true)
+  (set! (.heap-next g) (var! g))
+  (set! (.heap-limit g) (var! g))
+  (refresh-heap! g))
+
 ;;; ---- calls of the runtime ----
 
-(defn c-call! [(g (ptr Gen)) (target u32) (args (slice u32)) (tail bool)] (-> u32)
+(defn typed-call! [(g (ptr Gen)) (symbol u32) (target u32) (args (slice u32)) (tail bool) (result-type i64)] (-> u32)
   (clear! (mut (.cargs g)))
   (clear! (mut (.cflags g)))
   (clear! (mut (.ctypes g)))
   (for x args (push! (mut (.cargs g)) x) (push! (mut (.cflags g)) 0))
-  (push! (mut (.ctypes g)) (cast u8 cop/T-I64))
-  (cir/call! (.fp g) (cir/none) target (primitive/cast (ptr (ArrayList u32)) (field g cargs))
-             (primitive/cast (ptr (ArrayList u32)) (field g cflags))
-             (primitive/cast (ptr (ArrayList u8)) (field g ctypes)) tail))
+  (push! (mut (.ctypes g)) (cast u8 result-type))
+  (publish-heap! g)
+  (let [r (cir/call! (.fp g) symbol target (primitive/cast (ptr (ArrayList u32)) (field g cargs))
+                     (primitive/cast (ptr (ArrayList u32)) (field g cflags))
+                     (primitive/cast (ptr (ArrayList u8)) (field g ctypes)) tail)]
+    (unless tail (refresh-heap! g))
+    r))
+
+(defn call! [(g (ptr Gen)) (symbol u32) (target u32) (args (slice u32)) (tail bool)] (-> u32)
+  (typed-call! g symbol target args tail cop/T-I64))
+
+(defn c-call! [(g (ptr Gen)) (target u32) (args (slice u32)) (tail bool)] (-> u32)
+  (call! g (cir/none) target args tail))
 
 (defn address [(f (ptr i8))] (-> i64) (primitive/cast i64 f))
 
@@ -173,46 +532,83 @@
     (or (= id TEMP) (.live-all g)
         (match (get (.live g) id) (Some [_] true) (None [] false)))))
 
-;;; Every variable in scope still needed, stored home.
-(defn spill! [(g (ptr Gen))] (-> void)
-  (for i (range 0 (len (.scope-vars g)))
-    (when (needed? g i)
-      (st! g (frame g) (* 8 (get (.scope-slots g) i)) (use g (get (.scope-vars g) i))))))
+;;; Once incoming arguments have been bound, only the current roots need
+;;; stack slots. Pack them into a prefix and return the frame's live extent.
+(defn spill! [(g (ptr Gen))] (-> u32)
+  (let [(mut at) 0]
+    (for i (range 0 (len (.scope-vars g)))
+      (when (needed? g i)
+        (let [slot (if (.packed-roots g) at (get (.scope-slots g) i))]
+          (st! g (frame g) (* 8 slot) (use g (get (.scope-vars g) i)))
+          (set! at (+ at 1)))))
+    (cond (.packed-roots g) (k g (* 8 at))
+          (> (.entry-roots g) 0) (k g (* 8 (.entry-roots g)))
+          :else (.frame-bytes g))))
 
-;;; The same variables loaded back from home.
 (defn reload! [(g (ptr Gen))] (-> void)
-  (for i (range 0 (len (.scope-vars g)))
-    (when (needed? g i)
-      (def! g (get (.scope-vars g) i) (ld g (frame g) (* 8 (get (.scope-slots g) i)))))))
+  (let [(mut at) 0]
+    (for i (range 0 (len (.scope-vars g)))
+      (when (needed? g i)
+        (let [slot (if (.packed-roots g) at (get (.scope-slots g) i))]
+          (def! g (get (.scope-vars g) i) (ld g (frame g) (* 8 slot)))
+          (set! at (+ at 1)))))))
 
-;;; Tells the collector where the live part of the stack ends: this frame's end.
-(defn set-top! [(g (ptr Gen))] (-> void)
-  (st! g (.ctxv g) h/CTX-TOP (add g (frame g) (.frame-bytes g))))
+(defn rt-target [(g (ptr Gen)) (routine (ptr i8))] (-> u32)
+  (let [off (h/register-rt! (.ctx g) (primitive/cast u64 routine))]
+    (ld g (ld g (.ctxv g) h/CTX-RT-TABLE) off)))
 
 ;;; A call of a runtime routine that may collect or raise: the variables
 ;;; stored around it, and a raise if it says to.
 (defn slow-call! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> u32)
-  (spill! g)
-  (set-top! g)
-  (let [(mut all) (ArrayList::new [u32] (malloc-allocator))]
-    (push! (mut all) (.ctxv g))
-    (for x args (push! (mut all) x))
-    (let [r (c-call! g (k g (address routine)) (slice all) false)]
-      (free! (mut all))
-      (reload! g)
-      (raise-if-error! g r)
-      r)))
+  (set! (.has-slow-call g) true)
+  (if (!= (.bailout-block g) 0xFFFFFFFF)
+      (do (br! g (.bailout-block g))
+          (ku g o/UNSPECIFIED))
+      (let [extent (spill! g)
+            (mut all) (ArrayList::new [u32] (malloc-allocator))]
+        (st! g (.ctxv g) h/CTX-TOP (if (and (constant? g extent) (= (constant g extent) 0))
+                                       (frame g)
+                                       (add g (frame g) extent)))
+        (push! (mut all) (.ctxv g))
+        (for x args (push! (mut all) x))
+        (let [r (c-call! g (rt-target g routine) (slice all) false)]
+          (free! (mut all))
+          (reload! g)
+          (raise-if-error! g r)
+          r))))
+
+;;; A call of a runtime routine that always raises (never returns normally).
+;;; Tail-calls the shared error trampoline at rt-table[0] so leaf/tail-only
+;;; procedures need no frame or callee-saved spills for cold error paths.
+(defn error-call! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> void)
+  (if (and (!= (.bailout-block g) 0xFFFFFFFF) (not (.has-mutated g)))
+      (do (set! (.has-slow-call g) true)
+          (br! g (.bailout-block g)))
+      (let [(mut all) (ArrayList::new [u32] (malloc-allocator))]
+        (push! (mut all) (.ctxv g))
+        (push! (mut all) (frame g))
+        (push! (mut all) (rt-target g routine))
+        (for x args (push! (mut all) x))
+        (c-call! g (ld g (ld g (.ctxv g) h/CTX-RT-TABLE) 0) (slice all) true)
+        (free! (mut all)))))
 
 ;;; A call of a runtime routine that neither collects nor raises.
 (defn plain-call! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> u32)
-  (let [(mut all) (ArrayList::new [u32] (malloc-allocator))]
-    (push! (mut all) (.ctxv g))
-    (for x args (push! (mut all) x))
-    (let [r (c-call! g (k g (address routine)) (slice all) false)]
-      (free! (mut all))
-      r)))
+  (set! (.has-slow-call g) true)
+  (if (!= (.bailout-block g) 0xFFFFFFFF)
+      (do (br! g (.bailout-block g))
+          (ku g o/UNSPECIFIED))
+      (let [(mut all) (ArrayList::new [u32] (malloc-allocator))]
+        (push! (mut all) (.ctxv g))
+        (for x args (push! (mut all) x))
+        (let [r (c-call! g (k g (address routine)) (slice all) false)]
+          (free! (mut all))
+          r))))
 
 (defn raise-if-error! [(g (ptr Gen)) (r u32)] (-> void)
+  (when (= (.raise-block g) 0xFFFFFFFF)
+    (set! (.raise-block g) (block! g)))
+  (set! (.uses-raise g) true)
   (let [ok (block! g)]
     (branch! g (error? g r) (.raise-block g) ok)
     (at! g ok)))
@@ -244,6 +640,48 @@
     (scope-push! g v (slot! g) TEMP)
     v))
 
+;;; These native operations use the port's existing buffers. Refills,
+;;; resizing, validation errors, and line-buffered output go to the runtime.
+(defn require-port-flags! [(g (ptr Gen)) (p u32) (expected i64) (reject i64)] (-> void)
+  (let [flags (ld8 g p (primitive/offsetof pt/Port flags))]
+    (guard! g (eq g (band g flags (k g (| expected reject))) (k g expected)))))
+
+(defn buffered-char [(g (ptr Gen)) (port u32) (peek u32)] (-> u32)
+  (let [p (ld g port o/PORT-INFO)
+        text (cast i64 (primitive/offsetof pt/Port chars))
+        pos-offset (cast i64 (primitive/offsetof pt/Port pos))]
+    (require-port-flags! g p (| pt/PORT-INPUT pt/PORT-OPEN) pt/PORT-BINARY)
+    (let [pos (ld g p pos-offset)
+          n (ld g p (+ text (primitive/offsetof (ArrayList u32) len)))]
+      (guard! g (ult g pos n))
+      (let [chars (ld g p (+ text (primitive/offsetof (ArrayList u32) data)))
+            cp (ld32 g (add g chars (shl g pos (k g 2))) 0)]
+        (cond
+          (and (constant? g peek) (= (constant g peek) (primitive/cast i64 o/FALSE)))
+            (st! g p pos-offset (add g pos (k g 1)))
+          (and (constant? g peek) (!= (constant g peek) (primitive/cast i64 o/FALSE)))
+            (do)
+          :else
+            (st! g p pos-offset (select g (truthy g peek) pos (add g pos (k g 1)))))
+        (bor g (shl g cp (k g 8)) (ku g o/CHAR-BITS))))))
+
+(defn buffer-ascii! [(g (ptr Gen)) (c u32) (port u32)] (-> u32)
+  (let [cp (shr g c (k g 8))
+        p (ld g port o/PORT-INFO)
+        bytes (cast i64 (primitive/offsetof pt/Port bytes))
+        len-offset (+ bytes (primitive/offsetof (ArrayList u8) len))]
+    (guard! g (ult g cp (k g 128)))
+    (require-port-flags! g p (| pt/PORT-OUTPUT pt/PORT-OPEN pt/PORT-FILE)
+                           (| pt/PORT-BINARY pt/PORT-LINE-BUFFERED))
+    (let [n (ld g p len-offset)
+          cap (ld g p (+ bytes (primitive/offsetof (ArrayList u8) cap)))]
+      (guard! g (ult g n cap))
+      (guard! g (ult g n (k g 65536)))
+      (let [buffer (ld g p (+ bytes (primitive/offsetof (ArrayList u8) data)))]
+        (st8! g (add g buffer n) 0 cp)
+        (st! g p len-offset (add g n (k g 1)))
+        (ku g o/UNSPECIFIED)))))
+
 ;;; ---- primitives ----
 
 ;;; No test: the primitive's value is wanted.
@@ -265,6 +703,7 @@
 (defn prim-begin! [(g (ptr Gen))] (-> void)
   (push! (mut (.prim-result g)) (var! g))
   (push! (mut (.prim-join g)) (block! g))
+  (push! (mut (.prim-live g)) false)
   (push! (mut (.prim-yes g)) (if (.test-pending g) (.test-yes g) NO-TEST))
   (push! (mut (.prim-no g)) (if (.test-pending g) (.test-no g) NO-TEST))
   (set! (.test-pending g) false))
@@ -277,35 +716,105 @@
       (do (def! g (top (.prim-result g)) v)
           (br! g (top (.prim-join g))))))
 
-;;; Starts a case: its failure goes to a block of its own (the next case, or the slow path).
+;;; Starts a case: its failure block is allocated lazily after the first guard's
+;;; success block so the fast path stays fall-through.
 (defn case-begin! [(g (ptr Gen))] (-> void)
-  (push! (mut (.prim-fail g)) (block! g)))
+  (set! (.case-dead g) false)
+  (set! (.case-cold g) false)
+  (push! (mut (.prim-fail g)) 0xFFFFFFFF))
+
+(defn case-begin-cold! [(g (ptr Gen))] (-> void)
+  (set! (.case-dead g) false)
+  (let [cold (get (.prim-live g) (- (len (.prim-live g)) 1))]
+    (set! (.case-cold g) cold)
+    (when cold (cir/mark-cold! (.fp g) (.cur (.fp g)))))
+  (push! (mut (.prim-fail g)) 0xFFFFFFFF))
+
+(defn current-fail! [(g (ptr Gen))] (-> u32)
+  (let [idx (- (len (.prim-fail g)) 1)
+        f (get (.prim-fail g) idx)]
+    (if (= f 0xFFFFFFFF)
+        (let [b (block! g)]
+          (set! (mut (.prim-fail g)) idx b)
+          b)
+        f)))
 
 ;;; Carry on in this case only if `c`.
 (defn guard! [(g (ptr Gen)) (c u32)] (-> void)
-  (let [ok (block! g)]
-    (branch! g c ok (get (.prim-fail g) (- (len (.prim-fail g)) 1)))
-    (at! g ok)))
+  (unless (.case-dead g)
+    (cond
+      (and (constant? g c) (!= (constant g c) 0)) (do)
+      (and (constant? g c) (= (constant g c) 0))
+        (do (br! g (current-fail! g))
+            (set! (.case-dead g) true))
+      :else
+        (let [ok (block! g)]
+          (branch! g c ok (current-fail! g))
+          (at! g ok)
+          (when (.case-cold g) (cir/mark-cold! (.fp g) ok))))))
+
+;;; Carry on in this case only if `c` is 0: a branch on c itself, which the
+;;; backend fuses with the overflow test (adds, then b.vs) that c often is.
+(defn guard-clear! [(g (ptr Gen)) (c u32)] (-> void)
+  (unless (.case-dead g)
+    (cond
+      (and (constant? g c) (= (constant g c) 0)) (do)
+      (constant? g c)
+        (do (br! g (current-fail! g))
+            (set! (.case-dead g) true))
+      :else
+        (let [ok (block! g)]
+          (branch! g c (current-fail! g) ok)
+          (at! g ok)
+          (when (.case-cold g) (cir/mark-cold! (.fp g) ok))))))
 
 (defn top [(xs (ArrayList u32))] (-> u32) (get xs (- (len xs) 1)))
 
 ;;; Ends a case with its value: the next case starts where it fails.
 (defn case-end! [(g (ptr Gen)) (v u32)] (-> void)
-  (deliver! g v)
-  (at! g (top (.prim-fail g)))
+  (unless (.case-dead g)
+    (set! (mut (.prim-live g)) (- (len (.prim-live g)) 1) true)
+    (deliver! g v))
+  (set! (.case-dead g) false)
+  (set! (.case-cold g) false)
+  (at! g (current-fail! g))
   (pop! (mut (.prim-fail g))))
 
 ;;; Ends a case whose value is #t if `c`, else #f: for a test, a branch on `c`.
 (defn case-end-test! [(g (ptr Gen)) (c u32)] (-> void)
-  (if (testing? g)
-      (do (branch! g c (top (.prim-yes g)) (top (.prim-no g)))
-          (at! g (top (.prim-fail g)))
+  (if (.case-dead g)
+      (do (set! (.case-dead g) false)
+          (set! (.case-cold g) false)
+          (at! g (current-fail! g))
           (pop! (mut (.prim-fail g))))
-      (case-end! g (bool g c))))
+      (do (set! (mut (.prim-live g)) (- (len (.prim-live g)) 1) true)
+          (if (testing? g)
+              (do (branch! g c (top (.prim-yes g)) (top (.prim-no g)))
+                  (set! (.case-cold g) false)
+                  (at! g (current-fail! g))
+                  (pop! (mut (.prim-fail g))))
+              (case-end! g (bool g c))))))
+
+(defn try-case! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> void)
+  (case-begin! g)
+  (let [r (plain-call! g routine args)]
+    (if (terminated? g)
+        (do (set! (.case-dead g) true) (case-end! g r))
+        (do (guard! g (ne g r (ku g o/UNDEFINED)))
+            (case-end! g r)))))
 
 ;;; The last case: no case matched, so the slow path, which does everything.
-(defn slow-case! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> void)
-  (deliver! g (slow-call! g routine args)))
+(defn slow-case! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32)) (fallback bool)] (-> void)
+  (when fallback (cir/mark-cold! (.fp g) (.cur (.fp g))))
+  (let [v (slow-call! g routine args)]
+    (unless (terminated? g) (deliver! g v))))
+
+;;; All guards failed and the runtime reports the error. No Scheme value
+;;; joins the successful cases from this block.
+(defn error-case! [(g (ptr Gen)) (routine (ptr i8)) (args (slice u32))] (-> void)
+  (cir/mark-cold! (.fp g) (.cur (.fp g)))
+  (error-call! g routine args)
+  (do))
 
 ;;; A primitive whose cases cover everything: what follows the last is unreachable.
 (defn no-slow-case! [(g (ptr Gen))] (-> void)
@@ -317,6 +826,7 @@
   (let [testing (testing? g)]
     (at! g (top (.prim-join g)))
     (pop! (mut (.prim-join g)))
+    (pop! (mut (.prim-live g)))
     (pop! (mut (.prim-yes g)))
     (pop! (mut (.prim-no g)))
     (let [r (top (.prim-result g))]
@@ -326,40 +836,237 @@
           (use g r)))))
 
 ;;; Whether `x` is a constant, and which.
+(defn flonum? [(g (ptr Gen)) (v u32)] (-> u32)
+  (let [object (block! g) done (block! g) result (var! g)]
+    (def! g result (k g 0))
+    (branch! g (object? g v) object done)
+    (at! g object)
+    (def! g result (kind-is g v o/KIND-FLONUM))
+    (br! g done)
+    (at! g done)
+    (use g result)))
+
+(defn flonums! [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (if (and (!= (.bailout-block g) 0xFFFFFFFF)
+           (!= (known-ty g a) TY-FLONUM) (!= (known-ty g b) TY-FLONUM)
+           (not (and (constant? g a) (o/flonum? (primitive/cast u64 (constant g a)))))
+           (not (and (constant? g b) (o/flonum? (primitive/cast u64 (constant g b))))))
+      (k g 0)
+      (do (guard! g (object? g a))
+          (guard! g (object? g b))
+          (unless (.case-dead g) (guard! g (kind-is g a o/KIND-FLONUM)))
+          (if (.case-dead g) (k g 0) (kind-is g b o/KIND-FLONUM)))))
+
+(defn unbox-float [(g (ptr Gen)) (v u32)] (-> u32)
+  (cir/load-mem! (.fp g) cop/T-F64 (untag-obj g v) 8 8 false))
+
+(defn box-float [(g (ptr Gen)) (v u32)] (-> u32)
+  (let [p (alloc g 2)]
+    (st! g p 0 (ku g (o/header o/KIND-FLONUM 0 0)))
+    (cir/store-mem! (.fp g) p v 8 8)
+    (add g p (ku g o/OBJECT-TAG))))
+
+(defn float-bin [(g (ptr Gen)) (op i64) (a u32) (b u32)] (-> u32)
+  (cir/op2! (.fp g) op cop/T-F64 a b 0 0))
+
+(defn float-cmp [(g (ptr Gen)) (pred i64) (a u32) (b u32)] (-> u32)
+  (cir/op2! (.fp g) cop/OP-FCMP cop/T-I64 a b pred 0))
+
+(defn float-un [(g (ptr Gen)) (op i64) (a u32)] (-> u32)
+  (cir/op1-inst! (.fp g) op cop/T-F64 a 0 0))
+
+(defn f-zero [(g (ptr Gen))] (-> u32) (cir/const! (.fp g) cop/T-F64 0 0))
+(defn fixnum-to-f64 [(g (ptr Gen)) (a u32)] (-> u32)
+  (float-un g cop/OP-SITOFP (sar g a (k g 1))))
+(defn f-from-fixnum [(g (ptr Gen)) (a u32)] (-> u32) (box-float g (fixnum-to-f64 g a)))
+(defn f-abs [(g (ptr Gen)) (a u32)] (-> u32)
+  (let [bits (band g (ld g a o/FLONUM-BITS) (ku g 0x7FFFFFFFFFFFFFFF))
+        p (alloc g 2)]
+    (st! g p 0 (ku g (o/header o/KIND-FLONUM 0 0)))
+    (st! g p 8 bits)
+    (add g p (ku g o/OBJECT-TAG))))
+(defn f-sqrt [(g (ptr Gen)) (a u32)] (-> u32) (box-float g (float-un g cop/OP-FSQRT (unbox-float g a))))
+
+(defn f-add [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FADD (unbox-float g a) (unbox-float g b))))
+(defn f-sub [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FSUB (unbox-float g a) (unbox-float g b))))
+(defn f-mul [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FMUL (unbox-float g a) (unbox-float g b))))
+(defn f-div [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FDIV (unbox-float g a) (unbox-float g b))))
+
+(defn f-add-if [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FADD (fixnum-to-f64 g a) (unbox-float g b))))
+(defn f-add-fi [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FADD (unbox-float g a) (fixnum-to-f64 g b))))
+(defn f-sub-if [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FSUB (fixnum-to-f64 g a) (unbox-float g b))))
+(defn f-sub-fi [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FSUB (unbox-float g a) (fixnum-to-f64 g b))))
+(defn f-mul-if [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FMUL (fixnum-to-f64 g a) (unbox-float g b))))
+(defn f-mul-fi [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FMUL (unbox-float g a) (fixnum-to-f64 g b))))
+(defn f-div-if [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FDIV (fixnum-to-f64 g a) (unbox-float g b))))
+(defn f-div-fi [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (box-float g (float-bin g cop/OP-FDIV (unbox-float g a) (fixnum-to-f64 g b))))
+
+(defn f-lt [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (float-cmp g cir/F-OLT (unbox-float g a) (unbox-float g b)))
+(defn f-le [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (float-cmp g cir/F-OLE (unbox-float g a) (unbox-float g b)))
+(defn f-gt [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (float-cmp g cir/F-OGT (unbox-float g a) (unbox-float g b)))
+(defn f-ge [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (float-cmp g cir/F-OGE (unbox-float g a) (unbox-float g b)))
+(defn f-eq [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (float-cmp g cir/F-OEQ (unbox-float g a) (unbox-float g b)))
+(defn f-eq-zero [(g (ptr Gen)) (a u32)] (-> u32)
+  (float-cmp g cir/F-OEQ (unbox-float g a) (f-zero g)))
+(defn f-gt-zero [(g (ptr Gen)) (a u32)] (-> u32)
+  (float-cmp g cir/F-OGT (unbox-float g a) (f-zero g)))
+(defn f-lt-zero [(g (ptr Gen)) (a u32)] (-> u32)
+  (float-cmp g cir/F-OLT (unbox-float g a) (f-zero g)))
+(defn f-ge-zero [(g (ptr Gen)) (a u32)] (-> u32)
+  (float-cmp g cir/F-OGE (unbox-float g a) (f-zero g)))
+
+(defn compnums! [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (if (!= (.bailout-block g) 0xFFFFFFFF)
+      (k g 0)
+      (do (guard! g (object? g a))
+          (guard! g (object? g b))
+          (if (.case-dead g)
+              (k g 0)
+              (do (cir/mark-cold! (.fp g) (.cur (.fp g)))
+                  (guard! g (kind-is g a o/KIND-COMPNUM))
+                  (unless (.case-dead g) (guard! g (kind-is g b o/KIND-COMPNUM)))
+                  (if (.case-dead g)
+                      (k g 0)
+                      (let [ar (ld g a o/COMPNUM-REAL) ai (ld g a o/COMPNUM-IMAG)
+                            br (ld g b o/COMPNUM-REAL) bi (ld g b o/COMPNUM-IMAG)]
+                        (guard! g (object? g ar))
+                        (guard! g (object? g ai))
+                        (guard! g (object? g br))
+                        (guard! g (object? g bi))
+                        (guard! g (kind-is g ar o/KIND-FLONUM))
+                        (guard! g (kind-is g ai o/KIND-FLONUM))
+                        (guard! g (kind-is g br o/KIND-FLONUM))
+                        (kind-is g bi o/KIND-FLONUM))))))))
+
+(defn box-compnum [(g (ptr Gen)) (re u32) (im u32)] (-> u32)
+  (let [p (alloc g 7)
+        r (add g p (ku g o/OBJECT-TAG))
+        i (add g p (k g (+ 16 (primitive/cast i64 o/OBJECT-TAG))))
+        z (add g p (k g (+ 32 (primitive/cast i64 o/OBJECT-TAG))))]
+    (st! g p 0 (ku g (o/header o/KIND-FLONUM 0 0)))
+    (cir/store-mem! (.fp g) p re 8 8)
+    (st! g p 16 (ku g (o/header o/KIND-FLONUM 0 0)))
+    (cir/store-mem! (.fp g) p im 24 8)
+    (st! g p 32 (ku g (o/header o/KIND-COMPNUM 0 0)))
+    (st! g p 40 r)
+    (st! g p 48 i)
+    z))
+
+(defn alloc-compnum [(g (ptr Gen)) (re u32) (im u32)] (-> u32)
+  (let [p (alloc g 3)]
+    (st! g p 0 (ku g (o/header o/KIND-COMPNUM 0 0)))
+    (st! g p 8 re)
+    (st! g p 16 im)
+    (add g p (ku g o/OBJECT-TAG))))
+
+(defn c-add [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (let [ar (unbox-float g (ld g a o/COMPNUM-REAL))
+        ai (unbox-float g (ld g a o/COMPNUM-IMAG))
+        br (unbox-float g (ld g b o/COMPNUM-REAL))
+        bi (unbox-float g (ld g b o/COMPNUM-IMAG))]
+    (box-compnum g (float-bin g cop/OP-FADD ar br) (float-bin g cop/OP-FADD ai bi))))
+
+(defn c-sub [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (let [ar (unbox-float g (ld g a o/COMPNUM-REAL))
+        ai (unbox-float g (ld g a o/COMPNUM-IMAG))
+        br (unbox-float g (ld g b o/COMPNUM-REAL))
+        bi (unbox-float g (ld g b o/COMPNUM-IMAG))]
+    (box-compnum g (float-bin g cop/OP-FSUB ar br) (float-bin g cop/OP-FSUB ai bi))))
+
+(defn c-mul [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (let [ar (unbox-float g (ld g a o/COMPNUM-REAL))
+        ai (unbox-float g (ld g a o/COMPNUM-IMAG))
+        br (unbox-float g (ld g b o/COMPNUM-REAL))
+        bi (unbox-float g (ld g b o/COMPNUM-IMAG))]
+    (box-compnum g
+      (float-bin g cop/OP-FSUB (float-bin g cop/OP-FMUL ar br) (float-bin g cop/OP-FMUL ai bi))
+      (float-bin g cop/OP-FADD (float-bin g cop/OP-FMUL ar bi) (float-bin g cop/OP-FMUL ai br)))))
+
 (defn constant? [(g (ptr Gen)) (x u32)] (-> bool) (= (cast i64 (.op (cir/val (.fp g) x))) cop/OP-CONST))
 (defn constant [(g (ptr Gen)) (x u32)] (-> i64) (.imm (cir/val (.fp g) x)))
 
 ;;; a + c for a constant c, the sum wrapping: it overflowed if it moved the wrong way.
 (defn add-constant [(g (ptr Gen)) (a u32) (c i64)] (-> u32)
-  (let [r (add g a (k g c))]
-    (when (!= c 0) (guard! g (if (> c 0) (gt g r a) (lt g r a))))
+  (let [r (add g a (k g c))
+        ra (bounds g a BOUNDS-DEPTH)
+        fits (if (>= c 0) (<= (.hi ra) (- WORD-MAX c)) (>= (.lo ra) (- WORD-MIN c)))]
+    (unless fits (guard! g (if (> c 0) (gt g r a) (lt g r a))))
     r))
 
 ;;; a + b, a - b on fixnums as they are tagged; on overflow the case fails.
 (defn addo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
   (cond
-    (constant? g b) (add-constant g a (constant g b))
-    (constant? g a) (add-constant g b (constant g a))
-    :else (do (guard! g (eq g (cir/op2! (.fp g) cop/OP-ADDO cop/T-I64 a b 64 1) (k g 0)))
+    (constant? g b)
+      (let [c (constant g b)]
+        (if (and (= (known-ty g a) TY-INDEX) (>= c -2048) (<= c 2048))
+            (add g a (k g c))
+            (add-constant g a c)))
+    (constant? g a)
+      (let [c (constant g a)]
+        (if (and (= (known-ty g b) TY-INDEX) (>= c -2048) (<= c 2048))
+            (add g b (k g c))
+            (add-constant g b c)))
+    :else (do (guard-clear! g (cir/op2! (.fp g) cop/OP-ADDO cop/T-I64 a b 64 1))
               (add g a b))))
 (defn subo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
   (if (and (constant? g b) (> (constant g b) (- 0 9223372036854775807)))
       ; a - c is a + (-c), which overflows the same way (c is not the least word).
-      (add-constant g a (- 0 (constant g b)))
-      (do (guard! g (eq g (cir/op2! (.fp g) cop/OP-SUBO cop/T-I64 a b 64 1) (k g 0)))
+      (let [c (constant g b)]
+        (if (and (= (known-ty g a) TY-INDEX) (>= c -2048) (<= c 2048))
+            (add g a (k g (- 0 c)))
+            (add-constant g a (- 0 c))))
+      (do (guard-clear! g (cir/op2! (.fp g) cop/OP-SUBO cop/T-I64 a b 64 1))
           (sub g a b))))
 ;;; a * b on raw words; on overflow the case fails.
 (defn mulo [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
-  (guard! g (eq g (cir/op2! (.fp g) cop/OP-MULO cop/T-I64 a b 64 1) (k g 0)))
+  (guard-clear! g (cir/op2! (.fp g) cop/OP-MULO cop/T-I64 a b 64 1))
   (mul g a b))
 
-;;; `words` words of the heap, or the case fails (the slow path collects).
-(defn alloc [(g (ptr Gen)) (words i64)] (-> u32)
-  (let [hp (ld g (.ctxv g) h/CTX-HP)
-        next (add g hp (k g (* words 8)))]
-    (guard! g (ule g next (ld g (.ctxv g) h/CTX-LIMIT)))
-    (st! g (.ctxv g) h/CTX-HP next)
+;;; Reserve an aligned range or branch to the path that can collect.
+(defn reserve! [(g (ptr Gen)) (bytes u32) (slow u32)] (-> u32)
+  (let [hp (if (.cached-heap g) (use g (.heap-next g)) (ld g (.ctxv g) h/CTX-HP))
+        limit (if (.cached-heap g) (use g (.heap-limit g)) (ld g (.ctxv g) h/CTX-LIMIT))
+        next (add g hp bytes)
+        ok (block! g)]
+    (branch! g (ule g next limit) ok slow)
+    (at! g ok)
+    (if (.cached-heap g)
+        (def! g (.heap-next g) next)
+        (st! g (.ctxv g) h/CTX-HP next))
     hp))
+
+(defn reserve-case! [(g (ptr Gen)) (bytes u32)] (-> u32)
+  (let [hp (if (.cached-heap g) (use g (.heap-next g)) (ld g (.ctxv g) h/CTX-HP))
+        limit (if (.cached-heap g) (use g (.heap-limit g)) (ld g (.ctxv g) h/CTX-LIMIT))
+        next (add g hp bytes)
+        ok (block! g)]
+    (branch! g (ule g next limit) ok (current-fail! g))
+    (at! g ok)
+    (if (.cached-heap g)
+        (def! g (.heap-next g) next)
+        (st! g (.ctxv g) h/CTX-HP next))
+    hp))
+
+;;; `words` words of the heap, or the case fails.
+(defn alloc [(g (ptr Gen)) (words i64)] (-> u32)
+  (reserve-case! g (k g (* words 8))))
 
 ;;; A pair of `a` and `b`, or the case fails.
 (defn alloc-pair [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
@@ -367,6 +1074,296 @@
     (st! g p 0 a)
     (st! g p 8 b)
     (add g p (ku g o/PAIR-TAG))))
+
+;;; A 2-value multiple-values object, or the case fails.
+(defn alloc-values2 [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (let [p (alloc g 3)]
+    (st! g p 0 (ku g (o/header o/KIND-VALUES 2 0)))
+    (st! g p 8 a)
+    (st! g p 16 b)
+    (add g p (ku g o/OBJECT-TAG))))
+
+;;; Inline lexicographic comparison of two strings (unfolded), returning fixnum -1, 0, or 1.
+(defn string-cmp-fast [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (let [la (length g a)
+        lb (length g b)
+        n (select g (ult g la lb) la lb)
+        pa (add g (untag-obj g a) (k g 8))
+        pb (add g (untag-obj g b) (k g 8))
+        i (var! g)
+        res (var! g)
+        same-check (block! g)
+        chk (block! g)
+        body (block! g)
+        diff (block! g)
+        step (block! g)
+        tail (block! g)
+        done (block! g)]
+    (branch! g (eq g a b) same-check chk)
+    (at! g same-check)
+    (def! g res (k g 0))
+    (br! g done)
+    (at! g chk)
+    (def! g i (k g 0))
+    (let [loop-b (block! g)]
+      (br! g loop-b)
+      (at! g loop-b)
+      (let [iv (use g i)]
+        (branch! g (ult g iv n) body tail))
+      (at! g body)
+      (let [iv (use g i)
+            off (shl g iv (k g 2))
+            ca (ld32 g (add g pa off) 0)
+            cb (ld32 g (add g pb off) 0)]
+        (branch! g (eq g ca cb) step diff)
+        (at! g diff)
+        (def! g res (select g (ult g ca cb) (k g -2) (k g 2)))
+        (br! g done)
+        (at! g step)
+        (def! g i (add g iv (k g 1)))
+        (br! g loop-b)))
+    (at! g tail)
+    (def! g res (select g (eq g la lb) (k g 0) (select g (ult g la lb) (k g -2) (k g 2))))
+    (br! g done)
+    (at! g done)
+    (use g res)))
+
+;;; Compact inline memq loop: checks empty list first and only loads cdr after miss.
+;;; The number of collections finished so far, as a fixnum.
+(defn gc-count [(g (ptr Gen))] (-> u32)
+  (shl g (ld g (.ctxv g) h/CTX-COLLECTIONS) (k g 1)))
+
+(defn in-bailout? [(g (ptr Gen))] (-> u32)
+  (k g (if (!= (.bailout-block g) 0xFFFFFFFF) 1 0)))
+
+(defn memq-fast [(g (ptr Gen)) (x u32) (l0 u32)] (-> u32)
+  (let [cur (var! g)
+        res (var! g)
+        hdr (block! g)
+        step1 (block! g)
+        miss1 (block! g)
+        step2 (block! g)
+        miss2 (block! g)
+        end1 (block! g)
+        end0 (block! g)
+        hit1 (block! g)
+        hit2 (block! g)
+        empty (block! g)
+        done (block! g)]
+    (def! g cur l0)
+    (br! g hdr)
+    (at! g hdr)
+    (let [l1 (use g cur)]
+      (branch! g (pair? g l1) step1 end0)
+      (at! g step1)
+      (branch! g (eq g (ld g l1 o/CAR) x) hit1 miss1)
+      (at! g miss1)
+      (let [l2 (ld g l1 o/CDR)]
+        (branch! g (pair? g l2) step2 end1)
+        (at! g step2)
+        (branch! g (eq g (ld g l2 o/CAR) x) hit2 miss2)
+        (at! g miss2)
+        (def! g cur (ld g l2 o/CDR))
+        (br! g hdr)
+        (at! g hit2)
+        (def! g res l2)
+        (br! g done)
+        (at! g end1)
+        (branch! g (eq g l2 (ku g o/NULL)) empty (current-fail! g)))
+      (at! g hit1)
+      (def! g res l1)
+      (br! g done)
+      (at! g end0)
+      (branch! g (eq g l1 (ku g o/NULL)) empty (current-fail! g)))
+    (at! g empty)
+    (def! g res (ku g o/FALSE))
+    (br! g done)
+    (at! g done)
+    (use g res)))
+
+;;; Inline 2x-unrolled list length.
+(defn length-fast [(g (ptr Gen)) (l0 u32)] (-> u32)
+  (let [cur (var! g)
+        cnt (var! g)
+        res (var! g)
+        hdr (block! g)
+        step1 (block! g)
+        step2 (block! g)
+        end0 (block! g)
+        end1 (block! g)
+        done (block! g)]
+    (def! g cur l0)
+    (def! g cnt (k g 0))
+    (br! g hdr)
+    (at! g hdr)
+    (let [p1 (use g cur)
+          n1 (use g cnt)]
+      (branch! g (pair? g p1) step1 end0)
+      (at! g step1)
+      (let [p2 (ld g p1 o/CDR)]
+        (branch! g (pair? g p2) step2 end1)
+        (at! g step2)
+        (def! g cur (ld g p2 o/CDR))
+        (def! g cnt (add g n1 (k g 4)))
+        (br! g hdr)
+        (at! g end1)
+        (def! g res (add g n1 (k g 2)))
+        (br! g done))
+      (at! g end0)
+      (def! g res n1)
+      (br! g done))
+    (at! g done)
+    (use g res)))
+
+;;; Inline 2x-unrolled assq loop; untags each pair once and fails to slow path on improper list/entry.
+(defn assq-fast [(g (ptr Gen)) (x u32) (l0 u32)] (-> u32)
+  (let [cur (var! g)
+        res (var! g)
+        hdr (block! g)
+        step1 (block! g)
+        e1-ok (block! g)
+        step2 (block! g)
+        s2-body (block! g)
+        e2-ok (block! g)
+        hit1 (block! g)
+        hit2 (block! g)
+        end-chk (block! g)
+        end-null (block! g)
+        done (block! g)]
+    (def! g cur l0)
+    (br! g hdr)
+    (at! g hdr)
+    (let [l1 (use g cur)]
+      (branch! g (pair? g l1) step1 end-chk)
+      (at! g step1)
+      (let [p1 (untag-pair g l1)
+            e1 (ld g p1 0)
+            l2 (ld g p1 8)]
+        (branch! g (pair? g e1) e1-ok (current-fail! g))
+        (at! g e1-ok)
+        (branch! g (eq g (ld g (untag-pair g e1) 0) x) hit1 step2)
+        (at! g hit1)
+        (def! g res e1)
+        (br! g done)
+        (at! g step2)
+        (def! g cur l2)
+        (branch! g (pair? g l2) s2-body end-chk)
+        (at! g s2-body)
+        (let [p2 (untag-pair g l2)
+              e2 (ld g p2 0)
+              l3 (ld g p2 8)]
+          (def! g cur l3)
+          (branch! g (pair? g e2) e2-ok (current-fail! g))
+          (at! g e2-ok)
+          (branch! g (eq g (ld g (untag-pair g e2) 0) x) hit2 hdr)
+          (at! g hit2)
+          (def! g res e2)
+          (br! g done))))
+    (at! g end-chk)
+    (branch! g (eq g (use g cur) (ku g o/NULL)) end-null (current-fail! g))
+    (at! g end-null)
+    (def! g res (ku g o/FALSE))
+    (br! g done)
+    (at! g done)
+    (use g res)))
+
+;;; A vector of fixnum length `n` (0 <= len <= 64) filled with `fill`, or the case fails.
+(defn alloc-vector [(g (ptr Gen)) (n u32) (fill u32)] (-> u32)
+  (if (and (constant? g n) (<= (constant g n) 16))
+      (let [count (>> (constant g n) 1)
+            words (if (= count 0) 2 (+ count 1))
+            p (alloc g words)]
+        (st! g p 0 (ku g (o/header o/KIND-VECTOR count 0)))
+        (if (= count 0)
+            (st! g p 8 (ku g o/UNSPECIFIED))
+            (for i (range 0 count) (st! g p (* 8 (+ i 1)) fill)))
+        (add g p (ku g o/OBJECT-TAG)))
+      (let [count (sar g n (k g 1))
+            bytes (select g (eq g n (k g 0)) (k g 16) (add g (shl g n (k g 2)) (k g 8)))
+            p (reserve-case! g bytes)
+            hdr (bor g (shl g count (k g 16)) (ku g (o/header o/KIND-VECTOR 0 0)))
+            zero-b (block! g)
+            loop-b (block! g)
+            done-b (block! g)
+            cur (var! g)
+            end (add g p (add g (shl g n (k g 2)) (k g 8)))]
+        (st! g p 0 hdr)
+        (branch! g (eq g n (k g 0)) zero-b loop-b)
+        (at! g zero-b)
+        (st! g p 8 (ku g o/UNSPECIFIED))
+        (br! g done-b)
+        (at! g loop-b)
+        (def! g cur (add g p (k g 8)))
+        (let [body (block! g)]
+          (br! g body)
+          (at! g body)
+          (let [ptr (use g cur)
+                next (add g ptr (k g 8))]
+            (st! g ptr 0 fill)
+            (def! g cur next)
+            (branch! g (ult g next end) body done-b)))
+        (at! g done-b)
+        (add g p (ku g o/OBJECT-TAG)))))
+
+;;; Copy `count` words from `src` to `dst`, first to last.
+(defn copy-words! [(g (ptr Gen)) (dst u32) (src u32) (count u32)] (-> void)
+  ; Two words a time round, as one pair load and one pair store, then the odd
+  ; one: the stores into a fresh object are what the copy waits on.
+  (let [pair-b (block! g)
+        tail-b (block! g)
+        last-b (block! g)
+        done-b (block! g)
+        off (var! g)
+        end (shl g count (k g 3))
+        pairs (band g end (k g -16))]
+    (def! g off (k g 0))
+    (branch! g (eq g pairs (k g 0)) tail-b pair-b)
+    (at! g pair-b)
+    (let [o (use g off)
+          s (add g src o)
+          d (add g dst o)
+          a0 (ld g s 0)
+          a1 (ld g s 8)
+          next (add g o (k g 16))]
+      (st! g d 0 a0)
+      (st! g d 8 a1)
+      (def! g off next)
+      (branch! g (ult g next pairs) pair-b tail-b))
+    (at! g tail-b)
+    (branch! g (eq g pairs end) done-b last-b)
+    (at! g last-b)
+    (st! g (add g dst pairs) 0 (ld g (add g src pairs) 0))
+    (br! g done-b)
+    (at! g done-b)))
+
+;;; A fresh vector of A's elements then B's, both vectors. Made in the nursery
+;;; and filled before anything else is allocated, so its stores need no barrier;
+;;; when the nursery has no room the case fails.
+(defn append-vectors [(g (ptr Gen)) (a u32) (b u32)] (-> u32)
+  (let [na (length g a)
+        nb (length g b)
+        n (add g na nb)
+        bytes (select g (eq g n (k g 0)) (k g 16) (add g (shl g n (k g 3)) (k g 8)))
+        p (reserve-case! g bytes)
+        data (add g p (k g 8))]
+    (st! g p 0 (bor g (shl g n (k g 16)) (ku g (o/header o/KIND-VECTOR 0 0))))
+    (st! g p 8 (ku g o/UNSPECIFIED))
+    (copy-words! g data (add g (untag-obj g a) (k g 8)) na)
+    (copy-words! g (add g data (shl g na (k g 3))) (add g (untag-obj g b) (k g 8)) nb)
+    (add g p (ku g o/OBJECT-TAG))))
+
+;;; A fresh vector of V's elements from START up to END (both fixnums, tagged,
+;;; and in range). Made as append-vectors' is, or the case fails.
+(defn copy-subvector [(g (ptr Gen)) (v u32) (start u32) (end u32)] (-> u32)
+  (let [s (sar g start (k g 1))
+        n (sub g (sar g end (k g 1)) s)
+        bytes (select g (eq g n (k g 0)) (k g 16) (add g (shl g n (k g 3)) (k g 8)))
+        p (reserve-case! g bytes)
+        data (add g p (k g 8))]
+    (st! g p 0 (bor g (shl g n (k g 16)) (ku g (o/header o/KIND-VECTOR 0 0))))
+    (st! g p 8 (ku g o/UNSPECIFIED))
+    (copy-words! g data (add g (add g (untag-obj g v) (k g 8)) (shl g s (k g 3))) n)
+    (add g p (ku g o/OBJECT-TAG))))
 
 ;;; An object of `kind` with `fields` values after its header (of length
 ;;; `length`), or the case fails.

@@ -25,8 +25,10 @@
     ; A vector of lists, rebuilt many times while garbage piles up.
     (for round (range 0 50)
       (for i (range 0 100)
-        (let [l (countdown ctx (+ i round))]
-          (o/vector-set! (h/protected ctx keep) i l)
+        (let [l (countdown ctx (+ i round))
+              v (h/protected ctx keep)]
+          (o/vector-set! v i l)
+          (h/write-barrier! ctx v (index (o/vector-data v) i) l)
           (countdown ctx 30))))
     (for i (range 0 100)
       (let [want (/ (* (+ i 49) (+ i 50)) 2)
@@ -37,6 +39,84 @@
     (set! (.top ctx) (index (.stack-base ctx) 1))
     (for _ (range 0 2000) (countdown ctx 10))
     (unless (= (sum (load (.stack-base ctx))) 500500) (set! failures (+ failures 1)) (println "the stack's list is wrong"))
+    (set! (.top ctx) (.stack-base ctx))
+    ; Ageing. An old object's slot that is given a young list, which then
+    ; lives in a survivor space through one minor collection and is promoted
+    ; by the next: the remembered slot must follow it both times.
+    (let [mark (h/root-mark ctx)
+          at (h/protect! ctx (h/object! ctx o/KIND-VECTOR 1 0))]
+      (h/minor-collect! ctx 0)
+      (h/minor-collect! ctx 0)
+      (when (h/in-nursery-addr? ctx (h/protected ctx at))
+        (set! failures (+ failures 1)) (println "an object two collections old is still young"))
+      (let [l (countdown ctx 40)
+            v (h/protected ctx at)]
+        (o/vector-set! v 0 l)
+        (h/write-barrier! ctx v (o/vector-data v) l))
+      (h/minor-collect! ctx 0)
+      (unless (h/in-nursery-addr? ctx (o/vector-ref (h/protected ctx at) 0))
+        (set! failures (+ failures 1)) (println "a list one collection old was promoted"))
+      (countdown ctx 20)
+      (h/minor-collect! ctx 0)
+      (when (h/in-nursery-addr? ctx (o/vector-ref (h/protected ctx at) 0))
+        (set! failures (+ failures 1)) (println "a list two collections old is still young"))
+      (h/protect! ctx (countdown ctx 50))
+      (h/minor-collect! ctx 0)
+      (unless (= (sum (o/vector-ref (h/protected ctx at) 0)) 820)
+        (set! failures (+ failures 1)) (println "an old object's young list was lost"))
+      (h/release! ctx mark))
+    ; A survivor promoted while what it points to is only a survivor: the
+    ; promoted object's slot must be remembered by the collection itself.
+    (let [mark (h/root-mark ctx)
+          at (h/protect! ctx (h/cons! ctx o/NULL o/NULL))]
+      (h/minor-collect! ctx 0)
+      (let [l (countdown ctx 30)
+            pr (h/protected ctx at)]
+        (o/set-car! pr l)
+        (h/write-barrier! ctx pr (o/pair-address pr) l))
+      (h/minor-collect! ctx 0)
+      (when (h/in-nursery-addr? ctx (h/protected ctx at))
+        (set! failures (+ failures 1)) (println "a pair two collections old is still young"))
+      ; Live young lists the while, so the survivor spaces are written over.
+      (let [churn (h/protect! ctx o/NULL)]
+        (for _ (range 0 3)
+          (h/set-protected! ctx churn (countdown ctx 50))
+          (h/minor-collect! ctx 0)))
+      (when (h/in-nursery-addr? ctx (o/car (h/protected ctx at)))
+        (set! failures (+ failures 1)) (println "a promoted pair's young list was not followed"))
+      (unless (= (sum (o/car (h/protected ctx at))) 465)
+        (set! failures (+ failures 1)) (println "a promoted pair's young list was lost"))
+      (h/release! ctx mark))
+    ; An object too big for eden is made in old-space and filled without the
+    ; barrier: the next minor collection must follow what its slots hold,
+    ; from eden and from a survivor space alike, and keep following a slot
+    ; that then points into a survivor space.
+    (let [mark (h/root-mark ctx)
+          at (h/protect! ctx (countdown ctx 10))]
+      (h/minor-collect! ctx 0)
+      (unless (h/in-nursery-addr? ctx (h/protected ctx at))
+        (set! failures (+ failures 1)) (println "a survivor was promoted early"))
+      (let [fresh (countdown ctx 5)
+            big (h/object! ctx o/KIND-VECTOR 600 0)]
+        (when (h/in-nursery-addr? ctx big)
+          (set! failures (+ failures 1)) (println "a large object was made young"))
+        (store! (o/vector-data big) (h/protected ctx at))
+        (store! (index (o/vector-data big) 599) fresh)
+        (h/release! ctx mark)
+        ; Churn unlike the lists (`countdown` would rebuild their very cells
+        ; where they were), and live, so the survivor spaces are written over.
+        (let [bat (h/protect! ctx big)
+              churn (h/protect! ctx o/NULL)]
+          (for _ (range 0 4)
+            (h/set-protected! ctx churn o/NULL)
+            (for _ (range 0 60)
+              (h/set-protected! ctx churn (h/cons! ctx (o/fixnum 7) (h/protected ctx churn))))
+            (h/minor-collect! ctx 0))
+          (unless (= (sum (o/vector-ref (h/protected ctx bat) 0)) 55)
+            (set! failures (+ failures 1)) (println "a large object's unremembered survivor list was lost"))
+          (unless (= (sum (o/vector-ref (h/protected ctx bat) 599)) 15)
+            (set! failures (+ failures 1)) (println "a large object's unremembered eden list was lost"))
+          (h/release! ctx mark))))
     (println "heap: {} collections, {} words copied, space {} words, {} failures"
              (.collections ctx) (.copied-words ctx) (.space-words ctx) failures)
     (if (= failures 0) 0 1)))

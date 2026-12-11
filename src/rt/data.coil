@@ -7,7 +7,7 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.hashmap" :use [HashMap])
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.primitive" :as primitive)
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
@@ -54,7 +54,7 @@
                             (| (<< (& (cast i64 (get s (+ i 2))) 0x3F) 6) (& (cast i64 (get s (+ i 3))) 0x3F))) :size 4)
           :else (Decoded :cp 0xFFFD :size 1))))
 
-(defn encode! [(sb (mut str/StrBuf)) (cp i64)] (-> void)
+(defn encode-bytes! :inline (Always) [(sb (mut (ArrayList u8))) (cp i64)] (-> void)
   (cond (< cp 0x80) (push! (mut sb) (cast u8 cp))
         (< cp 0x800) (do (push! (mut sb) (cast u8 (| 0xC0 (>> cp 6)))) (push! (mut sb) (cast u8 (| 0x80 (& cp 0x3F)))))
         (< cp 0x10000) (do (push! (mut sb) (cast u8 (| 0xE0 (>> cp 12)))) (push! (mut sb) (cast u8 (| 0x80 (& (>> cp 6) 0x3F))))
@@ -62,7 +62,29 @@
         :else (do (push! (mut sb) (cast u8 (| 0xF0 (>> cp 18)))) (push! (mut sb) (cast u8 (| 0x80 (& (>> cp 12) 0x3F))))
                   (push! (mut sb) (cast u8 (| 0x80 (& (>> cp 6) 0x3F)))) (push! (mut sb) (cast u8 (| 0x80 (& cp 0x3F)))))))
 
+(defn encode! [(sb (mut str/StringBuilder)) (cp i64)] (-> void)
+  (encode-bytes! (mut (.bytes sb)) cp))
+
 ;;; ---- strings ----
+
+;;; Copy between distinct strings with no allocation.
+(defn copy-string-range! [(to u64) (at i64) (from u64) (start i64) (count i64)] (-> void)
+  (when (> count 0)
+    (if (<= count 16)
+        (let [dst (index (o/string-data to) at)
+              src (index (o/string-data from) start)]
+          (for i (range 0 count) (store! (index dst i) (load (index src i)))))
+        (h/copy-bytes! (primitive/cast (ptr u8) (index (o/string-data to) at))
+                       (primitive/cast (ptr u8) (index (o/string-data from) start))
+                       (* 4 count)))))
+
+;;; Copy from an off-heap buffer that stays valid across allocation.
+(defn string-from-buffer! [(ctx (ptr h/Ctx)) (codes (ptr u32)) (count i64)] (-> u64)
+  (let [s (h/raw-object! ctx o/KIND-STRING count 0)]
+    (when (> count 0)
+      (h/copy-bytes! (primitive/cast (ptr u8) (o/string-data s))
+                     (primitive/cast (ptr u8) codes) (* 4 count)))
+    s))
 
 (defn string-of-codes! [(ctx (ptr h/Ctx)) (immortal bool) (codes (slice u32))] (-> u64)
   (let [s (object! ctx immortal o/KIND-STRING (len codes))]
@@ -82,7 +104,7 @@
 
 ;;; The string's text as UTF-8, in memory the caller owns.
 (defn utf8-of [(s u64)] (-> (slice u8))
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+  (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
     (for i (range 0 (o/string-length s)) (encode! (mut sb) (cast i64 (o/string-ref s i))))
     (finish! (mut sb))))
 
@@ -100,12 +122,26 @@
     (None []
       (let [name (string-from-utf8! ctx true text)
             sym (h/immortal-object! ctx o/KIND-SYMBOL 0 o/FLAG-IMMUTABLE)
-            (mut key) (str/StrBuf::new (malloc-allocator))]
+            (mut key) (str/StringBuilder::new (malloc-allocator))]
         (o/set-symbol-name! sym name)
         (o/set-symbol-hash! sym (hash-text text))
         (push-str! (mut key) text)
         (set! (mut (.symbols ctx)) (finish! (mut key)) sym)
         sym))))
+
+(defn intern-string! [(ctx (ptr h/Ctx)) (s u64)] (-> u64)
+  (let [n (o/string-length s)
+        src (o/string-data s)
+        (mut ascii) true]
+    (clear! (mut (.sym-buf ctx)))
+    (for i (range 0 n)
+      (let [cp (load (index src i))]
+        (if (< cp 128)
+            (push! (mut (.sym-buf ctx)) (cast u8 cp))
+            (do (set! ascii false) (break)))))
+    (if ascii
+        (intern! ctx (slice (.sym-buf ctx)))
+        (intern! ctx (utf8-of s)))))
 
 (defn symbol-text [(sym u64)] (-> (slice u8)) (utf8-of (o/symbol-name sym)))
 

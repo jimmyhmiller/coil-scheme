@@ -11,9 +11,16 @@ prim "eq?" (a b)
   case => bool(eq(a, b))
 prim "eqv?" (a b) slow rt-eqv
   case eq(a, b) => TRUE
-  case bor(fixnum?(a), fixnum?(b)) => FALSE
+  case bor(ne(band(a, OBJECT-MASK), OBJECT-TAG), ne(band(b, OBJECT-MASK), OBJECT-TAG)) => FALSE
+  case non-number-object?(a) => FALSE
 prim "equal?" (a b) slow rt-equal
   case eq(a, b) => TRUE
+  case bor(fixnum?(a), fixnum?(b)) => FALSE
+  case bor(eq(a, FALSE), eq(b, FALSE)) => FALSE
+  case bor(eq(a, NULL), eq(b, NULL)) => FALSE
+  case pair?(a) pair?(b) eq(ld(a, CAR), ld(b, CAR)) eq(ld(a, CDR), ld(b, CDR)) => TRUE
+  case pair?(a) pair?(b) fixnum?(ld(a, CAR)) fixnum?(ld(b, CAR)) ne(ld(a, CAR), ld(b, CAR)) => FALSE
+  case pair?(a) pair?(b) fixnum?(ld(a, CDR)) fixnum?(ld(b, CDR)) ne(ld(a, CDR), ld(b, CDR)) => FALSE
 prim "not" (x)
   case => bool(eq(x, FALSE))
 prim "null?" (x)
@@ -39,9 +46,15 @@ prim "bytevector?" (x)
 prim "procedure?" (x)
   case object?(x) => bool(kind-is(x, KIND-CLOSURE))
   case => FALSE
+# arith.coil's number?, every case of it: no object of another kind is one.
 prim "number?" (x) slow rt-number?
   case fixnum?(x) => TRUE
   case ne(band(x, OBJECT-MASK), OBJECT-TAG) => FALSE
+  case kind-is(x, KIND-FLONUM) => TRUE
+  case kind-is(x, KIND-BIGNUM) => TRUE
+  case kind-is(x, KIND-RATNUM) => TRUE
+  case kind-is(x, KIND-COMPNUM) => TRUE
+  case => FALSE
 prim "eof-object?" (x)
   case => bool(eq(x, EOF))
 prim "eof-object" ()
@@ -51,42 +64,73 @@ prim "eof-object" ()
 
 prim "cons" (a b) slow rt-cons
   case => alloc-pair(a, b)
-prim "car" (x) slow rt-car
+prim "car" (x) error rt-car
   case pair?(x) => ld(x, CAR)
-prim "cdr" (x) slow rt-cdr
+prim "cdr" (x) error rt-cdr
   case pair?(x) => ld(x, CDR)
 prim "set-car!" (p v) slow rt-set-car!
-  case pair?(p) in-heap?(p) => do(st!(p, CAR, v), UNSPECIFIED)
+  case pair?(p) in-nursery?(p) => do(st!(p, CAR, v), UNSPECIFIED)
+  case pair?(p) in-old?(p) => do(st-wb-old!(p, p, CAR, v), UNSPECIFIED)
 prim "set-cdr!" (p v) slow rt-set-cdr!
-  case pair?(p) in-heap?(p) => do(st!(p, CDR, v), UNSPECIFIED)
-prim "caar" (x) slow rt-caar
+  case pair?(p) in-nursery?(p) => do(st!(p, CDR, v), UNSPECIFIED)
+  case pair?(p) in-old?(p) => do(st-wb-old!(p, p, CDR, v), UNSPECIFIED)
+prim "caar" (x) error rt-caar
   case pair?(x) pair?(ld(x, CAR)) => ld(ld(x, CAR), CAR)
-prim "cadr" (x) slow rt-cadr
+prim "cadr" (x) error rt-cadr
   case pair?(x) pair?(ld(x, CDR)) => ld(ld(x, CDR), CAR)
-prim "cdar" (x) slow rt-cdar
+prim "cdar" (x) error rt-cdar
   case pair?(x) pair?(ld(x, CAR)) => ld(ld(x, CAR), CDR)
-prim "cddr" (x) slow rt-cddr
+prim "cddr" (x) error rt-cddr
   case pair?(x) pair?(ld(x, CDR)) => ld(ld(x, CDR), CDR)
+prim "caddr" (x) error rt-caddr
+  case pair?(x) pair?(ld(x, CDR)) pair?(ld(ld(x, CDR), CDR)) => ld(ld(ld(x, CDR), CDR), CAR)
+prim "cdddr" (x) error rt-cdddr
+  case pair?(x) pair?(ld(x, CDR)) pair?(ld(ld(x, CDR), CDR)) => ld(ld(ld(x, CDR), CDR), CDR)
+prim "length" (l)
+  case => length-fast(l)
+prim "%memq" (x l) slow rt-memq
+  case => memq-fast(x, l)
+prim "%assq" (x l) try rt-assq-try slow rt-assq
+  case eq(l, NULL) => FALSE
+  case pair?(l) pair?(ld(l, CAR)) eq(ld(ld(l, CAR), CAR), x) => ld(l, CAR)
 
 # ---- numbers ----
 
 prim "%add" (a b) slow rt-add
   case both-fixnums?(a, b) => addo(a, b)
+  case flonums!(a, b) => f-add(a, b)
+  cold case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => f-add-if(a, b)
+  cold case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => f-add-fi(a, b)
+  cold case compnums!(a, b) => c-add(a, b)
 prim "%sub" (a b) slow rt-sub
   case both-fixnums?(a, b) => subo(a, b)
+  case flonums!(a, b) => f-sub(a, b)
+  cold case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => f-sub-if(a, b)
+  cold case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => f-sub-fi(a, b)
+  cold case compnums!(a, b) => c-sub(a, b)
 prim "%mul" (a b) slow rt-mul
   case both-fixnums?(a, b) => mulo(sar(a, 1), b)
+  case flonums!(a, b) => f-mul(a, b)
+  cold case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => f-mul-if(a, b)
+  cold case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => f-mul-fi(a, b)
+  cold case compnums!(a, b) => c-mul(a, b)
 prim "%lt" (a b) slow rt-lt
   case both-fixnums?(a, b) => bool(lt(a, b))
+  case flonums!(a, b) => bool(f-lt(a, b))
 prim "%le" (a b) slow rt-le
   case both-fixnums?(a, b) => bool(le(a, b))
+  case flonums!(a, b) => bool(f-le(a, b))
 prim "%gt" (a b) slow rt-gt
   case both-fixnums?(a, b) => bool(gt(a, b))
+  case flonums!(a, b) => bool(f-gt(a, b))
 prim "%ge" (a b) slow rt-ge
   case both-fixnums?(a, b) => bool(ge(a, b))
+  case flonums!(a, b) => bool(f-ge(a, b))
 prim "%eq" (a b) slow rt-num-eq
   case both-fixnums?(a, b) => bool(eq(a, b))
+  case flonums!(a, b) => bool(f-eq(a, b))
 prim "quotient" (a b) slow rt-quotient
+  case both-fixnums?(a, b) eq(b, 4) ge(a, 0) => shl(sar(a, 2), 1)
   case both-fixnums?(a, b) ne(b, 0) ne(sdiv(a, b), 4611686018427387904) => shl(sdiv(a, b), 1)
 prim "remainder" (a b) slow rt-remainder
   case both-fixnums?(a, b) ne(b, 0) => srem(a, b)
@@ -94,10 +138,17 @@ prim "modulo" (a b) slow rt-modulo
   case both-fixnums?(a, b) ne(b, 0) => select(band(ne(srem(a, b), 0), lt(bxor(srem(a, b), b), 0)), add(srem(a, b), b), srem(a, b))
 prim "zero?" (x) slow rt-zero?
   case fixnum?(x) => bool(eq(x, 0))
+  case object?(x) kind-is(x, KIND-FLONUM) => bool(f-eq-zero(x))
 prim "positive?" (x) slow rt-positive?
   case fixnum?(x) => bool(gt(x, 0))
+  case object?(x) kind-is(x, KIND-FLONUM) => bool(f-gt-zero(x))
 prim "negative?" (x) slow rt-negative?
   case fixnum?(x) => bool(lt(x, 0))
+  case object?(x) kind-is(x, KIND-FLONUM) => bool(f-lt-zero(x))
+prim "abs" (x) slow rt-abs
+  case fixnum?(x) ge(x, 0) => x
+  case fixnum?(x) => subo(0, x)
+  case object?(x) kind-is(x, KIND-FLONUM) => f-abs(x)
 prim "odd?" (x) slow rt-odd?
   case fixnum?(x) => bool(ne(band(x, 2), 0))
 prim "even?" (x) slow rt-even?
@@ -113,21 +164,76 @@ prim "%char-eq" (a b) slow rt-char-eq
   case char?(a) char?(b) => bool(eq(a, b))
 prim "%char-lt" (a b) slow rt-char-lt
   case char?(a) char?(b) => bool(lt(a, b))
+prim "%char-le" (a b) slow rt-char-le
+  case char?(a) char?(b) => bool(le(a, b))
+prim "%char-gt" (a b) slow rt-char-gt
+  case char?(a) char?(b) => bool(gt(a, b))
+prim "%char-ge" (a b) slow rt-char-ge
+  case char?(a) char?(b) => bool(ge(a, b))
+
+# ---- weak pairs and ephemerons ----
+# Chez's weak-cons, ephemeron-cons, weak-pair?, ephemeron-pair? and
+# bwp-object?. Neither kind is a pair here: weak-car, weak-cdr, set-weak-car!
+# and set-weak-cdr! read and write either. The collector may make a key
+# #!bwp at any allocation (heap.coil). A young object is on the collector's
+# young list already, so a store into one needs nothing more.
+
+prim "weak-cons" (k v) slow rt-weak-cons
+prim "ephemeron-cons" (k v) slow rt-ephemeron-cons
+prim "weak-pair?" (x)
+  case object?(x) => bool(kind-is(x, KIND-WEAK-PAIR))
+  case => FALSE
+prim "ephemeron-pair?" (x)
+  case object?(x) => bool(kind-is(x, KIND-EPHEMERON))
+  case => FALSE
+prim "bwp-object?" (x)
+  case => bool(eq(x, BWP))
+prim "weak-car" (x) error rt-weak-car
+  case object?(x) kind-is(x, KIND-WEAK-PAIR) => ld(x, WEAK-PAIR-KEY)
+  case object?(x) kind-is(x, KIND-EPHEMERON) => ld(x, EPHEMERON-KEY)
+prim "weak-cdr" (x) error rt-weak-cdr
+  case object?(x) kind-is(x, KIND-WEAK-PAIR) => ld(x, WEAK-PAIR-VALUE)
+  case object?(x) kind-is(x, KIND-EPHEMERON) => ld(x, EPHEMERON-VALUE)
+prim "set-weak-car!" (x v) slow rt-set-weak-car!
+  case object?(x) kind-is(x, KIND-WEAK-PAIR) in-nursery?(x) => do(st!(x, WEAK-PAIR-KEY, v), UNSPECIFIED)
+  case object?(x) kind-is(x, KIND-EPHEMERON) in-nursery?(x) => do(st!(x, EPHEMERON-KEY, v), UNSPECIFIED)
+prim "set-weak-cdr!" (x v) slow rt-set-weak-cdr!
+  case object?(x) kind-is(x, KIND-WEAK-PAIR) in-nursery?(x) => do(st!(x, WEAK-PAIR-VALUE, v), UNSPECIFIED)
+  case object?(x) kind-is(x, KIND-EPHEMERON) in-nursery?(x) => do(st!(x, EPHEMERON-VALUE, v), UNSPECIFIED)
 
 # ---- strings and vectors ----
 
 prim "string-length" (s) slow rt-string-length
   case object?(s) kind-is(s, KIND-STRING) => shl(length(s), 1)
 prim "string-ref" (s i) slow rt-string-ref
-  case object?(s) kind-is(s, KIND-STRING) fixnum?(i) ult(sar(i, 1), length(s)) => bor(shl(ld32(add(s, shl(i, 1)), STRING-DATA), 8), CHAR-BITS)
-prim "vector-length" (v) slow rt-vector-length
+  case object?(s) kind-is(s, KIND-STRING) fixnum?(i) ult(sar(i, 1), length(s)) => bor(shl(ld32(add(untag-obj(s), shl(i, 1)), 8), 8), CHAR-BITS)
+prim "vector-length" (v) error rt-vector-length
   case object?(v) kind-is(v, KIND-VECTOR) => shl(length(v), 1)
-prim "vector-ref" (v i) slow rt-vector-ref
-  case object?(v) kind-is(v, KIND-VECTOR) fixnum?(i) ult(sar(i, 1), length(v)) => ld(add(v, shl(i, 2)), VECTOR-DATA)
-prim "vector-set!" (v i x) slow rt-vector-set!
-  case object?(v) mutable-kind-is(v, KIND-VECTOR) fixnum?(i) ult(sar(i, 1), length(v)) => do(st!(add(v, shl(i, 2)), VECTOR-DATA, x), UNSPECIFIED)
+prim "vector-ref" (v i) error rt-vector-ref
+  case object?(v) kind-is(v, KIND-VECTOR) fixnum?(i) in-bounds?(v, i) => ld(add(untag-obj(v), shl(i, 2)), 8)
+prim "vector-set!" (v i x) error rt-vector-set!
+  case object?(v) mutable-kind-is(v, KIND-VECTOR) fixnum?(i) in-bounds?(v, i) => do(st-wb!(v, add(untag-obj(v), shl(i, 2)), 8, x), UNSPECIFIED)
+# vector-ref and vector-set! with no test at all: v must be a vector, i an
+# index inside it, and for the set a mutable one. What breaks that is not
+# caught. Only for code that has established them, as the Jolt host's adapter
+# does where Chez's is unsafe (sa-uvector-ref, sa-uvector-set!).
+prim "%vector-ref/u" (v i)
+  case => ld(add(untag-obj(v), shl(i, 2)), 8)
+prim "%vector-set!/u" (v i x)
+  case => do(st-wb!(v, add(untag-obj(v), shl(i, 2)), 8, x), UNSPECIFIED)
 prim "make-vector" (n fill) slow rt-make-vector
+  case fixnum?(n) ule(n, 128) => alloc-vector(n, fill)
+# A few elements of a vector, as a persistent collection's node is copied,
+# made here; any other copy, and any error, is rt-vector-copy's.
+prim "%vector-copy" (v start end) slow rt-vector-copy
+  case object?(v) kind-is(v, KIND-VECTOR) both-fixnums?(start, end) ule(start, end) ule(sar(end, 1), length(v)) ule(sub(end, start), 128) => copy-subvector(v, start, end)
+prim "%vector-copy!" (to at from start end) slow rt-vector-copy!
+# Two vectors whose elements together are few: made here, as Chez does it.
+prim "%vector-append2" (a b) slow rt-vector-append2
+  case object?(a) kind-is(a, KIND-VECTOR) object?(b) kind-is(b, KIND-VECTOR) ule(add(length(a), length(b)), 64) => append-vectors(a, b)
 prim "%make-vector" (n) slow rt-make-vector1
+  case fixnum?(n) ule(n, 128) => alloc-vector(n, FALSE)
+prim "%list->vector" (list) slow rt-list-to-vector
 prim "make-string" (n c) slow rt-make-string
 
 # ---- output (until ports) ----
@@ -138,17 +244,70 @@ prim "%newline" () slow rt-newline
 
 # ---- values, records, errors ----
 
+prim "%values2" (a b) slow rt-values2
+  case => alloc-values2(a, b)
+prim "%values?" (x)
+  case object?(x) => bool(kind-is(x, KIND-VALUES))
+  case => FALSE
+prim "%values-length" (v)
+  case object?(v) kind-is(v, KIND-VALUES) => shl(length(v), 1)
+  case => 0
+# Whether v is n values: a values object of length n, as no single value is.
+prim "%values-is?" (v n)
+  case object?(v) kind-is(v, KIND-VALUES) fixnum?(n) => bool(eq(shl(length(v), 1), n))
+  case => FALSE
+prim "%values-ref" (v i)
+  case object?(v) kind-is(v, KIND-VALUES) fixnum?(i) ult(sar(i, 1), length(v)) => ld(add(untag-obj(v), shl(i, 2)), 8)
+  case => UNSPECIFIED
 prim "%values-list" (l) slow rt-values-list
 prim "%values->list" (v) slow rt-values-to-list
 prim "%make-record-type" (name fields) slow rt-make-record-type
+prim "%make-record-subtype" (name fields parent) slow rt-make-record-subtype
 prim "%make-record" (type n) slow rt-make-record
 prim "%record?" (x type)
   case object?(x) kind-is(x, KIND-RECORD) => bool(eq(ld(x, RECORD-TYPE), type))
   case => FALSE
+# Whether x is a record of type `type` or of a type descended from it. (The
+# compiler writes it itself when it knows type's depth: emit-record-is!.)
+prim "%record-is?" (x type)
+  case object?(x) kind-is(x, KIND-RECORD) eq(ld(x, RECORD-TYPE), type) => TRUE
+  case object?(x) kind-is(x, KIND-RECORD) object?(type) kind-is(type, KIND-RECORD-TYPE) ult(sar(ld(type, RECORD-TYPE-DEPTH), 1), length(ld(x, RECORD-TYPE))) eq(ld(add(ld(x, RECORD-TYPE), shl(ld(type, RECORD-TYPE-DEPTH), 2)), RECORD-TYPE-DATA), type) => TRUE
+  case => FALSE
+prim "%record-type" (x)
+  case object?(x) kind-is(x, KIND-RECORD) => ld(x, RECORD-TYPE)
+  case => FALSE
+prim "%record-type-fields" (t)
+  case object?(t) kind-is(t, KIND-RECORD-TYPE) => ld(t, RECORD-TYPE-FIELDS)
+  case => FALSE
 prim "%record-ref" (x type i) slow rt-record-ref
-  case object?(x) kind-is(x, KIND-RECORD) eq(ld(x, RECORD-TYPE), type) => ld(add(x, shl(i, 2)), RECORD-DATA)
+  case object?(x) kind-is(x, KIND-RECORD) eq(ld(x, RECORD-TYPE), type) => ld(add(untag-obj(x), shl(i, 2)), 16)
 prim "%record-set!" (x type i v) slow rt-record-set
-  case object?(x) kind-is(x, KIND-RECORD) eq(ld(x, RECORD-TYPE), type) => do(st!(add(x, shl(i, 2)), RECORD-DATA, v), UNSPECIFIED)
+  case object?(x) kind-is(x, KIND-RECORD) eq(ld(x, RECORD-TYPE), type) => do(st-wb!(x, add(untag-obj(x), shl(i, 2)), 16, v), UNSPECIFIED)
+# %record-ref and %record-set! on a record of `type` or of a type descended from
+# it. When the compiler knows the depth of the type it read from type's
+# variable (rt-depth-known?), a match at that depth settles it whatever the
+# variable holds now; anything else takes the general cases.
+prim "%record-iref" (x type i) slow rt-record-ref
+  case object?(x) kind-is(x, KIND-RECORD) rt-depth-known?(type) eq(ancestor-at-depth(x, type), type) => ld(add(untag-obj(x), shl(i, 2)), 16)
+  case object?(x) kind-is(x, KIND-RECORD) eq(ld(x, RECORD-TYPE), type) => ld(add(untag-obj(x), shl(i, 2)), 16)
+  case object?(x) kind-is(x, KIND-RECORD) object?(type) kind-is(type, KIND-RECORD-TYPE) ult(sar(ld(type, RECORD-TYPE-DEPTH), 1), length(ld(x, RECORD-TYPE))) eq(ld(add(ld(x, RECORD-TYPE), shl(ld(type, RECORD-TYPE-DEPTH), 2)), RECORD-TYPE-DATA), type) => ld(add(untag-obj(x), shl(i, 2)), 16)
+prim "%record-iset!" (x type i v) slow rt-record-set
+  case object?(x) kind-is(x, KIND-RECORD) rt-depth-known?(type) eq(ancestor-at-depth(x, type), type) => do(st-wb!(x, add(untag-obj(x), shl(i, 2)), 16, v), UNSPECIFIED)
+  case object?(x) kind-is(x, KIND-RECORD) eq(ld(x, RECORD-TYPE), type) => do(st-wb!(x, add(untag-obj(x), shl(i, 2)), 16, v), UNSPECIFIED)
+  case object?(x) kind-is(x, KIND-RECORD) object?(type) kind-is(type, KIND-RECORD-TYPE) ult(sar(ld(type, RECORD-TYPE-DEPTH), 1), length(ld(x, RECORD-TYPE))) eq(ld(add(ld(x, RECORD-TYPE), shl(ld(type, RECORD-TYPE-DEPTH), 2)), RECORD-TYPE-DATA), type) => do(st-wb!(x, add(untag-obj(x), shl(i, 2)), 16, v), UNSPECIFIED)
+# Field i of a record whose type is already established (a descriptor it was
+# matched against, say): checks only that x is a record and i is in range.
+prim "%record-slot" (x i) error rt-record-slot
+  case object?(x) kind-is(x, KIND-RECORD) fixnum?(i) in-bounds?(x, i) => ld(add(untag-obj(x), shl(i, 2)), 16)
+prim "%record-slot-set!" (x i v) error rt-record-slot-set
+  case object?(x) kind-is(x, KIND-RECORD) fixnum?(i) in-bounds?(x, i) => do(st-wb!(x, add(untag-obj(x), shl(i, 2)), 16, v), UNSPECIFIED)
+# %record-slot and %record-slot-set! with no test at all: x must be a record
+# with a slot i. What breaks that is not caught. Only for code that has
+# established them, as the Jolt host does where Chez's reads slots unsafely.
+prim "%record-slot/u" (x i)
+  case => ld(add(untag-obj(x), shl(i, 2)), 16)
+prim "%record-slot-set!/u" (x i v)
+  case => do(st-wb!(x, add(untag-obj(x), shl(i, 2)), 16, v), UNSPECIFIED)
 prim "%make-error" (message irritants) slow rt-make-error
 prim "error-object?" (x)
   case object?(x) => bool(kind-is(x, KIND-ERROR-OBJECT))
@@ -164,14 +323,24 @@ prim "%uncaught" (x) slow rt-uncaught
 
 # ---- more of numbers ----
 
+prim "exact-integer?" (x) slow rt-exact-integer?
+  case fixnum?(x) => TRUE
+  case ne(band(x, OBJECT-MASK), OBJECT-TAG) => FALSE
+  case non-number-object?(x) => FALSE
 prim "exact?" (x) slow rt-exact?
   case fixnum?(x) => TRUE
+  case object?(x) kind-is(x, KIND-FLONUM) => FALSE
 prim "inexact?" (x) slow rt-inexact?
   case fixnum?(x) => FALSE
+  case object?(x) kind-is(x, KIND-FLONUM) => TRUE
 prim "integer?" (x) slow rt-integer?
   case fixnum?(x) => TRUE
+  case ne(band(x, OBJECT-MASK), OBJECT-TAG) => FALSE
+  case non-number-object?(x) => FALSE
 prim "rational?" (x) slow rt-rational?
   case fixnum?(x) => TRUE
+  case ne(band(x, OBJECT-MASK), OBJECT-TAG) => FALSE
+  case non-number-object?(x) => FALSE
 prim "nan?" (x) slow rt-nan?
   case fixnum?(x) => FALSE
 prim "infinite?" (x) slow rt-infinite?
@@ -179,6 +348,8 @@ prim "infinite?" (x) slow rt-infinite?
 prim "exact" (x) slow rt-exact
   case fixnum?(x) => x
 prim "inexact" (x) slow rt-inexact
+  case fixnum?(x) => f-from-fixnum(x)
+  case object?(x) kind-is(x, KIND-FLONUM) => x
 prim "floor" (x) slow rt-floor
   case fixnum?(x) => x
 prim "ceiling" (x) slow rt-ceiling
@@ -188,30 +359,48 @@ prim "round" (x) slow rt-round
 prim "truncate" (x) slow rt-truncate
   case fixnum?(x) => x
 prim "%inexact-fn" (which x) slow rt-inexact-fn
+  case eq(which, 16) object?(x) kind-is(x, KIND-FLONUM) f-ge-zero(x) => f-sqrt(x)
 prim "%atan2" (y x) slow rt-atan2
 prim "expt" (b e) slow rt-expt
+  case eq(b, -2) fixnum?(e) => select(ne(band(e, 2), 0), -2, 2)
+  case eq(b, 2) fixnum?(e) => 2
+  case object?(b) kind-is(b, KIND-FLONUM) eq(e, 2) => b
+  case object?(b) kind-is(b, KIND-FLONUM) eq(e, 4) => f-mul(b, b)
 prim "%div" (a b) slow rt-div
+  case flonums!(a, b) => f-div(a, b)
+  case both-fixnums?(a, b) eq(b, 4) eq(band(a, 2), 0) => sar(a, 1)
+  case both-fixnums?(a, b) ne(b, 0) eq(srem(a, b), 0) ne(sdiv(a, b), 4611686018427387904) => shl(sdiv(a, b), 1)
+  case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => f-div-if(a, b)
+  case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => f-div-fi(a, b)
 prim "%number->string" (x radix) slow rt-number-to-string
 prim "%string->number" (s radix) slow rt-string-to-number
 
 # ---- symbols, strings, characters, bytevectors ----
 
-prim "symbol->string" (s) slow rt-symbol-to-string
+prim "symbol->string" (s) error rt-symbol-to-string
+  case object?(s) kind-is(s, KIND-SYMBOL) => ld(s, SYMBOL-NAME)
 prim "string->symbol" (s) slow rt-string-to-symbol
 prim "%substring" (s start end) slow rt-substring
 prim "%string-append-list" (l) slow rt-string-append-list
+prim "%string-append2" (a b) slow rt-string-append2
+prim "%string-append3" (a b c) slow rt-string-append3
 prim "%string-compare" (a b fold) slow rt-string-compare
+  case object?(a) kind-is(a, KIND-STRING) object?(b) kind-is(b, KIND-STRING) eq(fold, FALSE) => string-cmp-fast(a, b)
 prim "%string-case" (s which) slow rt-string-case
 prim "string-set!" (s i c) slow rt-string-set!
+  case object?(s) mutable-kind-is(s, KIND-STRING) fixnum?(i) ult(sar(i, 1), length(s)) char?(c) => do(st32!(add(untag-obj(s), shl(i, 1)), 8, shr(c, 8)), UNSPECIFIED)
 prim "%char-class" (c which) slow rt-char-class
 prim "%char-case" (c which) slow rt-char-case
+  case char?(c) ult(c, 32768) eq(which, 0) => select(ult(sub(c, 24891), 6656), sub(c, 8192), c)
+  case char?(c) ult(c, 32768) => select(ult(sub(c, 16699), 6656), add(c, 8192), c)
 prim "digit-value" (c) slow rt-digit-value
 prim "%make-bytevector" (n fill) slow rt-make-bytevector
 prim "bytevector-length" (b) slow rt-bytevector-length
   case object?(b) kind-is(b, KIND-BYTEVECTOR) => shl(length(b), 1)
 prim "bytevector-u8-ref" (b i) slow rt-bytevector-ref
-  case object?(b) kind-is(b, KIND-BYTEVECTOR) fixnum?(i) ult(sar(i, 1), length(b)) => shl(ld8(add(b, sar(i, 1)), BYTEVECTOR-DATA), 1)
+  case object?(b) kind-is(b, KIND-BYTEVECTOR) fixnum?(i) ult(sar(i, 1), length(b)) => shl(ld8(add(untag-obj(b), sar(i, 1)), 8), 1)
 prim "bytevector-u8-set!" (b i v) slow rt-bytevector-set!
+  case object?(b) mutable-kind-is(b, KIND-BYTEVECTOR) fixnum?(i) ult(sar(i, 1), length(b)) fixnum?(v) ult(v, 512) => do(st8!(add(untag-obj(b), sar(i, 1)), 8, sar(v, 1)), UNSPECIFIED)
 prim "%utf8->string" (b start end) slow rt-utf8-to-string
 prim "%string->utf8" (s start end) slow rt-string-to-utf8
 prim "%exact-integer-sqrt" (n) slow rt-exact-integer-sqrt
@@ -221,11 +410,17 @@ prim "denominator" (x) slow rt-denominator
   case fixnum?(x) => 2
 prim "%real?" (x) slow rt-real?
   case fixnum?(x) => TRUE
+  case object?(x) kind-is(x, KIND-FLONUM) => TRUE
 prim "%make-complex" (re im) slow rt-make-complex
+  case flonums!(re, im) => alloc-compnum(re, im)
 prim "real-part" (z) slow rt-real-part
   case fixnum?(z) => z
+  case object?(z) kind-is(z, KIND-FLONUM) => z
+  case object?(z) kind-is(z, KIND-COMPNUM) => ld(z, COMPNUM-REAL)
 prim "imag-part" (z) slow rt-imag-part
   case fixnum?(z) => 0
+  case object?(z) kind-is(z, KIND-FLONUM) => 0
+  case object?(z) kind-is(z, KIND-COMPNUM) => ld(z, COMPNUM-IMAG)
 
 # ---- ports ----
 
@@ -236,15 +431,17 @@ prim "%open-output-memory" (binary) slow rt-open-output-memory
 prim "%standard-port" (which) slow rt-standard-port
 prim "get-output-string" (port) slow rt-get-output-string
 prim "get-output-bytevector" (port) slow rt-get-output-bytevector
-prim "%read-char" (port peek) slow rt-read-char
+prim "%read-char" (port peek) try try-read-char error rt-read-char
+  case object?(port) kind-is(port, KIND-PORT) => buffered-char(port, peek)
 prim "%read-line" (port) slow rt-read-line
 prim "%read-string" (k port) slow rt-read-string
 prim "%char-ready?" (port) slow rt-char-ready
-prim "%read-u8" (port peek) slow rt-read-u8
+prim "%read-u8" (port peek) try try-read-u8 error rt-read-u8
 prim "%read-bytevector" (k port) slow rt-read-bytevector
-prim "%write-char" (c port) slow rt-write-char
+prim "%write-char" (c port) try try-write-char error rt-write-char
+  case char?(c) object?(port) kind-is(port, KIND-PORT) => buffer-ascii!(c, port)
 prim "%write-string" (s port start end) slow rt-write-string
-prim "%write-u8" (b port) slow rt-write-u8
+prim "%write-u8" (b port) try try-write-u8 error rt-write-u8
 prim "%write-bytevector" (bv port start end) slow rt-write-bytevector
 prim "%put" (x port mode) slow rt-put
 prim "%flush" (port) slow rt-flush
@@ -266,3 +463,64 @@ prim "%compile" (datum env) slow rt-compile
 prim "%environment" (specs) slow rt-environment
 prim "interaction-environment" () slow rt-interaction-environment
 prim "%features" () slow rt-features
+
+# ---- bitwise, flonum bits, and eq-hash ----
+
+prim "%bit-and" (a b) slow rt-bit-and
+  case both-fixnums?(a, b) => band(a, b)
+prim "%bit-ior" (a b) slow rt-bit-ior
+  case both-fixnums?(a, b) => bor(a, b)
+prim "%bit-xor" (a b) slow rt-bit-xor
+  case both-fixnums?(a, b) => bxor(a, b)
+prim "%bit-not" (x) slow rt-bit-not
+  case fixnum?(x) => bxor(x, -2)
+prim "%ash" (a n) slow rt-ash
+  case both-fixnums?(a, n) ge(n, -124) le(n, 0) => band(sar(a, sub(0, sar(n, 1))), -2)
+  case both-fixnums?(a, n) ge(n, 0) le(n, 124) eq(sar(shl(a, sar(n, 1)), sar(n, 1)), a) => shl(a, sar(n, 1))
+# Chez's wraparound fixnum operations: the answer modulo the fixnum range, so
+# always a fixnum. A fixnum is its value shifted left once, so the machine's
+# own wrapping add, subtract, multiply (of one operand untagged) and shift
+# give the tagged answer.
+prim "fx+/wraparound" (a b) error rt-fx-add-wraparound
+  case both-fixnums?(a, b) => add(a, b)
+prim "fx-/wraparound" (a b) error rt-fx-sub-wraparound
+  case both-fixnums?(a, b) => sub(a, b)
+prim "fx*/wraparound" (a b) error rt-fx-mul-wraparound
+  case both-fixnums?(a, b) => mul(sar(a, 1), b)
+prim "fxsll/wraparound" (a n) error rt-fxsll-wraparound
+  case both-fixnums?(a, n) ge(n, 0) lt(n, 126) => shl(a, sar(n, 1))
+# Chez's fixnum shifts: fixnum operands, a count from 0 to the fixnum width
+# (63) and, for fxsll, a fixnum answer; any other case is an error. fxsrl
+# shifts the fixnum's 63 bits in zeros.
+prim "fxsll" (a n) error rt-fxsll
+  case both-fixnums?(a, n) ge(n, 0) le(n, 126) eq(sar(shl(a, sar(n, 1)), sar(n, 1)), a) => shl(a, sar(n, 1))
+prim "fxsra" (a n) error rt-fxsra
+  case both-fixnums?(a, n) ge(n, 0) le(n, 126) => band(sar(a, sar(n, 1)), -2)
+prim "fxsrl" (a n) error rt-fxsrl
+  case both-fixnums?(a, n) ge(n, 0) le(n, 126) => band(shr(a, sar(n, 1)), -2)
+prim "%bit-count" (x) slow rt-bit-count
+  case fixnum?(x) ge(x, 0) => shl(popcnt(x), 1)
+prim "fixnum?" (x)
+  case => bool(fixnum?(x))
+prim "flonum?" (x)
+  case object?(x) => bool(kind-is(x, KIND-FLONUM))
+  case => FALSE
+# x if it is a flonum, else an error: the compiler takes the answer as a flonum.
+prim "%flonum-check" (x) error rt-flonum-check
+  case object?(x) kind-is(x, KIND-FLONUM) => x
+# x if it is a fixnum, else an error: the compiler takes the answer, and x
+# after it, as a fixnum.
+prim "%fixnum-check" (x) error rt-fixnum-check
+  case fixnum?(x) => x
+prim "%flonum->bits" (x) slow rt-flonum-to-bits
+prim "%bits->flonum" (x) slow rt-bits-to-flonum
+prim "%flonum->f32-bits" (x) slow rt-flonum-to-f32-bits
+prim "%f32-bits->flonum" (x) slow rt-f32-bits-to-flonum
+# A major collection now: everything live copied, every weak key settled.
+prim "%collect" () slow rt-collect
+prim "%gc-count" () slow rt-gc-count
+  case => gc-count()
+# rt-eq-hash, open-coded: a symbol's own hash, else a mix of the word.
+prim "%eq-hash" (x) slow rt-eq-hash
+  case object?(x) kind-is(x, KIND-SYMBOL) => shl(band(ld(x, SYMBOL-HASH), 536870911), 1)
+  case => shl(band(mul(bxor(shr(x, 3), shr(x, 17)), 2654435761), 536870911), 1)

@@ -1,0 +1,474 @@
+;;; An unboxed entry for pure recursive numeric procedures. Its caller
+;;; checks the argument tags and the recursive binding once. The entry cannot
+;;; invoke Scheme or collect, so the binding remains valid throughout the
+;;; call tree. Overflow or insufficient stack space returns a retry token,
+;;; and the caller can start over in the ordinary entry without duplicating effects.
+(module scheme.numeric-entry)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "scheme.ast" :as a)
+(import "scheme.emit" :as e)
+(import "scheme.objects" :as o)
+(import "scheme.prims" :as prims)
+
+(const RETRY o/FALSE)
+(const DEPTH 512)
+(const FLOAT-RETRY 0x7ff8000000000000)
+
+(defstruct Candidate
+  [(w (ptr a/World))
+   (cl a/Clause)
+   (lam i64)
+   (floating bool)
+   (recursive bool)
+   (name u64)
+   (cell u64)
+   (non-tail bool)
+   (locals (ArrayList i64))])
+
+(defn comparison [(name (slice u8)) (floating bool)] (-> i64)
+  (cond (= name "%lt") (if floating cir/F-OLT cir/P-SLT)
+        (= name "%le") (if floating cir/F-OLE cir/P-SLE)
+        (= name "%gt") (if floating cir/F-OGT cir/P-SGT)
+        (= name "%ge") (if floating cir/F-OGE cir/P-SGE)
+        (= name "%eq") (if floating cir/F-OEQ cir/P-EQ)
+        :else -1))
+
+(defn arithmetic [(name (slice u8)) (floating bool)] (-> i64)
+  (cond (= name "%add") (if floating cop/OP-FADD cop/OP-ADD)
+        (= name "%sub") (if floating cop/OP-FSUB cop/OP-SUB)
+        (and floating (= name "%mul")) cop/OP-FMUL
+        (and floating (= name "%div")) cop/OP-FDIV
+        :else -1))
+
+(defn local-bound? [(s (ptr Candidate)) (v i64)] (-> bool)
+  (or (>= (param-index s v) 0)
+      (block :found
+        (for lv (.locals s) (when (= lv v) (return-from :found true)))
+        false)))
+
+(defn pure-value-node? [(s (ptr Candidate)) (i i64)] (-> bool)
+  (let [n (a/node (.w s) i)]
+    (or (and (= (.kind n) a/N-LOCAL) (local-bound? s (.a n)))
+        (and (= (.kind n) a/N-CONST)
+             (if (.floating s) (o/flonum? (.value n)) (o/fixnum? (.value n)))))))
+
+;;; Compile-time truth of a pure type-predicate guard inside a numeric entry
+;;; where every bound value has the entry's numeric representation:
+;;; 1 = definitely true, 0 = definitely false, -1 = unknown.
+(defn const-truth [(s (ptr Candidate)) (i i64)] (-> i64)
+  (let [w (.w s) n (a/node w i) k (.kind n)]
+    (cond
+      (= k a/N-CONST) (if (= (.value n) o/FALSE) 0 1)
+      (and (= k a/N-PRIM) (= (.count n) 1))
+        (let [name (prims/name (.a n)) arg (a/kid w n 0)]
+          (cond
+            (= name "not")
+              (let [t (const-truth s arg)] (if (< t 0) -1 (- 1 t)))
+            (= name "fixnum?")
+              (if (pure-value-node? s arg) (if (.floating s) 0 1) -1)
+            (= name "flonum?")
+              (if (pure-value-node? s arg) (if (.floating s) 1 0) -1)
+            (= name "number?")
+              (if (pure-value-node? s arg) 1 -1)
+            :else -1))
+      (= k a/N-IF)
+        (let [ct (const-truth s (.a n))]
+          (cond (= ct 1) (const-truth s (.b n))
+                (= ct 0) (const-truth s (.c n))
+                :else -1))
+      (and (= k a/N-LET) (= (.count n) 2))
+        (let [t (a/kid w n 0) b (a/node w (.b n))]
+          (if (and (= (.kind b) a/N-IF)
+                   (= (.kind (a/node w (.a b))) a/N-LOCAL) (= (.a (a/node w (.a b))) t)
+                   (= (.kind (a/node w (.b b))) a/N-LOCAL) (= (.a (a/node w (.b b))) t))
+              (let [c1 (const-truth s (a/kid w n 1))]
+                (cond (= c1 1) 1
+                      (= c1 0) (const-truth s (.c b))
+                      :else -1))
+              -1))
+      :else -1)))
+
+(defn test-eligible? [(s (ptr Candidate)) (i i64)] (-> bool)
+  (let [w (.w s) n (a/node w i) k (.kind n)]
+    (cond
+      (= k a/N-LET)
+        (let [count (/ (.count n) 2)
+              mark (len (.locals s))
+              ok (block :ok
+                   (for j (range 0 count)
+                     (let [v (a/kid w n (* j 2))
+                           init (a/kid w n (+ (* j 2) 1))]
+                       (when (or (.mutated (a/var w v)) (not (eligible? s init false)))
+                         (return-from :ok false))
+                       (push! (mut (.locals s)) v)))
+                   (test-eligible? s (.b n)))]
+          (while (> (len (.locals s)) mark) (pop! (mut (.locals s))))
+          ok)
+      (= k a/N-IF)
+        (let [ct (const-truth s (.a n))]
+          (cond (= ct 1) (test-eligible? s (.b n))
+                (= ct 0) (test-eligible? s (.c n))
+                :else false))
+      (= k a/N-PRIM)
+        (let [name (prims/name (.a n))]
+          (cond
+            (and (= name "not") (= (.count n) 1))
+              (test-eligible? s (a/kid w n 0))
+            (and (not (.floating s)) (= (.count n) 1) (or (= name "odd?") (= name "even?")))
+              (eligible? s (a/kid w n 0) false)
+            :else
+              (and (= (.count n) 2) (>= (comparison name (.floating s)) 0)
+                   (eligible? s (a/kid w n 0) false)
+                   (eligible? s (a/kid w n 1) false))))
+      :else false)))
+
+(defn recursive-operator? [(s (ptr Candidate)) (op a/Node)] (-> bool)
+  (cond
+    (= (.kind op) a/N-LOCAL)
+      (let [v (a/var (.w s) (.a op))]
+        (and (not (.mutated v)) (= (.known v) (.lam s))))
+    (= (.kind op) a/N-GLOBAL)
+      (and (o/symbol? (.name s)) (= (o/cell-name (.value op)) (.name s))
+           (or (= (.cell s) 0) (= (.cell s) (.value op))))
+    :else false))
+
+(defn param-index [(s (ptr Candidate)) (v i64)] (-> i64)
+  (block :find
+    (for j (range 0 (.count (.cl s)))
+      (when (= v (get (.kids (.w s)) (+ (.first (.cl s)) j))) (return-from :find j)))
+    -1))
+
+;;; Every value in the specialized body has the same numeric representation. Comparisons are accepted
+;;; in test position, and calls must all refer to the same recursive binding.
+(defn eligible? [(s (ptr Candidate)) (i i64) (tail bool)] (-> bool)
+  (let [w (.w s) n (a/node w i)]
+    (cond
+      (= (.kind n) a/N-CONST)
+        (if (.floating s)
+            (o/flonum? (.value n))
+            (or (o/fixnum? (.value n)) (and tail (= (.value n) o/UNSPECIFIED))))
+      (= (.kind n) a/N-LOCAL) (local-bound? s (.a n))
+      (= (.kind n) a/N-LET)
+        (let [count (/ (.count n) 2)
+              mark (len (.locals s))
+              ok (block :ok
+                   (for j (range 0 count)
+                     (let [v (a/kid w n (* j 2))
+                           init (a/kid w n (+ (* j 2) 1))]
+                       (when (or (.mutated (a/var w v)) (not (eligible? s init false)))
+                         (return-from :ok false))
+                       (push! (mut (.locals s)) v)))
+                   (eligible? s (.b n) tail))]
+          (while (> (len (.locals s)) mark) (pop! (mut (.locals s))))
+          ok)
+      (= (.kind n) a/N-IF)
+        (let [ct (const-truth s (.a n))]
+          (cond (= ct 1) (eligible? s (.b n) tail)
+                (= ct 0) (eligible? s (.c n) tail)
+                :else (and (test-eligible? s (.a n)) (eligible? s (.b n) tail) (eligible? s (.c n) tail))))
+      (= (.kind n) a/N-PRIM)
+        (let [name (prims/name (.a n))]
+          (if (and (.floating s) (= name "inexact") (= (.count n) 1))
+              (eligible? s (a/kid w n 0) false)
+              (and (= (.count n) 2)
+                   (or (>= (arithmetic name (.floating s)) 0)
+                       (and (not (.floating s)) (= name "%mul"))
+                       (and (not (.floating s)) (or (= name "quotient") (= name "%div"))
+                            (let [k1 (a/node w (a/kid w n 1))]
+                              (and (= (.kind k1) a/N-CONST) (= (.value k1) (o/fixnum 2))))))
+                   (eligible? s (a/kid w n 0) false) (eligible? s (a/kid w n 1) false))))
+      (= (.kind n) a/N-CALL)
+        (let [op (a/node w (.a n))]
+          (block :call
+            (unless (and (= (.count n) (.count (.cl s)))
+                         (recursive-operator? s op))
+              (return-from :call false))
+            (when (= (.kind op) a/N-GLOBAL) (set! (.cell s) (.value op)))
+            (set! (.recursive s) true)
+            (unless tail (set! (.non-tail s) true))
+            (for j (range 0 (.count n))
+              (unless (eligible? s (a/kid w n j) false) (return-from :call false)))
+            true))
+      :else false)))
+
+(defstruct Entry
+  [(candidate (ptr Candidate)) (g (ptr e/Gen)) (symbol u32)
+   (depth u32) (ty i64) (params (slice u32))
+   (let-vars (ArrayList i64)) (let-vals (ArrayList u32))])
+
+(defn lookup-local [(s (ptr Entry)) (v i64)] (-> u32)
+  (let [(mut i) (- (len (.let-vars s)) 1)]
+    (block :found
+      (while (>= i 0)
+        (when (= (get (.let-vars s) i) v) (return-from :found (get (.let-vals s) i)))
+        (set! i (- i 1)))
+      (get (.params s) (param-index (.candidate s) v)))))
+
+(defn retry-if! [(s (ptr Entry)) (condition u32)] (-> void)
+  (let [g (.g s) bad (e/block! g) ok (e/block! g)]
+    (cir/mark-cold! (.fp g) bad)
+    (e/branch! g condition bad ok)
+    (e/at! g bad)
+    (cir/ret1! (.fp g) (if (= (.ty s) cop/T-F64)
+                           (cir/const! (.fp g) cop/T-F64 FLOAT-RETRY 0)
+                           (e/ku g RETRY)))
+    (e/at! g ok)))
+
+(defn recur [(s (ptr Entry)) (n a/Node) (tail bool)] (-> u32)
+  (let [g (.g s) w (.w (.candidate s))
+        (mut args) (ArrayList::new [u32] (malloc-allocator))]
+    (unless tail (retry-if! s (e/eq g (.depth s) (e/k g 0))))
+    (push! (mut args) (if tail (.depth s) (e/sub g (.depth s) (e/k g 1))))
+    (for j (range 0 (.count n)) (push! (mut args) (value s (a/kid w n j) false)))
+    (let [r (e/typed-call! g (.symbol s) (cir/none) (slice args) tail (.ty s))]
+      (free! (mut args))
+      (unless tail
+        (retry-if! s (if (= (.ty s) cop/T-F64)
+                         (e/float-cmp g cir/F-UNO r r)
+                         (e/eq g r (e/ku g RETRY)))))
+      r)))
+
+(defn test! [(s (ptr Entry)) (i i64) (yes u32) (no u32)] (-> void)
+  (let [g (.g s) c (.candidate s) w (.w c) test (a/node w i) k (.kind test)]
+    (cond
+      (= k a/N-LET)
+        (let [count (/ (.count test) 2)
+              mark (len (.let-vars s))
+              lmark (len (.locals c))]
+          (for j (range 0 count)
+            (let [v (a/kid w test (* j 2))
+                  val (value s (a/kid w test (+ (* j 2) 1)) false)]
+              (push! (mut (.let-vars s)) v)
+              (push! (mut (.let-vals s)) val)
+              (push! (mut (.locals c)) v)))
+          (test! s (.b test) yes no)
+          (while (> (len (.let-vars s)) mark) (pop! (mut (.let-vars s))) (pop! (mut (.let-vals s))))
+          (while (> (len (.locals c)) lmark) (pop! (mut (.locals c)))))
+      (= k a/N-IF)
+        (let [ct (const-truth c (.a test))]
+          (if (= ct 1) (test! s (.b test) yes no) (test! s (.c test) yes no)))
+      :else
+        (let [name (prims/name (.a test))]
+          (cond
+            (= name "not") (test! s (a/kid w test 0) no yes)
+            (= name "odd?")
+              (let [x (value s (a/kid w test 0) false)]
+                (e/branch! g (e/ne g (e/band g x (e/k g 2)) (e/k g 0)) yes no))
+            (= name "even?")
+              (let [x (value s (a/kid w test 0) false)]
+                (e/branch! g (e/eq g (e/band g x (e/k g 2)) (e/k g 0)) yes no))
+            :else
+              (let [x (value s (a/kid w test 0) false)
+                    y (value s (a/kid w test 1) false)
+                    floating (= (.ty s) cop/T-F64)
+                    pred (comparison name floating)]
+                (e/branch! g (if floating (e/float-cmp g pred x y) (e/cmp g pred x y)) yes no)))))))
+
+(defn value [(s (ptr Entry)) (i i64) (tail bool)] (-> u32)
+  (let [g (.g s) c (.candidate s) w (.w c) n (a/node w i)]
+    (cond
+      (= (.kind n) a/N-CONST)
+        (if (= (.ty s) cop/T-F64)
+            (cir/const! (.fp g) cop/T-F64 (o/flonum-bits (.value n)) 0)
+            (if (= (.value n) o/UNSPECIFIED)
+                (do (cir/ret1! (.fp g) (e/ku g RETRY)) (e/ku g RETRY))
+                (e/ku g (.value n))))
+      (= (.kind n) a/N-LOCAL) (lookup-local s (.a n))
+      (= (.kind n) a/N-LET)
+        (let [count (/ (.count n) 2)
+              mark (len (.let-vars s))
+              lmark (len (.locals c))]
+          (for j (range 0 count)
+            (let [v (a/kid w n (* j 2))
+                  val (value s (a/kid w n (+ (* j 2) 1)) false)]
+              (push! (mut (.let-vars s)) v)
+              (push! (mut (.let-vals s)) val)
+              (push! (mut (.locals c)) v)))
+          (let [r (value s (.b n) tail)]
+            (while (> (len (.let-vars s)) mark) (pop! (mut (.let-vars s))) (pop! (mut (.let-vals s))))
+            (while (> (len (.locals c)) lmark) (pop! (mut (.locals c))))
+            r))
+      (= (.kind n) a/N-CALL) (recur s n tail)
+      (= (.kind n) a/N-PRIM)
+        (let [nm (prims/name (.a n))
+              floating (= (.ty s) cop/T-F64)]
+          (if (and floating (= nm "inexact") (= (.count n) 1))
+              (value s (a/kid w n 0) false)
+              (let [x (value s (a/kid w n 0) false)
+                    y (value s (a/kid w n 1) false)]
+                (cond
+                  floating
+                    (e/float-bin g (arithmetic nm true) x y)
+                  (= nm "%mul")
+                    (let [half (e/sar g x (e/k g 1))]
+                      (retry-if! s (cir/op2! (.fp g) cop/OP-MULO cop/T-I64 half y 64 1))
+                      (e/mul g half y))
+                  (= nm "quotient")
+                    (do (retry-if! s (e/lt g x (e/k g 0)))
+                        (e/band g (e/sar g x (e/k g 1)) (e/k g -2)))
+                  (= nm "%div")
+                    (do (retry-if! s (e/ne g (e/band g x (e/k g 2)) (e/k g 0)))
+                        (e/sar g x (e/k g 1)))
+                  :else
+                    (let [op (arithmetic nm false)]
+                      (retry-if! s (cir/op2! (.fp g) (if (= op cop/OP-ADD) cop/OP-ADDO cop/OP-SUBO) cop/T-I64 x y 64 1))
+                      (e/op2 g op x y))))))
+      :else
+        (let [ct (const-truth c (.a n))]
+          (cond
+            (= ct 1) (value s (.b n) tail)
+            (= ct 0) (value s (.c n) tail)
+            :else
+              (let [yes (e/block! g) no (e/block! g)]
+                (test! s (.a n) yes no)
+                (if tail
+                    (do (e/at! g yes) (return! s (.b n))
+                        (e/at! g no) (return! s (.c n))
+                        0)
+                    (let [result (cir/new-var! (.fp g) (.ty s)) join (e/block! g)]
+                      (e/at! g yes)
+                      (e/def! g result (value s (.b n) false))
+                      (e/br! g join)
+                      (e/at! g no)
+                      (e/def! g result (value s (.c n) false))
+                      (e/br! g join)
+                      (e/at! g join)
+                      (e/use g result)))))))))
+
+(defn return! [(s (ptr Entry)) (i i64)] (-> void)
+  (let [g (.g s) r (value s i true)]
+    (unless (e/terminated? g) (cir/ret1! (.fp g) r) (do))))
+
+;;; The explicit stack handles tail calls whose last argument is itself a
+;;; call. Each pending call stores just the arguments evaluated before it.
+(defn pending-tail? [(s (ptr Candidate)) (n a/Node)] (-> bool)
+  (and (= (.kind n) a/N-CALL)
+       (= (.kind (a/node (.w s) (a/kid (.w s) n (- (.count n) 1)))) a/N-CALL)))
+
+(defn call-free? [(w (ptr a/World)) (i i64)] (-> bool)
+  (let [n (a/node w i)]
+    (cond (= (.kind n) a/N-CALL) false
+          (= (.kind n) a/N-LET) false
+          (= (.kind n) a/N-IF)
+            (and (call-free? w (.a n)) (call-free? w (.b n)) (call-free? w (.c n)))
+          (= (.kind n) a/N-PRIM)
+            (block :args
+              (for j (range 0 (.count n))
+                (unless (call-free? w (a/kid w n j)) (return-from :args false)))
+              true)
+          :else true)))
+
+(defn pending-tree? [(s (ptr Candidate)) (i i64)] (-> bool)
+  (let [w (.w s) n (a/node w i)]
+    (cond (= (.kind n) a/N-IF)
+            (and (call-free? w (.a n)) (pending-tree? s (.b n)) (pending-tree? s (.c n)))
+          (= (.kind n) a/N-CALL)
+            (let [last (- (.count n) 1)]
+              (and (block :args
+                     (for j (range 0 last)
+                       (unless (call-free? w (a/kid w n j)) (return-from :args false)))
+                     true)
+                   (let [arg (a/kid w n last)]
+                     (if (pending-tail? s n) (pending-tree? s arg) (call-free? w arg)))))
+          :else (call-free? w i))))
+
+(defstruct Loop
+  [(entry (ptr Entry)) (header u32) (base u32) (limit u32) (top u32) (vars (slice u32))])
+
+(defn pending-bytes [(arity i64)] (-> i64)
+  (* 8 (max 1 (- arity 1))))
+
+(defn loop-call! [(l (ptr Loop)) (n a/Node)] (-> void)
+  (let [s (.entry l) g (.g s) c (.candidate s) w (.w c)]
+    (if (pending-tail? c n)
+        (let [top (e/use g (.top l))
+              next (e/add g top (e/k g (pending-bytes (.count n))))
+              last (- (.count n) 1)]
+          (retry-if! s (e/ult g (.limit l) next))
+          (for j (range 0 last)
+            (e/st! g top (* 8 j) (value s (a/kid w n j) false)))
+          (e/def! g (.top l) next)
+          (loop-call! l (a/node w (a/kid w n last))))
+        (do (for j (range 0 (.count n))
+              (e/def! g (get (.vars l) j) (value s (a/kid w n j) false)))
+            (e/br! g (.header l))))))
+
+(defn loop-return! [(l (ptr Loop)) (i i64)] (-> void)
+  (let [s (.entry l) g (.g s) w (.w (.candidate s)) n (a/node w i)]
+    (cond (= (.kind n) a/N-IF)
+            (let [yes (e/block! g) no (e/block! g)]
+              (test! s (.a n) yes no)
+              (e/at! g yes)
+              (loop-return! l (.b n))
+              (e/at! g no)
+              (loop-return! l (.c n)))
+          (= (.kind n) a/N-CALL) (loop-call! l n)
+          :else
+            (let [answer (value s i false) top (e/use g (.top l))
+                  done (e/block! g) resume (e/block! g) count (len (.vars l))]
+              (e/branch! g (e/eq g top (.base l)) done resume)
+              (e/at! g done)
+              (cir/ret1! (.fp g) answer)
+              (e/at! g resume)
+              (let [prev (e/sub g top (e/k g (pending-bytes count)))]
+                (e/def! g (.top l) prev)
+                (for j (range 0 (- count 1))
+                  (e/def! g (get (.vars l) j) (e/ld g prev (* 8 j))))
+                (e/def! g (get (.vars l) (- count 1)) answer)
+                (e/br! g (.header l)))))))
+
+(defn emit-loop! [(s (ptr Candidate)) (fp (ptr cir/Func))] (-> void)
+  (cir/reset! fp "numeric-loop")
+  (cir/set-block! fp (cir/new-block! fp))
+  (let [(mut gen) (e/gen-new (.ctx (.w s)) fp 0)
+        g (primitive/cast (ptr e/Gen) (mut gen))
+        base (cir/arg! fp cop/T-I64 false)
+        limit (cir/arg! fp cop/T-I64 false)
+        top (e/var! g)
+        header (e/block! g)
+        (mut vars) (ArrayList::new [u32] (malloc-allocator))
+        (mut params) (ArrayList::new [u32] (malloc-allocator))]
+    (for _ (range 0 (.count (.cl s)))
+      (push! (mut params) (cir/arg! fp cop/T-I64 false))
+      (push! (mut vars) (e/var! g)))
+    (e/def! g top base)
+    (for j (range 0 (len vars)) (e/def! g (get vars j) (get params j)))
+    (e/br! g header)
+    (e/at! g header)
+    (clear! (mut params))
+    (for v (slice vars) (push! (mut params) (e/use g v)))
+    (let [(mut entry) (Entry :candidate s :g g :symbol (cir/none) :depth 0 :ty cop/T-I64 :params (slice params)
+                             :let-vars (ArrayList::new [i64] (malloc-allocator))
+                             :let-vals (ArrayList::new [u32] (malloc-allocator)))
+          (mut loop-state) (Loop :entry (primitive/cast (ptr Entry) (mut entry))
+                                :header header :base base :limit limit :top top :vars (slice vars))]
+      (loop-return! (primitive/cast (ptr Loop) (mut loop-state)) (.body (.cl s)))
+      (free! (mut (.let-vars entry)))
+      (free! (mut (.let-vals entry))))
+    (cir/finish! fp)
+    (free! (mut params))
+    (free! (mut vars))
+    (e/gen-free! g)))
+
+(defn emit! [(s (ptr Candidate)) (fp (ptr cir/Func)) (symbol u32)] (-> void)
+  (cir/reset! fp "numeric-entry")
+  (cir/set-block! fp (cir/new-block! fp))
+  (let [(mut gen) (e/gen-new (.ctx (.w s)) fp 0)
+        g (primitive/cast (ptr e/Gen) (mut gen))
+        ty (if (.floating s) cop/T-F64 cop/T-I64)
+        depth (cir/arg! fp cop/T-I64 false)
+        (mut params) (ArrayList::new [u32] (malloc-allocator))]
+    (for _ (range 0 (.count (.cl s))) (push! (mut params) (cir/arg! fp ty false)))
+    (let [(mut entry) (Entry :candidate s :g g :symbol symbol :depth depth :ty ty :params (slice params)
+                             :let-vars (ArrayList::new [i64] (malloc-allocator))
+                             :let-vals (ArrayList::new [u32] (malloc-allocator)))]
+      (return! (primitive/cast (ptr Entry) (mut entry)) (.body (.cl s)))
+      (free! (mut (.let-vars entry)))
+      (free! (mut (.let-vals entry))))
+    (cir/finish! fp)
+    (free! (mut params))
+    (e/gen-free! g)))

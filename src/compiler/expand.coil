@@ -8,7 +8,7 @@
 (module scheme.expand)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "scheme.objects" :as o)
@@ -19,7 +19,7 @@
 (import "scheme.ast" :as a)
 (import "scheme.prims" :as prims)
 (import "coil.os" :as os)
-(import "declarative.target" :as target)
+(import "native-backend.target" :as target)
 (import "scheme.syntax-rules" :as sr)
 (import "scheme.read" :as rd)
 (import "coil.fs" :as fs)
@@ -87,6 +87,8 @@
    (include-dirs (ArrayList (slice u8)))
    ; The cells of the base library's procedures in NARY, in its order.
    (nary-cells (ArrayList u64))
+   ; The cells of the base library's procedures in ARITY-PRIMS, in its order.
+   (arity-cells (ArrayList u64))
    ; How a library's body is run as it is defined: (env, datum, globals) -> value.
    (runner (ptr i8))
    (run (fnptr (cc/C) [(ptr i8) u64 i64] u64))
@@ -155,7 +157,7 @@
 
 (defn gensym! [(x (ptr Expander)) (base (slice u8))] (-> u64)
   (set! (.gensyms x) (+ (.gensyms x) 1))
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+  (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
     (str/format! (mut sb) "{}.{}" base (.gensyms x))
     (d/uninterned! (ctx x) (finish! (mut sb)))))
 
@@ -284,16 +286,38 @@
     ; one of the base library's arithmetic procedures is its primitive, folded.
     (let [b (if (identifier? head) (resolve x head f) (a/Binding :kind -1 :a 0 :value 0))
           prim (if (= (.kind b) a/B-PRIM) (.a b) -1)
-          op (if (= (.kind b) a/B-GLOBAL) (nary-op x (.value b)) -1)]
+          op (if (= (.kind b) a/B-GLOBAL) (nary-op x (.value b)) -1)
+          by-arity (if (= (.kind b) a/B-GLOBAL) (arity-prim x (.value b) (- n 1)) -1)]
       (cond (and (>= prim 0) (prims/takes? prim (- n 1))) (a/with-kids! (world x) a/N-PRIM prim 0 (slice args))
+            (>= by-arity 0) (a/with-kids! (world x) a/N-PRIM by-arity 0 (slice args))
             (and (>= op 0) (nary-inline? op (len args))) (nary x op (slice args) f)
             :else (call-node x (expand x head f) (slice args))))))
 
 ;;; The base library's n-ary procedures written as their two-argument primitives:
-;;; name, primitive, kind (0 fold from an identity, 1 a minus, 2 a comparison chain), identity.
-(def NARY [["+" "%add" "0" "0"] ["*" "%mul" "0" "1"] ["-" "%sub" "1" "0"]
+;;; name, primitive, kind (0 fold from an identity, 1 a minus, 2 a comparison chain, 3 a div), identity.
+(def NARY [["+" "%add" "0" "0"] ["*" "%mul" "0" "1"] ["-" "%sub" "1" "0"] ["/" "%div" "3" "1"]
            ["<" "%lt" "2" "0"] ["<=" "%le" "2" "0"] [">" "%gt" "2" "0"] [">=" "%ge" "2" "0"] ["=" "%eq" "2" "0"]
-           ["char=?" "%char-eq" "2" "0"] ["char<?" "%char-lt" "2" "0"]])
+           ["char=?" "%char-eq" "2" "0"] ["char<?" "%char-lt" "2" "0"]
+           ["char<=?" "%char-le" "2" "0"] ["char>?" "%char-gt" "2" "0"] ["char>=?" "%char-ge" "2" "0"]])
+
+;;; The base library's procedures that take optional arguments, each a
+;;; primitive where it is called with so many: name, count, primitive. The
+;;; prelude defines each (in the cell made for it here) as the same case by
+;;; case. A call of one is the primitive, as one of a primitive by its own name
+;;; is, so that what it answers is known: a fresh vector, say, mutable.
+(defstruct ArityPrim [(name (slice u8)) (count i64) (prim (slice u8))])
+(def ARITY-PRIMS [(ArityPrim :name "make-vector" :count 1 :prim "%make-vector")
+                  (ArityPrim :name "make-vector" :count 2 :prim "make-vector")
+                  (ArityPrim :name "make-string" :count 2 :prim "make-string")])
+
+;;; The primitive a call of `cell` with `count` arguments is, or -1.
+(defn arity-prim [(x (ptr Expander)) (cell u64) (count i64)] (-> i64)
+  (block :found
+    (for i (range 0 (len ARITY-PRIMS))
+      (let [row (get ARITY-PRIMS i)]
+        (when (and (= (get (.arity-cells x) i) cell) (= (.count row) count))
+          (return-from :found (prims/lookup (.prim row))))))
+    -1))
 
 (defn nary-op [(x (ptr Expander)) (cell u64)] (-> i64)
   (block :found
@@ -304,7 +328,7 @@
 (defn nary-inline? [(op i64) (count i64)] (-> bool)
   (let [kind (get (get NARY op) 2)]
     (cond (= kind "0") true
-          (= kind "1") (>= count 1)
+          (or (= kind "1") (= kind "3")) (>= count 1)
           :else (>= count 2))))
 
 (defn nary [(x (ptr Expander)) (op i64) (args (slice i64)) (f i64)] (-> i64)
@@ -320,9 +344,9 @@
                 :else (let [(mut acc) (prim-node x prim [(get args 0) (get args 1)])]
                         (for i (range 2 n) (set! acc (prim-node x prim [acc (get args i)])))
                         acc)))
-      (= kind "1")
+      (or (= kind "1") (= kind "3"))
         (if (= n 1)
-            (prim-node x prim [(const-node x (o/fixnum 0)) (get args 0)])
+            (prim-node x prim [(const-node x (o/fixnum (if (= kind "3") 1 0))) (get args 0)])
             (let [(mut acc) (prim-node x prim [(get args 0) (get args 1)])]
               (for i (range 2 n) (set! acc (prim-node x prim [acc (get args i)])))
               acc))
@@ -413,12 +437,14 @@
             n (length-of form form)
             (mut args) (ArrayList::new [i64] (malloc-allocator))]
         (for i (range 2 n) (push! (mut args) (expand x (nth form i) f)))
-        (prim-node x name (slice args)))
+        (if (= name "%record-new")
+            (a/with-kids! (world x) a/N-RECORD 0 0 (slice args))
+            (prim-node x name (slice args))))
     (= sp SP-INCLUDE) (expand x (include-form x form false) f)
     (= sp SP-INCLUDE-CI) (expand x (include-form x form true) f)
     (= sp SP-COND-EXPAND) (expand x (cond-expand x form f) f)
     (= sp SP-SYNTAX-ERROR)
-      (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+      (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
         (wr/write! (mut sb) (if (o/pair? (cdr form)) (cadr form) o/FALSE) wr/MODE-DISPLAY)
         (let [(mut p) (if (o/pair? (cdr form)) (cddr form) o/NULL)]
           (while (o/pair? p) (push! (mut sb) #\space) (wr/write! (mut sb) (strip x (o/car p)) wr/MODE-WRITE) (set! p (o/cdr p))))
@@ -454,7 +480,10 @@
   (let [target (cadr form)]
     (cond
       (identifier? target)
-        (Def :id target :value (if (= (length-of form form) 2) (const-node x o/UNSPECIFIED) (expand x (nth form 2) f)))
+        (let [val (if (= (length-of form form) 2) (const-node x o/UNSPECIFIED) (expand x (nth form 2) f))]
+          (when (= (.kind (a/node (world x) val)) a/N-LAMBDA)
+            (set! (.name (a/lam (world x) (.a (a/node (world x) val)))) (root-name target)))
+          (Def :id target :value val))
       (o/pair? target)
         (let [(mut head) target
               (mut body) (cddr form)]
@@ -629,36 +658,120 @@
     (when (= (len out) 2) (push! (mut out) (list-of x [(base-id x "quote") o/UNSPECIFIED])))
     (list-of x (slice out))))
 
-;;; (let-values (((a b) e) …) body): each e's values as a list in a hidden
-;;; variable, then the formals bound from them all at once.
+;;; formals' shape -- a list, a dotted list or one rest name -- with each name a
+;;; fresh temporary.
+(defn temp-formals [(x (ptr Expander)) (formals u64)] (-> u64)
+  (cond (o/pair? formals) (pair x (gensym! x "v") (temp-formals x (cdr formals)))
+        (= formals o/NULL) o/NULL
+        :else (gensym! x "v")))
+
+;;; (name temp) for each name of formals and its place in temps, before `rest`.
+(defn formal-bindings [(x (ptr Expander)) (formals u64) (temps u64) (rest u64)] (-> u64)
+  (cond (o/pair? formals) (pair x (list-of x [(car formals) (car temps)])
+                                (formal-bindings x (cdr formals) (cdr temps) rest))
+        (= formals o/NULL) rest
+        :else (pair x (list-of x [formals temps]) rest)))
+
+;;; Whether formals are a proper list of names: then the values are taken
+;;; without a procedure (values-binding).
+(defn plain-formals? [(formals u64)] (-> bool)
+  (and (proper-list? formals) (all-identifiers? formals)))
+
+;;; (if <t is as many values as formals has names> yes (%values-mismatch t n)).
+(defn values-check [(x (ptr Expander)) (t u64) (formals u64) (yes u64)] (-> u64)
+  (let [n (d/list-length formals)
+        miss (list-of x [(base-id x "%values-mismatch") t (o/fixnum n)])]
+    (if (= n 1)
+        (list-of x [(base-id x "if") (list-of x [(base-id x "%values?") t]) miss yes])
+        (list-of x [(base-id x "if") (list-of x [(base-id x "%values-is?") t (o/fixnum n)]) yes miss]))))
+
+;;; The bindings (name value) of formals from t's values, before `rest`.
+(defn values-bindings [(x (ptr Expander)) (t u64) (formals u64) (rest u64)] (-> u64)
+  (if (= (d/list-length formals) 1)
+      (pair x (list-of x [(car formals) t]) rest)
+      (let [(mut acc) rest
+            (mut i) (- (d/list-length formals) 1)]
+        (while (>= i 0)
+          (set! acc (pair x (list-of x [(nth formals i) (list-of x [(base-id x "%values-ref") t (o/fixnum i)])]) acc))
+          (set! i (- i 1)))
+        acc)))
+
+;;; (let-values (((a b) e) …) body). When every formals is a plain list of
+;;; names, each e is held in a temporary, checked to be that many values and
+;;; taken apart; otherwise each e's values go to a procedure of that many
+;;; temporaries, nested. Either way the formals are bound all at once, after
+;;; every e, so no e sees another binding's formals. let*-values binds one
+;;; binding's formals around the rest.
 (defn let-values-form [(x (ptr Expander)) (form u64) (sequential bool)] (-> u64)
   (when (< (length-of form form) 3) (fail "let-values needs bindings and a body" form))
   (let [bindings (cadr form)
         body (cddr form)
         n (length-of form bindings)
+        let-id (base-id x "let")
         lambda (base-id x "lambda")
-        cwv (base-id x "call-with-values")
-        apply (base-id x "apply")]
-    (if sequential
-        (if (= n 0)
-            (pair x (base-id x "let") (pair x o/NULL body))
-            (let [b (car bindings)
-                  rest (list-of x [(base-id x "let*-values") (cdr bindings)])
-                  inner (pair x (car rest) (pair x (cadr rest) body))]
-              (list-of x [cwv (list-of x [lambda o/NULL (cadr b)]) (list-of x [lambda (car b) inner])])))
+        cwv (base-id x "call-with-values")]
+    (for i (range 0 n)
+      (let [b (nth bindings i)]
+        (unless (and (o/pair? b) (o/pair? (cdr b)) (= (cddr b) o/NULL))
+          (fail "a let-values binding is (formals expression)" form))))
+    (cond
+      (= n 0) (pair x let-id (pair x o/NULL body))
+      sequential
+        (let [b (car bindings)
+              formals (car b)
+              rest (list-of x [(base-id x "let*-values") (cdr bindings)])
+              inner (pair x (car rest) (pair x (cadr rest) body))]
+          (if (plain-formals? formals)
+              (let [t (gensym! x "vals")]
+                (list-of x [let-id (list-of x [(list-of x [t (cadr b)])])
+                            (values-check x t formals
+                                          (list-of x [let-id (values-bindings x t formals o/NULL) inner]))]))
+              (list-of x [cwv (list-of x [lambda o/NULL (cadr b)]) (list-of x [lambda formals inner])])))
+      (block :plain
+        (for i (range 0 n) (unless (plain-formals? (car (nth bindings i))) (return-from :plain false)))
+        true)
         (let [(mut temps) (ArrayList::new [u64] (malloc-allocator))]
           (for _ (range 0 n) (push! (mut temps) (gensym! x "vals")))
-          ; Innermost: the body, the formals applied to their lists one by one.
-          (let [(mut inner) (pair x (base-id x "let") (pair x o/NULL body))
+          (let [(mut binds) o/NULL
                 (mut i) (- n 1)]
             (while (>= i 0)
-              (set! inner (list-of x [apply (list-of x [lambda (car (nth bindings i)) inner]) (get temps i)]))
+              (set! binds (values-bindings x (get temps i) (car (nth bindings i)) binds))
               (set! i (- i 1)))
-            (set! i (- n 1))
+            (let [(mut inner) (pair x let-id (pair x binds body))]
+              (set! i (- n 1))
+              (while (>= i 0)
+                (set! inner (values-check x (get temps i) (car (nth bindings i)) inner))
+                (set! i (- i 1)))
+              (set! i (- n 1))
+              (while (>= i 0)
+                (set! inner (list-of x [let-id (list-of x [(list-of x [(get temps i) (cadr (nth bindings i))])]) inner]))
+                (set! i (- i 1)))
+              (free! (mut temps))
+              inner)))
+      :else
+        (let [(mut temps) (ArrayList::new [u64] (malloc-allocator))]
+          (for i (range 0 n) (push! (mut temps) (temp-formals x (car (nth bindings i)))))
+          (let [(mut binds) o/NULL
+                (mut i) (- n 1)]
             (while (>= i 0)
-              (set! inner (list-of x [cwv (list-of x [lambda o/NULL (cadr (nth bindings i))]) (list-of x [lambda (get temps i) inner])]))
+              (set! binds (formal-bindings x (car (nth bindings i)) (get temps i) binds))
               (set! i (- i 1)))
-            inner)))))
+            (let [(mut inner) (pair x let-id (pair x binds body))]
+              (set! i (- n 1))
+              (while (>= i 0)
+                (set! inner (list-of x [cwv (list-of x [lambda o/NULL (cadr (nth bindings i))])
+                                        (list-of x [lambda (get temps i) inner])]))
+                (set! i (- i 1)))
+              (free! (mut temps))
+              inner))))))
+
+;;; Whether every element of the proper list `v` is an identifier.
+(defn all-identifiers? [(v u64)] (-> bool)
+  (let [(mut p) v (mut ok) true]
+    (while (and ok (o/pair? p))
+      (unless (identifier? (car p)) (set! ok false))
+      (set! p (cdr p)))
+    ok))
 
 ;;; Where field `id` is among `fields`, or -1.
 (defn field-index [(fields (ArrayList u64)) (id u64)] (-> i64)
@@ -666,7 +779,21 @@
 
 ;;; (define-record-type name (constructor field …) predicate (field accessor [modifier]) …)
 (defn record-type-form [(x (ptr Expander)) (form u64) (f i64)] (-> u64)
-  (when (< (length-of form form) 3) (fail "define-record-type needs a name, a constructor and a predicate" form))
+  (when (< (length-of form form) 4) (fail "define-record-type needs a name, a constructor and a predicate" form))
+  (unless (identifier? (cadr form)) (fail "a record type's name is an identifier" form))
+  (let [ctor (nth form 2)]
+    (unless (or (= ctor o/FALSE) (identifier? ctor)
+                (and (o/pair? ctor) (identifier? (car ctor)) (proper-list? (cdr ctor))
+                     (all-identifiers? (cdr ctor))))
+      (fail "a record constructor is #f, a name, or (name field ...)" form)))
+  (unless (identifier? (nth form 3)) (fail "a record predicate is a name" form))
+  (let [(mut p) (cdr (cdr (cddr form)))]
+    (while (o/pair? p)
+      (let [spec (car p)]
+        (unless (or (identifier? spec)
+                    (and (o/pair? spec) (proper-list? spec) (<= (d/list-length spec) 3) (all-identifiers? spec)))
+          (fail "a record field is a name or (name accessor [modifier])" form)))
+      (set! p (cdr p))))
   (let [name (cadr form)
         ctor (nth form 2)
         pred (nth form 3)
@@ -686,18 +813,20 @@
       (when (!= ctor o/FALSE)
         (let [cname (if (o/pair? ctor) (car ctor) ctor)
               cargs (if (o/pair? ctor) (cdr ctor) (list-of x (slice fields)))
-              r (gensym! x "record")
-              (mut sets) (ArrayList::new [u64] (malloc-allocator))]
-          (push! (mut sets) (base-id x "let"))
-          (push! (mut sets) (list-of x [(list-of x [r (list-of x [(base-id x "%make-record") name (o/fixnum nfields)])])]))
+              (mut vals) (ArrayList::new [u64] (malloc-allocator))
+              (mut call) (ArrayList::new [u64] (malloc-allocator))]
+          (for _ (range 0 nfields) (push! (mut vals) (quoted x o/UNSPECIFIED)))
           (let [(mut p) cargs]
             (while (o/pair? p)
               (let [i (field-index fields (o/car p))]
                 (when (< i 0) (fail "a constructor's argument is not a field" form))
-                (push! (mut sets) (list-of x [(base-id x "%record-set!") r name (o/fixnum i) (o/car p)])))
+                (set! (mut vals) i (o/car p)))
               (set! p (o/cdr p))))
-          (push! (mut sets) r)
-          (push! (mut out) (list-of x [define cname (list-of x [lambda cargs (list-of x (slice sets))])]))))
+          (push! (mut call) (base-id x "%prim"))
+          (push! (mut call) (sym! x "%record-new"))
+          (push! (mut call) name)
+          (for v vals (push! (mut call) v))
+          (push! (mut out) (list-of x [define cname (list-of x [lambda cargs (list-of x (slice call))])]))))
       (let [v (gensym! x "x")]
         (push! (mut out) (list-of x [define pred (list-of x [lambda (list-of x [v]) (list-of x [(base-id x "%record?") v name])])])))
       (for i (range 0 nfields)
@@ -755,24 +884,40 @@
       (for i (range 0 n) (a/bind! w fl (car (nth bindings i)) (a/Binding :kind a/B-LOCAL :a (get vars i) :value 0))))
     (let-node x (if rec a/N-LETREC a/N-LET) (slice pairs) (body-seq x body fl))))
 
-;;; (let name ((v e) …) body) is ((letrec ((name (lambda (v …) body))) name) e …).
+(defn datum-mentions-root? [(d u64) (sym u64)] (-> bool)
+  (cond
+    (o/symbol? d) (= d sym)
+    (o/alias? d) (= (o/alias-name d) sym)
+    (o/pair? d) (or (datum-mentions-root? (o/car d) sym) (datum-mentions-root? (o/cdr d) sym))
+    (o/vector? d)
+      (block :found
+        (for i (range 0 (o/vector-length d))
+          (when (datum-mentions-root? (o/vector-ref d i) sym) (return-from :found true)))
+        false)
+    :else false))
+
+;;; (let name ((v e) …) body) is ((letrec ((name (lambda (v …) body))) name) e …),
+;;; or plain (let ((v e) …) body) when `name` is never referenced in `body`.
 (defn named-let [(x (ptr Expander)) (form u64) (f i64)] (-> i64)
   (let [w (world x)
         name (cadr form)
         bindings (nth form 2)
-        n (length-of form bindings)
-        (mut formals) o/NULL
-        (mut inits) (ArrayList::new [i64] (malloc-allocator))]
-    (let [(mut i) (- n 1)]
-      (while (>= i 0)
-        (set! formals (h/immortal-pair! (ctx x) (car (nth bindings i)) formals))
-        (set! i (- i 1))))
-    (for i (range 0 n) (push! (mut inits) (expand x (cadr (nth bindings i)) f)))
-    (let [fl (a/frame! w f -1 (a/frame-lam w f))
-          v (a/var! w (root-name name) (a/frame-lam w f))]
-      (a/bind! w fl name (a/Binding :kind a/B-LOCAL :a v :value 0))
-      (let [proc (lambda-node x formals (cdr (cddr form)) fl (root-name name))]
-        (let-node x a/N-LETREC [v proc] (call-node x (local-ref x v) (slice inits)))))))
+        body (cdr (cddr form))]
+    (if (not (datum-mentions-root? body (root-name name)))
+        (let-of x SP-LET bindings body f form)
+        (let [n (length-of form bindings)
+              (mut formals) o/NULL
+              (mut inits) (ArrayList::new [i64] (malloc-allocator))]
+          (let [(mut i) (- n 1)]
+            (while (>= i 0)
+              (set! formals (h/immortal-pair! (ctx x) (car (nth bindings i)) formals))
+              (set! i (- i 1))))
+          (for i (range 0 n) (push! (mut inits) (expand x (cadr (nth bindings i)) f)))
+          (let [fl (a/frame! w f -1 (a/frame-lam w f))
+                v (a/var! w (root-name name) (a/frame-lam w f))]
+            (a/bind! w fl name (a/Binding :kind a/B-LOCAL :a v :value 0))
+            (let [proc (lambda-node x formals body fl (root-name name))]
+              (let-node x a/N-LETREC [v proc] (call-node x (local-ref x v) (slice inits)))))))))
 
 (defn and-form [(x (ptr Expander)) (forms u64) (f i64)] (-> i64)
   (cond (= forms o/NULL) (const-node x o/TRUE)
@@ -836,41 +981,44 @@
                   n (length-of form data)
                   (mut i) (- n 1)]
               (while (>= i 0)
-                (set! test (if-node x (prim-node x "eqv?" [(local-ref x k) (const-node x (nth data i))])
+                (set! test (if-node x (let [datum (nth data i)
+                                          comparison (if (or (o/bignum? datum) (o/ratnum? datum)
+                                                              (o/flonum? datum) (o/compnum? datum))
+                                                         "eqv?" "eq?")]
+                                      (prim-node x comparison [(local-ref x k) (const-node x datum)]))
                                     (const-node x o/TRUE) test))
                 (set! i (- i 1)))
               (if-node x test (case-body x c k f) (case-clauses x (cdr clauses) k f form)))))))
 
-;;; (do ((v init step) …) (test result …) body …) as a named-let loop.
+;;; The implicit loop in do does not need a procedure or a closure.
 (defn do-form [(x (ptr Expander)) (form u64) (f i64)] (-> i64)
   (when (< (length-of form form) 3) (fail "do needs bindings and a test" form))
   (let [w (world x)
         specs (cadr form)
         n (length-of form specs)
         exit (nth form 2)
+        fl (a/frame! w f -1 (a/frame-lam w f))
         (mut inits) (ArrayList::new [i64] (malloc-allocator))
-        l (a/lam! w (a/frame-lam w f) (sym! x "do"))
-        loop-var (a/var! w (sym! x "do-loop") (a/frame-lam w f))
-        fl (a/frame! w f -1 l)
-        (mut params) (ArrayList::new [i64] (malloc-allocator))]
-    (for i (range 0 n) (push! (mut inits) (expand x (cadr (nth specs i)) f)))
+        (mut params) (ArrayList::new [i64] (malloc-allocator))
+        (mut bindings) (ArrayList::new [i64] (malloc-allocator))]
     (for i (range 0 n)
-      (let [v (a/var! w (root-name (car (nth specs i))) l)]
-        (a/bind! w fl (car (nth specs i)) (a/Binding :kind a/B-LOCAL :a v :value 0))
-        (push! (mut params) v)))
-    (let [c (a/clause! w l (slice params) -1 -1)
-          (mut steps) (ArrayList::new [i64] (malloc-allocator))]
-      (for i (range 0 n)
-        (let [spec (nth specs i)]
-          (push! (mut steps) (if (o/pair? (cddr spec)) (expand x (nth spec 2) fl) (local-ref x (get params i))))))
-      (let [again (call-node x (local-ref x loop-var) (slice steps))
-            body (if (= (cdr (cddr form)) o/NULL)
-                     again
-                     (seq-node x [(body-forms x (cdr (cddr form)) fl) again]))
-            done (if (= (cdr exit) o/NULL) (const-node x o/UNSPECIFIED) (body-forms x (cdr exit) fl))]
-        (a/set-body! w c (if-node x (expand x (car exit) fl) done body))
-        (let-node x a/N-LETREC [loop-var (node! x a/N-LAMBDA l 0 0 0)]
-                  (call-node x (local-ref x loop-var) (slice inits)))))))
+      (let [spec (nth specs i)]
+        (push! (mut inits) (expand x (cadr spec) f))
+        (let [v (a/var! w (root-name (car spec)) (a/frame-lam w f))]
+          (a/bind! w fl (car spec) (a/Binding :kind a/B-LOCAL :a v :value 0))
+          (push! (mut params) v))))
+    (for i (range 0 n)
+      (let [spec (nth specs i) v (get params i)]
+        (push! (mut bindings) v)
+        (push! (mut bindings) (get inits i))
+        (push! (mut bindings) (if (o/pair? (cddr spec)) (expand x (nth spec 2) fl) (local-ref x v)))))
+    (let [body (body-forms x (cdr (cddr form)) fl)
+          done (body-forms x (cdr exit) fl)
+          result (a/do! w (expand x (car exit) fl) done body (slice bindings))]
+      (free! (mut inits))
+      (free! (mut params))
+      (free! (mut bindings))
+      result)))
 
 ;;; ---- quasiquote ----
 
@@ -885,10 +1033,12 @@
     (o/pair? t)
       (let [head (car t)]
         (if (and (o/pair? head) (special? x (car head) f SP-UNQUOTE-SPLICING))
-            (let [rest (quasi x (cdr t) depth f)]
-              (if (= depth 1)
-                  (base-call x "append" [(expand x (cadr head) f) rest])
-                  (prim-node x "cons" [(list-node x [(const-node x (sym! x "unquote-splicing")) (quasi x (cadr head) (- depth 1) f)]) rest])))
+            (if (= depth 1)
+                (if (= (cdr t) o/NULL)
+                    (expand x (cadr head) f)
+                    (base-call x "append" [(expand x (cadr head) f) (quasi x (cdr t) depth f)]))
+                (prim-node x "cons" [(list-node x [(const-node x (sym! x "unquote-splicing")) (quasi x (cadr head) (- depth 1) f)])
+                                     (quasi x (cdr t) depth f)]))
             (prim-node x "cons" [(quasi x head depth f) (quasi x (cdr t) depth f)])))
     (o/vector? t)
       (let [(mut l) o/NULL (mut i) (- (o/vector-length t) 1)]
@@ -966,7 +1116,7 @@
 ;;; ---- libraries ----
 
 (defn cat2 [(a (slice u8)) (b (slice u8))] (-> (slice u8))
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+  (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
     (push-str! (mut sb) a)
     (push-str! (mut sb) b)
     (finish! (mut sb))))
@@ -1084,6 +1234,7 @@
                                             :features (ArrayList::new [(slice u8)] al)
                                             :include-dirs (ArrayList::new [(slice u8)] al)
                                             :nary-cells (ArrayList::new [u64] al)
+                                            :arity-cells (ArrayList::new [u64] al)
                                             :runner (primitive/cast (ptr i8) 0)
                                             :run (primitive/cast (fnptr (cc/C) [(ptr i8) u64 i64] u64) (primitive/cast (ptr i8) 0))
                                             :library-names (ArrayList::new [(slice u8)] al)
@@ -1111,6 +1262,18 @@
             cell (new-cell! x sym)]
         (a/bind-global! w base sym (a/Binding :kind a/B-GLOBAL :a base :value cell))
         (push! (mut (.nary-cells x)) cell)))
+    ; A name in ARITY-PRIMS twice has one cell.
+    (for i (range 0 (len ARITY-PRIMS))
+      (let [name (.name (get ARITY-PRIMS i))
+            sym (sym! x name)
+            cell (match (a/lookup-global w base sym)
+                   (Some [b] (if (= (.kind b) a/B-GLOBAL) (.value b) 0))
+                   (None [] 0))]
+        (if (!= cell 0)
+            (push! (mut (.arity-cells x)) cell)
+            (let [fresh (new-cell! x sym)]
+              (a/bind-global! w base sym (a/Binding :kind a/B-GLOBAL :a base :value fresh))
+              (push! (mut (.arity-cells x)) fresh)))))
     x))
 
 ;;; A top-level form of the environment `globals`, as the body of procedure `lam`.

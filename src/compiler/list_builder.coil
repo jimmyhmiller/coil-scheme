@@ -1,0 +1,75 @@
+;;; Tail recursion through the cdr of a fresh pair. The compiler can link
+;;; the product as it goes if Scheme code cannot observe the unfinished list
+;;; or change the meaning of the recursive call partway through.
+(module scheme.list-builder)
+(import "scheme.ast" :as a)
+(import "scheme.objects" :as o)
+(import "scheme.prims" :as prims)
+
+(defstruct Candidate [(w (ptr a/World)) (lam i64) (name u64) (arity i64) (cell u64) (extends bool)])
+
+;;; These primitives neither write existing Scheme storage nor call Scheme.
+;;; Their error paths leave the procedure through the exception handler.
+(defn pure-prim? [(name (slice u8))] (-> bool)
+  (or (= name "cons") (= name "car") (= name "cdr")
+      (= name "caar") (= name "cadr") (= name "cdar") (= name "cddr")
+      (= name "caddr") (= name "cdddr")
+      (= name "pair?") (= name "null?") (= name "not")
+      (= name "eq?") (= name "eqv?") (= name "zero?")
+      (= name "positive?") (= name "negative?") (= name "odd?") (= name "even?")
+      (= name "symbol?") (= name "number?") (= name "boolean?") (= name "char?") (= name "exact-integer?")
+      (= name "vector?") (= name "string?") (= name "vector-ref") (= name "vector-length")
+      (= name "%vector-ref/u") (= name "%record-slot/u")
+      (= name "string-ref") (= name "string-length") (= name "length") (= name "symbol->string")
+      (= name "quotient") (= name "remainder") (= name "modulo")
+      (= name "%add") (= name "%sub") (= name "%mul")
+      (= name "%lt") (= name "%le") (= name "%gt") (= name "%ge") (= name "%eq")
+      (= name "%char-eq") (= name "%char-lt") (= name "%char-le") (= name "%char-gt") (= name "%char-ge")))
+
+(defn pure? [(w (ptr a/World)) (i i64)] (-> bool)
+  (let [n (a/node w i)]
+    (cond
+      (or (= (.kind n) a/N-CONST) (= (.kind n) a/N-LOCAL)) true
+      (= (.kind n) a/N-IF) (and (pure? w (.a n)) (pure? w (.b n)) (pure? w (.c n)))
+      (= (.kind n) a/N-PRIM)
+        (and (pure-prim? (prims/name (.a n)))
+             (block :all
+               (for j (range 0 (.count n))
+                 (unless (pure? w (a/kid w n j)) (return-from :all false)))
+               true))
+      :else false)))
+
+(defn pair-call? [(w (ptr a/World)) (n a/Node)] (-> bool)
+  (and (= (.kind n) a/N-PRIM) (= (.count n) 2) (= (prims/name (.a n)) "cons")
+       (= (.kind (a/node w (a/kid w n 1))) a/N-CALL)))
+
+(defn recursive? [(s (ptr Candidate)) (n a/Node)] (-> bool)
+  (let [w (.w s) op (a/node w (.a n))]
+    (block :call
+      (unless (= (.count n) (.arity s)) (return-from :call false))
+      (cond
+        (= (.kind op) a/N-LOCAL)
+          (let [v (a/var w (.a op))]
+            (unless (and (not (.mutated v)) (= (.known v) (.lam s)))
+              (return-from :call false)))
+        (= (.kind op) a/N-GLOBAL)
+          (do (unless (and (o/symbol? (.name s)) (= (o/cell-name (.value op)) (.name s))
+                           (or (= (.cell s) 0) (= (.cell s) (.value op))))
+                (return-from :call false))
+              (set! (.cell s) (.value op)))
+        :else (return-from :call false))
+      (for j (range 0 (.count n))
+        (unless (pure? w (a/kid w n j)) (return-from :call false)))
+      true)))
+
+(defn eligible? [(s (ptr Candidate)) (i i64)] (-> bool)
+  (let [w (.w s) n (a/node w i)]
+    (cond
+      (= (.kind n) a/N-IF)
+        (and (pure? w (.a n)) (eligible? s (.b n)) (eligible? s (.c n)))
+      (pair-call? w n)
+        (and (pure? w (a/kid w n 0))
+             (recursive? s (a/node w (a/kid w n 1)))
+             (do (set! (.extends s) true) true))
+      (= (.kind n) a/N-CALL) (recursive? s n)
+      :else (pure? w i))))

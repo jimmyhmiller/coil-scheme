@@ -5,7 +5,7 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.hashmap" :use [HashMap])
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.primitive" :as primitive)
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
@@ -19,7 +19,7 @@
 (const MODE-SIMPLE 3)     ; no labels
 
 (defstruct Printer
-  [(sb str/StrBuf)
+  [(sb str/StringBuilder)
    (mode i64)
    ; By address: 1 while being walked, 2 once walked, 3 needs a label.
    (seen (HashMap u64 i64))
@@ -139,6 +139,7 @@
     (= v o/EOF) (push-str! (mut (.sb p)) "#<eof>")
     (= v o/DEFAULT) (push-str! (mut (.sb p)) "#<default>")
     (= v o/UNDEFINED) (push-str! (mut (.sb p)) "#<undefined>")
+    (= v o/BWP) (push-str! (mut (.sb p)) "#!bwp")
     (o/char? v) (write-char! p (o/char-payload v))
     (o/pair? v) (unless (label! p v) (print-list! p v))
     (o/object? v)
@@ -199,10 +200,10 @@
   (push! (mut (.sb p)) #\)))
 
 ;;; `v` written in `mode`, appended to `sb`.
-(defn write! [(sb (mut str/StrBuf)) (v u64) (mode i64)] (-> void)
+(defn write! [(sb (mut str/StringBuilder)) (v u64) (mode i64)] (-> void)
   (let [a (malloc-allocator)
-        (mut p) (Printer :sb (str/StrBuf::new a) :mode mode :seen (HashMap::new-scalar [u64 i64] a)
-                         :labels (HashMap::new-scalar [u64 i64] a) :next-label 0)]
+        (mut p) (Printer :sb (str/StringBuilder::new a) :mode mode :seen (HashMap::new [u64 i64] a)
+                         :labels (HashMap::new [u64 i64] a) :next-label 0)]
     (unless (= mode MODE-SIMPLE) (find-labels! (mut p) v))
     (print! (mut p) v)
     (push-str! (mut sb) (finish! (mut (.sb p))))
@@ -210,6 +211,6 @@
     (free! (mut (.labels p)))))
 
 (defn text-of [(v u64) (mode i64)] (-> (slice u8))
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+  (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
     (write! (mut sb) v mode)
     (finish! (mut sb))))

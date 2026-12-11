@@ -6,7 +6,7 @@
 (module scheme.num)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.slice" :use [subslice])
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as primitive)
@@ -46,7 +46,21 @@
     (.ok p)))
 
 (defn integer-value [(ctx (ptr h/Ctx)) (digits (slice u8)) (radix i64) (negative bool) (immortal bool)] (-> u64)
-  (if (checking?) o/FALSE (ar/integer! ctx (big/from-digits digits radix negative) immortal)))
+  (if (checking?)
+      o/FALSE
+      (let [n (len digits)
+            fast (or (and (= radix 10) (<= n 18))
+                     (and (= radix 16) (<= n 15))
+                     (and (= radix 8) (<= n 20))
+                     (and (= radix 2) (<= n 60)))]
+        (if fast
+            (let [(mut acc) 0]
+              (for c digits (set! acc (+ (* acc radix) (digit-value c radix))))
+              (let [v (if negative (- 0 acc) acc)]
+                (if (o/fits-fixnum? v)
+                    (o/fixnum v)
+                    (ar/integer! ctx (big/from-i64 v) immortal))))
+            (ar/integer! ctx (big/from-digits digits radix negative) immortal)))))
 
 (defn all-digits? [(s (slice u8)) (radix i64)] (-> bool)
   (and (> (len s) 0) (block :done (for c s (when (< (digit-value c radix) 0) (return-from :done false))) true)))
@@ -55,7 +69,7 @@
   (or (= c #\e) (= c #\E) (= c #\s) (= c #\S) (= c #\f) (= c #\F) (= c #\d) (= c #\D) (= c #\l) (= c #\L)))
 
 (defn lower [(s (slice u8))] (-> (slice u8))
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+  (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
     (for c s (push! (mut sb) (if (and (>= c #\A) (<= c #\Z)) (+ c 32) c)))
     (finish! (mut sb))))
 
@@ -73,13 +87,72 @@
                     (when (and (< j n) (or (= (get s j) #\+) (= (get s j) #\-))) (set! j (+ j 1)))
                     (all-digits? (subslice s j n) 10)))))))
 
+(def POW10 [1.0 1e1 1e2 1e3 1e4 1e5 1e6 1e7 1e8 1e9 1e10 1e11 1e12 1e13 1e14 1e15 1e16 1e17 1e18 1e19 1e20 1e21 1e22])
+
 (defn float-of [(s (slice u8))] (-> f64)
-  (let [(mut buf) (ArrayList::new [u8] (malloc-allocator))]
-    (for c s (push! (mut buf) (if (exponent-marker? c) #\e c)))
-    (push! (mut buf) 0)
-    (let [x (strtod (primitive/cast (ptr i8) (.data buf)) (primitive/cast (ptr (ptr i8)) 0))]
-      (free! (mut buf))
-      x)))
+  (block :done
+    (let [n (len s)
+          (mut i) 0
+          (mut neg) false
+          (mut mant) (: 0 u64)
+          (mut sig) 0
+          (mut frac) 0
+          (mut seen-dot) false
+          (mut exp10) 0
+          (mut overflow) false]
+      (when (and (< i n) (or (= (get s i) #\-) (= (get s i) #\+)))
+        (set! neg (= (get s i) #\-))
+        (set! i (+ i 1)))
+      (while (< i n)
+        (let [c (get s i)]
+          (cond
+            (and (>= c #\0) (<= c #\9))
+              (do (let [d (cast u64 (- c #\0))]
+                    (if (and (= sig 0) (= d 0))
+                        (when seen-dot (set! frac (+ frac 1)))
+                        (if (< sig 16)
+                            (do (set! mant (+ (* mant 10) d))
+                                (set! sig (+ sig 1))
+                                (when seen-dot (set! frac (+ frac 1))))
+                            (do (set! overflow true) (break))))))
+            (= c #\.) (set! seen-dot true)
+            :else (break)))
+        (set! i (+ i 1)))
+      (when (and (not overflow) (<= mant (: 9007199254740991 u64)))
+        (let [(mut ok) true]
+          (when (< i n)
+            (let [(mut j) (+ i 1) (mut eneg) false (mut ev) 0]
+              (when (and (< j n) (or (= (get s j) #\+) (= (get s j) #\-)))
+                (set! eneg (= (get s j) #\-))
+                (set! j (+ j 1)))
+              (while (< j n)
+                (set! ev (+ (* ev 10) (cast i64 (- (get s j) #\0))))
+                (when (> ev 300) (set! ok false) (break))
+                (set! j (+ j 1)))
+              (set! exp10 (if eneg (- 0 ev) ev))))
+          (when ok
+            (let [e (- exp10 frac)]
+              (when (and (>= e -22) (<= e 22))
+                (let [mag (if (= mant 0)
+                              0.0
+                              (if (>= e 0)
+                                  (* (cast f64 mant) (get POW10 e))
+                                  (/ (cast f64 mant) (get POW10 (- 0 e)))))]
+                  (return-from :done (if neg (d/bits-f64 (| (d/f64-bits mag) (: 0x8000000000000000 u64))) mag))))))))
+      (if (< n 120)
+          (let [mem (primitive/alloc-stack-bytes (: 128 u64))
+                buf (primitive/cast (ptr u8) mem)]
+            (for j (range 0 n)
+              (let [c (get s j)]
+                (store! (primitive/index buf j) (if (exponent-marker? c) #\e c))))
+            (store! (primitive/index buf n) 0)
+            (strtod (primitive/cast (ptr i8) buf) (primitive/cast (ptr (ptr i8)) 0)))
+          (let [(mut buf) (ArrayList::new [u8] (malloc-allocator))]
+            (for c s (push! (mut buf) (if (exponent-marker? c) #\e c)))
+            (push! (mut buf) 0)
+            (let [x (strtod (primitive/cast (ptr i8) (.data buf)) (primitive/cast (ptr (ptr i8)) 0))]
+              (free! (mut buf))
+              x))))))
 
 (defn inexact-number [(ctx (ptr h/Ctx)) (immortal bool) (x f64)] (-> Parsed)
   (if (checking?) (yes o/FALSE) (yes (d/flonum! ctx immortal x))))
@@ -175,16 +248,31 @@
               (no))))
       :else (parse-real ctx body radix exactness immortal))))
 
+(defn ci-eq [(c u8) (lower u8)] (-> bool)
+  (or (= c lower) (= (+ c 32) lower)))
+
+;;; 0 none, 1 +inf.0, 2 -inf.0, 3 nan.0. Allocates nothing.
+(defn special-float [(s (slice u8))] (-> i64)
+  (if (and (= (len s) 6)
+           (or (= (get s 0) #\+) (= (get s 0) #\-))
+           (= (get s 4) #\.)
+           (= (get s 5) #\0))
+      (cond (and (ci-eq (get s 1) #\i) (ci-eq (get s 2) #\n) (ci-eq (get s 3) #\f))
+              (if (= (get s 0) #\+) 1 2)
+            (and (ci-eq (get s 1) #\n) (ci-eq (get s 2) #\a) (ci-eq (get s 3) #\n))
+              3
+            :else 0)
+      0))
+
 (defn parse-real [(ctx (ptr h/Ctx)) (body (slice u8)) (radix i64) (exactness u8) (immortal bool)] (-> Parsed)
-    (let [m (len body)]
+    (let [m (len body)
+          sp (special-float body)]
       (cond
         (= m 0) (no)
-        (let [l (lower body)] (or (= l "+inf.0") (= l "-inf.0") (= l "+nan.0") (= l "-nan.0")))
+        (!= sp 0)
           (if (= exactness #\e)
               (no)
-              (let [l (lower body)]
-                (inexact-number ctx immortal (cond (= l "+inf.0") (/ 1.0 0.0) (= l "-inf.0") (/ -1.0 0.0)
-                                                   :else (/ 0.0 0.0)))))
+              (inexact-number ctx immortal (cond (= sp 1) (/ 1.0 0.0) (= sp 2) (/ -1.0 0.0) :else (/ 0.0 0.0))))
         :else
           (let [negative (= (get body 0) #\-)
                 signed (or negative (= (get body 0) #\+))
@@ -234,11 +322,11 @@
 
 ;;; ---- writing ----
 
-(defn write-flonum! [(sb (mut str/StrBuf)) (x f64)] (-> void)
+(defn write-flonum! [(sb (mut str/StringBuilder)) (x f64)] (-> void)
   (cond (!= x x) (push-str! (mut sb) "+nan.0")
         (= x (/ 1.0 0.0)) (push-str! (mut sb) "+inf.0")
         (= x (/ -1.0 0.0)) (push-str! (mut sb) "-inf.0")
-        :else (let [(mut t) (str/StrBuf::new (malloc-allocator))]
+        :else (let [(mut t) (str/StringBuilder::new (malloc-allocator))]
                 (str/format! (mut t) "{:?}" x)
                 (let [text (finish! (mut t))]
                   (for i (range 0 (len text))
@@ -246,7 +334,7 @@
                     (when (and (= (get text i) #\e) (< (+ i 1) (len text)) (!= (get text (+ i 1)) #\-))
                       (push! (mut sb) #\+)))))))
 
-(defn write-fixnum! [(sb (mut str/StrBuf)) (n i64) (radix i64)] (-> void)
+(defn write-fixnum! [(sb (mut str/StringBuilder)) (n i64) (radix i64)] (-> void)
   (if (= radix 10)
       (str/format! (mut sb) "{}" n)
       (let [(mut digits) (ArrayList::new [u8] (malloc-allocator))

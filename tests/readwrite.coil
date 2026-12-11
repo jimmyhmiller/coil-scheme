@@ -1,7 +1,7 @@
 ;;; The reader and the printer: each datum read and written back.
 (module scheme.tests.readwrite)
 (import "coil.alloc" :use [malloc-allocator])
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.args" :as args)
 (import "scheme.heap" :as h)
 (import "scheme.read" :as rd)

@@ -1,0 +1,123 @@
+;;; A distinguished argument can stand for the current continuation when
+;;; it is only dropped, called in tail position, or forwarded through one
+;;; argument of a tail call. The last case needs a guard at every handoff.
+(module scheme.tail-continuation)
+(import "coil.hashmap" :use [HashMap])
+(import "scheme.ast" :as a)
+(import "scheme.objects" :as o)
+
+;;; The low byte holds the arity. Each remaining bit names one parameter.
+(const MAX-PARAMS 56)
+
+(defn variable? [(w (ptr a/World)) (i i64) (v i64)] (-> bool)
+  (let [n (a/node w i)]
+    (and (= (.kind n) a/N-LOCAL) (= (.a n) v))))
+
+(defn checked-call? [(w (ptr a/World)) (n a/Node) (v i64) (tail bool)] (-> bool)
+  (let [invoke (variable? w (.a n) v)]
+    (and (if invoke (and tail (= (.count n) 1)) (safe-use? w (.a n) v false))
+         (block :args
+           (let [(mut forwarded) false]
+             (for j (range 0 (.count n))
+               (let [arg (a/kid w n j)]
+                 (if (and tail (not invoke) (variable? w arg v))
+                     (do (when forwarded (return-from :args false))
+                         (set! forwarded true))
+                     (unless (safe-use? w arg v false) (return-from :args false))))))
+           true))))
+
+(defn safe-use? [(w (ptr a/World)) (i i64) (v i64) (tail bool)] (-> bool)
+  (let [n (a/node w i) k (.kind n)]
+    (cond
+      (= k a/N-LOCAL) (!= (.a n) v)
+      (or (= k a/N-CONST) (= k a/N-GLOBAL) (= k a/N-LAMBDA)) true
+      (= k a/N-IF)
+        (and (safe-use? w (.a n) v false)
+             (safe-use? w (.b n) v tail)
+             (safe-use? w (.c n) v tail))
+      (= k a/N-CALL) (checked-call? w n v tail)
+      (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
+        (block :args
+          (for j (range 0 (.count n))
+            (unless (safe-use? w (a/kid w n j) v (and tail (= k a/N-SEQ) (= (+ j 1) (.count n))))
+              (return-from :args false)))
+          true)
+      (or (= k a/N-LET) (= k a/N-LETREC))
+        (block :bindings
+          (for j (range 0 (/ (.count n) 2))
+            (unless (safe-use? w (a/kid w n (+ (* j 2) 1)) v false)
+              (return-from :bindings false)))
+          (safe-use? w (.b n) v tail))
+      :else false)))
+
+;;; Whether `v` is actually invoked in tail position or forwarded in tail
+;;; position to a callee that may accept a tail token in that slot. A callee
+;;; is a known local lambda, or a global holding one of the closures
+;;; `inlinable` maps to their lambdas; any other callee may accept one.
+(defn uses-as-tail? [(w (ptr a/World)) (inlinable (ptr (HashMap u64 i64))) (i i64) (v i64) (self-lam i64) (depth i64)] (-> bool)
+  (let [n (a/node w i) k (.kind n)]
+    (cond
+      (= k a/N-IF)
+        (or (uses-as-tail? w inlinable (.b n) v self-lam depth)
+            (uses-as-tail? w inlinable (.c n) v self-lam depth))
+      (= k a/N-SEQ)
+        (uses-as-tail? w inlinable (a/kid w n (- (.count n) 1)) v self-lam depth)
+      (or (= k a/N-LET) (= k a/N-LETREC))
+        (uses-as-tail? w inlinable (.b n) v self-lam depth)
+      (= k a/N-CALL)
+        (if (variable? w (.a n) v)
+            true
+            (block :fwd
+              (for j (range 0 (.count n))
+                (when (variable? w (a/kid w n j) v)
+                  (let [op (a/node w (.a n))]
+                    (if (or (= (.kind op) a/N-LOCAL) (= (.kind op) a/N-GLOBAL))
+                        (let [kl (callee-lambda w inlinable op)]
+                          (cond
+                            (< kl 0) (return-from :fwd true)
+                            (= kl self-lam) (return-from :fwd false)
+                            (<= depth 0) (return-from :fwd true)
+                            :else (let [clauses (.clauses (a/lam w kl))]
+                                    (when (= (len clauses) 1)
+                                      (let [cl (a/clause w (get clauses 0))]
+                                        (when (and (< (.rest cl) 0) (= (.count cl) (.count n)))
+                                          (let [pv (get (.kids w) (+ (.first cl) j))
+                                                pvar (a/var w pv)]
+                                            (when (and (not (.mutated pvar)) (not (.captured pvar))
+                                                       (safe-use? w (.body cl) pv true)
+                                                       (uses-as-tail? w inlinable (.body cl) pv kl (- depth 1)))
+                                              (return-from :fwd true)))))))))
+                        (return-from :fwd true)))))
+              false))
+      :else false)))
+
+;;; The lambda a call's operator `op` is known to run, or -1: an unassigned
+;;; local's known lambda, or the lambda of the closure a global holds now. The
+;;; global may be assigned later; a certificate made from what it held then
+;;; still holds, as a call through it checks its callee's certificate when it
+;;; runs (compile.coil, forward-tail!).
+(defn callee-lambda [(w (ptr a/World)) (inlinable (ptr (HashMap u64 i64))) (op a/Node)] (-> i64)
+  (if (= (.kind op) a/N-LOCAL)
+      (let [ov (a/var w (.a op))] (if (.mutated ov) -1 (.known ov)))
+      (let [cur (o/cell-value (.value op))]
+        (if (o/closure? cur)
+            (match (get inlinable cur) (Some [l] l) (None [] -1))
+            -1))))
+
+(defn certificate [(w (ptr a/World)) (inlinable (ptr (HashMap u64 i64))) (l i64)] (-> u64)
+  (let [clauses (.clauses (a/lam w l))]
+    (if (!= (len clauses) 1)
+        0
+        (let [cl (a/clause w (get clauses 0)) (mut mask) (: 0 u64)]
+          (when (and (< (.rest cl) 0) (<= (.count cl) MAX-PARAMS))
+            (for j (range 0 (.count cl))
+              (let [v (get (.kids w) (+ (.first cl) j)) var (a/var w v)]
+                (when (and (not (.mutated var)) (not (.captured var))
+                           (safe-use? w (.body cl) v true)
+                           (uses-as-tail? w inlinable (.body cl) v l 3))
+                  (set! mask (| mask (<< (: 1 u64) (cast u64 j))))))))
+          (if (= mask 0) 0 (| (<< mask 8) (cast u64 (.count cl))))))))
+
+(defn accepts? [(certificate u64) (count u64) (slot i64)] (-> bool)
+  (and (< slot MAX-PARAMS) (= (& certificate 255) count)
+       (!= (& (>> certificate (cast u64 (+ slot 8))) 1) 0)))

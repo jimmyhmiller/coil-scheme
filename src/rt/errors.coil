@@ -3,7 +3,7 @@
 ;;; value is; compiled code seeing ERROR raises what is pending.
 (module scheme.errors)
 (import "coil.alloc" :use [malloc-allocator])
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
 (import "scheme.data" :as d)
@@ -16,7 +16,7 @@
 (const READ 2)
 
 (defn cat [(a (slice u8)) (b (slice u8))] (-> (slice u8))
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+  (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
     (push-str! (mut sb) a)
     (push-str! (mut sb) b)
     (finish! (mut sb))))
@@ -56,7 +56,7 @@
 ;;; How an error object reads, for an error nothing handled.
 (defn describe [(e u64)] (-> (slice u8))
   (if (o/error-object? e)
-      (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+      (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
         (w/write! (mut sb) (o/error-object-message e) w/MODE-DISPLAY)
         (let [(mut p) (o/error-object-irritants e)]
           (while (o/pair? p)

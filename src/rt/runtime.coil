@@ -5,20 +5,23 @@
 (module scheme.runtime)
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
-(import "coil.str" :as str)
+(import "coil.string" :as str)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
+(import "scheme.tail-continuation" :as tc)
+(import "scheme.code" :as code)
 (import "scheme.data" :as d)
 (import "scheme.errors" :as err)
 (import "scheme.arith" :as ar)
 (import "scheme.write" :as w)
 (import "coil.os" :as os)
+(import "coil.libc" :as libc)
 (import "coil.var" :as var :use [var-static])
 (import "coil.io" :as io)
 (import "coil.math" :as math)
 (import "coil.unicode" :as u)
-(import "coil.str" :as uni)
+(import "coil.string" :as uni)
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.hashmap" :use [HashMap])
 (import "scheme.num" :as num)
@@ -27,7 +30,7 @@
 (import "scheme.ports" :as pt)
 (import "scheme.read" :as rd)
 (import "scheme.escape" :as esc)
-(import "declarative.rt.clock" :as clock)
+(import "native-backend.rt.clock" :as clock)
 (import "coil.slice" :use [subslice])
 
 (defn bool [(b bool)] (-> u64) (if b o/TRUE o/FALSE))
@@ -64,16 +67,19 @@
     (let [(mut a) a0 (mut b) b0]
       (loop
         (cond
-          (eqv? a b) (return-from :done true)
+          (= a b) (return-from :done true)
           (and (o/pair? a) (o/pair? b))
             (do (if (.cycles st)
                     (when (assume-equal! st a b) (return-from :done true))
                     (do (set! (.budget st) (- (.budget st) 1))
                         (when (< (.budget st) 0) (return-from :done false))))
-                (unless (equal-in? st (o/car a) (o/car b)) (return-from :done false))
-                ; The rest of the list in this loop, not a deeper call.
-                (set! a (o/cdr a))
-                (set! b (o/cdr b)))
+                (let [at (o/cdr a) bt (o/cdr b)
+                      ah (o/car a) bh (o/car b)]
+                  (if (= at bt)
+                      (do (set! a ah) (set! b bh))
+                      (do (unless (or (= ah bh) (equal-in? st ah bh)) (return-from :done false))
+                          (set! a at)
+                          (set! b bt)))))
           (and (o/vector? a) (o/vector? b))
             (do (unless (= (o/vector-length a) (o/vector-length b)) (return-from :done false))
                 (if (.cycles st)
@@ -91,21 +97,110 @@
             (return-from :done
               (and (= (o/bytevector-length a) (o/bytevector-length b))
                    (block :eq (for i (range 0 (o/bytevector-length a)) (when (!= (o/bytevector-ref a i) (o/bytevector-ref b i)) (return-from :eq false))) true)))
-          :else (return-from :done false))))))
+          :else (return-from :done (eqv? a b)))))))
+
+(defn equal-quick? [(a0 u64) (b0 u64) (budget (ptr i64))] (-> bool)
+  (block :done
+    (let [(mut a) a0 (mut b) b0]
+      (loop
+        (cond
+          (= a b) (return-from :done true)
+          (and (o/pair? a) (o/pair? b))
+            (do (let [rem (- (load budget) 1)]
+                  (store! budget rem)
+                  (when (< rem 0) (return-from :done false)))
+                (let [at (o/cdr a) bt (o/cdr b)
+                      ah (o/car a) bh (o/car b)]
+                  (if (= at bt)
+                      (do (set! a ah) (set! b bh))
+                      (do (unless (or (= ah bh) (equal-quick? ah bh budget)) (return-from :done false))
+                          (set! a at)
+                          (set! b bt)))))
+          (and (o/vector? a) (o/vector? b))
+            (do (unless (= (o/vector-length a) (o/vector-length b)) (return-from :done false))
+                (let [rem (- (load budget) 1)]
+                  (store! budget rem)
+                  (when (< rem 0) (return-from :done false)))
+                (for i (range 0 (o/vector-length a))
+                  (unless (equal-quick? (o/vector-ref a i) (o/vector-ref b i) budget) (return-from :done false)))
+                (return-from :done true))
+          (and (o/string? a) (o/string? b))
+            (return-from :done
+              (and (= (o/string-length a) (o/string-length b))
+                   (block :eq (for i (range 0 (o/string-length a)) (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true)))
+          (and (o/bytevector? a) (o/bytevector? b))
+            (return-from :done
+              (and (= (o/bytevector-length a) (o/bytevector-length b))
+                   (block :eq (for i (range 0 (o/bytevector-length a)) (when (!= (o/bytevector-ref a i) (o/bytevector-ref b i)) (return-from :eq false))) true)))
+          :else (return-from :done (eqv? a b)))))))
 
 (defn equal? [(a u64) (b u64)] (-> bool)
-  (let [(mut quick) (Equal :budget 100000 :parents (HashMap::new-scalar [u64 u64] (malloc-allocator)) :cycles false)
-        r (equal-in? (primitive/cast (ptr Equal) (mut quick)) a b)]
-    (if (>= (.budget quick) 0)
-        (do (free! (mut (.parents quick))) r)
+  (let [(mut budget) (: 100000 i64)
+        r (equal-quick? a b (primitive/cast (ptr i64) (mut budget)))]
+    (if (>= budget 0)
+        r
         ; The budget ran out: perhaps a cycle. Again, keeping track.
-        (do (set! (.cycles quick) true)
-            (let [r2 (equal-in? (primitive/cast (ptr Equal) (mut quick)) a b)]
-              (free! (mut (.parents quick)))
-              r2)))))
+        (let [(mut slow) (Equal :budget 0 :parents (HashMap::new [u64 u64] (malloc-allocator)) :cycles true)
+              r2 (equal-in? (primitive/cast (ptr Equal) (mut slow)) a b)]
+          (free! (mut (.parents slow)))
+          r2))))
 
 (defn rt-eqv :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (bool (eqv? a b)))
 (defn rt-equal :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (bool (equal? a b)))
+
+(defn rt-memq :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (l0 u64)] (-> u64)
+  (let [(mut l) l0]
+    (block :done
+      (while (o/pair? l)
+        (when (= (o/car l) x) (return-from :done l))
+        (set! l (o/cdr l)))
+      (if (= l o/NULL) o/FALSE (wrong ctx "car" "not a pair" l)))))
+
+(defn rt-assq-try :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (l0 u64)] (-> u64)
+  (let [(mut l) l0]
+    (block :done
+      (while (o/pair? l)
+        (let [p1 (o/pair-address l)
+              e1 (load p1)
+              l2 (load (index p1 1))]
+          (unless (and (o/pair? e1) (o/pair? l2)) (break))
+          (let [p2 (o/pair-address l2)
+                e2 (load p2)
+                l3 (load (index p2 1))]
+            (when (= (o/car e1) x) (return-from :done e1))
+            (unless (and (o/pair? e2) (o/pair? l3))
+              (set! l l2) (break))
+            (let [p3 (o/pair-address l3)
+                  e3 (load p3)
+                  l4 (load (index p3 1))]
+              (when (= (o/car e2) x) (return-from :done e2))
+              (unless (and (o/pair? e3) (o/pair? l4))
+                (set! l l3) (break))
+              (let [p4 (o/pair-address l4)
+                    e4 (load p4)
+                    l5 (load (index p4 1))]
+                (when (= (o/car e3) x) (return-from :done e3))
+                (unless (o/pair? e4) (return-from :done o/UNDEFINED))
+                (when (= (o/car e4) x) (return-from :done e4))
+                (set! l l5))))))
+      (while (o/pair? l)
+        (let [p (o/pair-address l)
+              e (load p)
+              nxt (load (index p 1))]
+          (unless (o/pair? e) (return-from :done o/UNDEFINED))
+          (when (= (o/car e) x) (return-from :done e))
+          (set! l nxt)))
+      (if (= l o/NULL) o/FALSE o/UNDEFINED))))
+
+(defn rt-assq :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (l0 u64)] (-> u64)
+  (let [(mut l) l0]
+    (block :done
+      (while (o/pair? l)
+        (let [e (o/car l)]
+          (unless (o/pair? e) (return-from :done (wrong ctx "caar" "not a pair" l)))
+          (when (= (o/car e) x) (return-from :done e)))
+        (set! l (o/cdr l)))
+      (if (= l o/NULL) o/FALSE (wrong ctx "caar" "not a pair" l)))))
 (defn rt-number? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (bool (ar/number? x)))
 
 ;;; ---- pairs ----
@@ -117,6 +212,25 @@
 (defn rt-car :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (if (o/pair? x) (o/car x) (not-pair ctx "car" x)))
 (defn rt-cdr :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (if (o/pair? x) (o/cdr x) (not-pair ctx "cdr" x)))
 
+;;; ---- weak pairs and ephemerons (heap.coil) ----
+
+(defn rt-weak-cons :cc (cc/C) [(ctx (ptr h/Ctx)) (k u64) (v u64)] (-> u64) (h/weak-object! ctx o/KIND-WEAK-PAIR k v))
+(defn rt-ephemeron-cons :cc (cc/C) [(ctx (ptr h/Ctx)) (k u64) (v u64)] (-> u64) (h/weak-object! ctx o/KIND-EPHEMERON k v))
+
+(defn weak-object? [(x u64)] (-> bool) (or (o/weak-pair? x) (o/ephemeron? x)))
+
+(defn not-weak [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64)] (-> u64)
+  (wrong ctx who "not a weak pair or ephemeron" x))
+
+(defn rt-weak-car :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (weak-object? x) (load (h/weak-key-slot x)) (not-weak ctx "weak-car" x)))
+(defn rt-weak-cdr :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (weak-object? x) (load (h/weak-value-slot x)) (not-weak ctx "weak-cdr" x)))
+(defn rt-set-weak-car! :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (v u64)] (-> u64)
+  (if (weak-object? x) (do (h/weak-set! ctx x true v) o/UNSPECIFIED) (not-weak ctx "set-weak-car!" x)))
+(defn rt-set-weak-cdr! :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (v u64)] (-> u64)
+  (if (weak-object? x) (do (h/weak-set! ctx x false v) o/UNSPECIFIED) (not-weak ctx "set-weak-cdr!" x)))
+
 (defn path [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64) (first-car bool) (second-car bool)] (-> u64)
   (if (and (o/pair? x) (o/pair? (if first-car (o/car x) (o/cdr x))))
       (let [y (if first-car (o/car x) (o/cdr x))] (if second-car (o/car y) (o/cdr y)))
@@ -127,17 +241,33 @@
 (defn rt-cdar :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (path ctx "cdar" x true false))
 (defn rt-cddr :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (path ctx "cddr" x false false))
 
+(defn path3 [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64) (third-car bool)] (-> u64)
+  (if (o/pair? x)
+      (let [y (o/cdr x)]
+        (if (o/pair? y)
+            (let [z (o/cdr y)]
+              (if (o/pair? z)
+                  (if third-car (o/car z) (o/cdr z))
+                  (not-pair ctx who z)))
+            (not-pair ctx who y)))
+      (not-pair ctx who x)))
+
+(defn rt-caddr :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (path3 ctx "caddr" x true))
+(defn rt-cdddr :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (path3 ctx "cdddr" x false))
+
 (defn rt-set-car! :cc (cc/C) [(ctx (ptr h/Ctx)) (p u64) (v u64)] (-> u64)
   (cond (not (o/pair? p)) (not-pair ctx "set-car!" p)
         (not (d/mutable? ctx p)) (wrong ctx "set-car!" "a literal pair cannot be changed" p)
-        :else (do (o/set-car! p v) o/UNSPECIFIED)))
+        :else (do (o/set-car! p v) (h/write-barrier! ctx p (o/pair-address p) v) o/UNSPECIFIED)))
 
 (defn rt-set-cdr! :cc (cc/C) [(ctx (ptr h/Ctx)) (p u64) (v u64)] (-> u64)
   (cond (not (o/pair? p)) (not-pair ctx "set-cdr!" p)
         (not (d/mutable? ctx p)) (wrong ctx "set-cdr!" "a literal pair cannot be changed" p)
-        :else (do (o/set-cdr! p v) o/UNSPECIFIED)))
+        :else (do (o/set-cdr! p v) (h/write-barrier! ctx p (index (o/pair-address p) 1) v) o/UNSPECIFIED)))
 
 ;;; ---- numbers ----
+
+(defn rt-box-float :cc (cc/C) [(ctx (ptr h/Ctx)) (x f64)] (-> u64) (flo ctx x))
 
 (defn rt-add :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/binary ctx ar/ADD "+" a b))
 (defn rt-sub :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (ar/binary ctx ar/SUB "-" a b))
@@ -164,6 +294,12 @@
       (signed ctx "zero?" x 0)))
 (defn rt-positive? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (signed ctx "positive?" x 1))
 (defn rt-negative? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64) (signed ctx "negative?" x -1))
+(defn rt-abs :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (let [s (ar/sign ctx "abs" x)]
+    (cond (= s 2) (wrong ctx "abs" "not a number" x)
+          (= s 3) (wrong ctx "abs" "not a real number" x)
+          (< s 0) (ar/binary ctx ar/SUB "abs" (o/fixnum 0) x)
+          :else x)))
 
 (defn parity [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64) (odd bool)] (-> u64)
   (if (ar/integer? x)
@@ -185,6 +321,9 @@
       (wrong ctx "integer->char" "not a Unicode scalar value" n)))
 (defn rt-char-eq :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (wrong ctx "char=?" "not a character" (if (o/char? a) b a)))
 (defn rt-char-lt :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (wrong ctx "char<?" "not a character" (if (o/char? a) b a)))
+(defn rt-char-le :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (wrong ctx "char<=?" "not a character" (if (o/char? a) b a)))
+(defn rt-char-gt :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (wrong ctx "char>?" "not a character" (if (o/char? a) b a)))
+(defn rt-char-ge :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (wrong ctx "char>=?" "not a character" (if (o/char? a) b a)))
 
 ;;; ---- strings and vectors ----
 
@@ -205,20 +344,135 @@
   (cond (not (o/vector? v)) (wrong ctx "vector-set!" "not a vector" v)
         (not (d/mutable? ctx v)) (wrong ctx "vector-set!" "a literal vector cannot be changed" v)
         (not (index-ok? i (o/vector-length v))) (wrong ctx "vector-set!" "index out of range" i)
-        :else (do (o/vector-set! v (o/fixnum-value i) x) o/UNSPECIFIED)))
+        :else (do (let [idx (o/fixnum-value i)]
+                    (o/vector-set! v idx x)
+                    (h/write-barrier! ctx v (index (o/vector-data v) idx) x))
+                  o/UNSPECIFIED)))
 
 (defn length-ok? [(n u64)] (-> bool) (and (o/fixnum? n) (>= (o/fixnum-value n) 0)))
+
+;;; The end of a range of a sequence of `len` elements: `end`, or `len` if
+;;; `end` is #f; -1 if the range from `start` is not within it.
+(defn range-end [(start u64) (end u64) (len i64)] (-> i64)
+  (let [e (if (= end o/FALSE) (o/fixnum len) end)]
+    (if (and (o/fixnum? start) (o/fixnum? e)
+             (<= 0 (o/fixnum-value start)) (<= (o/fixnum-value start) (o/fixnum-value e))
+             (<= (o/fixnum-value e) len))
+        (o/fixnum-value e)
+        -1)))
+
+;;; (vector-copy v start end), `end` #f for the vector's end.
+(defn rt-vector-copy :cc (cc/C) [(ctx (ptr h/Ctx)) (v u64) (start u64) (end u64)] (-> u64)
+  (if (not (o/vector? v))
+      (wrong ctx "vector-copy" "not a vector" v)
+      (let [e (range-end start end (o/vector-length v))]
+        (if (< e 0)
+            (wrong ctx "vector-copy" "a range out of bounds" (h/cons! ctx start end))
+            (let [s (o/fixnum-value start)
+                  n (- e s)
+                  mark (h/root-mark ctx)
+                  rv (h/protect! ctx v)
+                  p (h/heap-words! ctx (o/words-of o/KIND-VECTOR n))
+                  out (o/object-value p)
+                  src (h/protected ctx rv)]
+              (store! p (o/header o/KIND-VECTOR n 0))
+              (if (= n 0)
+                  (store! (index p 1) o/UNSPECIFIED)
+                  (h/copy-values! ctx out (o/vector-data out) (index (o/vector-data src) s) n))
+              (h/release! ctx mark)
+              out)))))
+
+;;; (vector-append a b): one allocation, and each part copied in, where the
+;;; general case made a vector, filled it, then copied each part by a call.
+(defn rt-vector-append2 :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64)
+  (cond
+    (not (o/vector? a)) (wrong ctx "vector-append" "not a vector" a)
+    (not (o/vector? b)) (wrong ctx "vector-append" "not a vector" b)
+    :else
+      (let [na (o/vector-length a)
+            nb (o/vector-length b)
+            n (+ na nb)
+            mark (h/root-mark ctx)
+            ra (h/protect! ctx a)
+            rb (h/protect! ctx b)
+            p (h/heap-words! ctx (o/words-of o/KIND-VECTOR n))
+            out (o/object-value p)
+            src-a (h/protected ctx ra)
+            src-b (h/protected ctx rb)]
+        (store! p (o/header o/KIND-VECTOR n 0))
+        (if (= n 0)
+            (store! (index p 1) o/UNSPECIFIED)
+            (do (h/copy-values! ctx out (o/vector-data out) (o/vector-data src-a) na)
+                (h/copy-values! ctx out (index (o/vector-data out) na) (o/vector-data src-b) nb)))
+        (h/release! ctx mark)
+        out)))
+
+;;; (vector-copy! to at from start end), `end` #f for from's end.
+(defn rt-vector-copy! :cc (cc/C) [(ctx (ptr h/Ctx)) (to u64) (at u64) (from u64) (start u64) (end u64)] (-> u64)
+  (cond
+    (not (o/vector? to)) (wrong ctx "vector-copy!" "not a vector" to)
+    (not (d/mutable? ctx to)) (wrong ctx "vector-copy!" "a literal vector cannot be changed" to)
+    (not (o/vector? from)) (wrong ctx "vector-copy!" "not a vector" from)
+    :else
+      (let [e (range-end start end (o/vector-length from))]
+        (if (< e 0)
+            (wrong ctx "vector-copy!" "a range out of bounds" (h/cons! ctx start end))
+            (let [s (o/fixnum-value start)
+                  n (- e s)]
+              (if (not (and (o/fixnum? at) (<= 0 (o/fixnum-value at))
+                            (<= (+ (o/fixnum-value at) n) (o/vector-length to))))
+                  (wrong ctx "vector-copy!" "no room at that index" at)
+                  (do (h/copy-values! ctx to (index (o/vector-data to) (o/fixnum-value at))
+                                      (index (o/vector-data from) s) n)
+                      o/UNSPECIFIED)))))))
 
 (defn rt-make-vector :cc (cc/C) [(ctx (ptr h/Ctx)) (n u64) (fill u64)] (-> u64)
   (if (length-ok? n)
       (let [mark (h/root-mark ctx)
             f (h/protect! ctx fill)
-            v (h/object! ctx o/KIND-VECTOR (o/fixnum-value n) 0)
+            count (o/fixnum-value n)
+            words (o/words-of o/KIND-VECTOR count)
+            p (h/heap-words! ctx words)
             x (h/protected ctx f)]
-        (for i (range 0 (o/fixnum-value n)) (o/vector-set! v i x))
+        (store! p (o/header o/KIND-VECTOR count 0))
+        (for i (range 1 words) (store! (index p i) x))
         (h/release! ctx mark)
-        v)
+        (o/object-value p))
       (wrong ctx "make-vector" "not a length" n)))
+
+;;; The incoming values stay in the call frame if reservation collects.
+(defn rt-vector-args :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
+  (let [count (cast i64 n)
+        args (index fp 1)]
+    (set! (.top ctx) (index args count))
+    (let [p (h/heap-words! ctx (o/words-of o/KIND-VECTOR count))
+          v (o/object-value p)]
+      (store! p (o/header o/KIND-VECTOR count 0))
+      (if (= count 0)
+          (store! (index p 1) o/UNSPECIFIED)
+          (h/copy-bytes! (primitive/cast (ptr u8) (o/vector-data v))
+                         (primitive/cast (ptr u8) args) (* 8 count)))
+      v)))
+
+(defn rt-list-to-vector :cc (cc/C) [(ctx (ptr h/Ctx)) (list u64)] (-> u64)
+  (let [(mut count) 0 (mut rest) list]
+    (while (o/pair? rest)
+      (set! count (+ count 1))
+      (set! rest (o/cdr rest)))
+    (if (!= rest o/NULL)
+        (wrong ctx "list->vector" "not a proper list" list)
+        (let [mark (h/root-mark ctx)
+              root (h/protect! ctx list)
+              p (h/heap-words! ctx (o/words-of o/KIND-VECTOR count))
+              v (o/object-value p)]
+          (store! p (o/header o/KIND-VECTOR count 0))
+          (when (= count 0) (store! (index p 1) o/UNSPECIFIED))
+          (set! rest (h/protected ctx root))
+          (for i (range 0 count)
+            (o/vector-set! v i (o/car rest))
+            (set! rest (o/cdr rest)))
+          (h/release! ctx mark)
+          v))))
 
 (defn rt-make-vector1 :cc (cc/C) [(ctx (ptr h/Ctx)) (n u64)] (-> u64) (rt-make-vector ctx n o/FALSE))
 
@@ -245,25 +499,32 @@
     (h/release! ctx mark)
     b))
 
+(defn rt-alloc-flonum :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
+  (h/raw-object! ctx o/KIND-FLONUM 0 0))
+
 ;;; The arguments from slot `from` on, as a list, stored in slot `from`
 ;;; (the frame holds `n` arguments from slot 1).
 (defn rt-rest :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (from u64) (n u64)] (-> u64)
   (let [first (primitive/cast i64 from)
         last (+ 1 (primitive/cast i64 n))]
-    (set! (.top ctx) (index fp (if (> last first) last first)))
-    (let [mark (h/root-mark ctx)
-          acc (h/protect! ctx o/NULL)
-          (mut i) (- last 1)]
-      (while (>= i first)
-        (h/set-protected! ctx acc (h/cons! ctx (load (index fp i)) (h/protected ctx acc)))
-        (set! i (- i 1)))
-      (store! (index fp first) (h/protected ctx acc))
-      (h/release! ctx mark)
+    (let [count (- last first)
+          (mut result) o/NULL]
+      (when (> count 0)
+        ; The arguments remain roots if reserving the whole spine collects.
+        (set! (.top ctx) (index fp last))
+        (let [pairs (h/heap-words! ctx (* 2 count))]
+          (for i (range 0 count)
+            (let [pair (index pairs (* 2 i))]
+              (store! pair (load (index fp (+ first i))))
+              (store! (index pair 1)
+                      (if (= (+ i 1) count) o/NULL (o/pair-value (index pair 2))))))
+          (set! result (o/pair-value pairs))))
+      (store! (index fp first) result)
       o/UNSPECIFIED)))
 
 (defn rt-arity :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
   (set! (.top ctx) (index fp (+ 1 (primitive/cast i64 n))))
-  (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
+  (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
     (str/format! (mut sb) "a procedure was called with {} arguments, which it does not take" n)
     (err/raise! ctx (err/message-irritant ctx "apply" (finish! (mut sb)) (load fp)))))
 
@@ -294,7 +555,7 @@
 ;;; What the raise handler is until the library has one: the error reported, and the program stopped.
 (defn rt-uncaught :cc (cc/C) [(ctx (ptr h/Ctx)) (condition u64)] (-> u64)
   (fmt (io/stderr) "Error: {}\n" (err/describe condition))
-  (os/exit (: 70 i32))
+  (libc/exit (: 70 i32))
   o/UNSPECIFIED)
 
 ;;; ---- control ----
@@ -330,90 +591,166 @@
                     (set! p (o/cdr p))))
                 (o/fixnum total)))))))
 
-;;; The code continuations run: set when the runtime starts.
+;;; The continuation entry and the dynamic-wind state are set at boot.
 (def REINSTATE (var-static u64 0))
+(def WINDERS (var-static u64 0))
+(def WIND-TO (var-static u64 0))
 
-(defn set-reinstate-code! [(code u64)] (-> void) (set REINSTATE code))
+(defn set-continuation-entries! [(code u64) (winders u64) (wind-to u64)] (-> void)
+  (set REINSTATE code)
+  (set WINDERS winders)
+  (set WIND-TO wind-to))
 
-;;; How far below the deepest frame copied the copy reaches, for what the
-;;; frames below save there.
-(const NATIVE-MARGIN 1024)
+(const JUMP-BYTES 512)
+(const NATIVE-DATA 24)
+;;; A single allocation holds the snapshots, continuation and its procedure.
+;;; The Scheme stack and the winders cell are roots until the allocation
+;;; completes. No later allocation can see these objects partially filled.
+(defn snapshot! [(ctx (ptr h/Ctx)) (jump (ptr u8)) (low u64)] (-> u64)
+  (let [stack-words (/ (- (primitive/cast i64 (.top ctx)) (primitive/cast i64 (.stack-base ctx))) 8)
+        high (.native-base ctx)
+        native-bytes (cast i64 (- high low))
+        bytes (+ NATIVE-DATA native-bytes)
+        sw (o/words-of o/KIND-VECTOR stack-words)
+        nw (o/words-of o/KIND-BYTEVECTOR bytes)
+        kw (o/words-of o/KIND-CONTINUATION 0)
+        cw (o/words-of o/KIND-CLOSURE 1)
+        start (h/heap-words! ctx (+ (+ sw nw) (+ kw cw)))
+        native-start (index start sw)
+        k-start (index native-start nw)
+        proc-start (index k-start kw)
+        stack (o/object-value start)
+        native (o/object-value native-start)
+        k (o/object-value k-start)
+        proc (o/object-value proc-start)
+        data (o/bytevector-data native)]
+    (store! start (o/header o/KIND-VECTOR stack-words 0))
+    (store! native-start (o/header o/KIND-BYTEVECTOR bytes 0))
+    (store! k-start (o/header o/KIND-CONTINUATION 0 0))
+    (store! proc-start (o/header o/KIND-CLOSURE 1 0))
+    (h/copy-bytes! (primitive/cast (ptr u8) (o/vector-data stack))
+                   (primitive/cast (ptr u8) (.stack-base ctx)) (* stack-words 8))
+    (store! (primitive/cast (ptr u64) data) low)
+    (store! (primitive/cast (ptr u64) (primitive/index data 8)) high)
+    ; The jump buffer is in the native stack image. Keep its address so
+    ; _longjmp can read it where _setjmp originally wrote it.
+    (store! (primitive/cast (ptr u64) (primitive/index data 16)) (primitive/cast u64 jump))
+    (h/copy-bytes! (primitive/index data NATIVE-DATA) (primitive/cast (ptr u8) low) native-bytes)
+    (o/set-continuation-stack! k stack)
+    (o/set-continuation-native! k native)
+    (o/set-continuation-winders! k (o/cell-value (get WINDERS)))
+    (o/set-closure-code! proc (get REINSTATE))
+    (o/closure-set! proc 0 k)
+    proc))
 
-;;; (call/cc f), its frame at fp: [self, f]. The Scheme stack up to this
-;;; frame, the native stack from here up to where Scheme was entered, and
-;;; the registers (setjmp's) kept in a continuation, and a procedure that
-;;; goes back to it returned. That procedure, when called, puts both stacks
-;;; back and longjmps here, so this returns again: with the value, and
-;;; `(.aux ctx)` set to 1 to say so.
-(defn rt-capture :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64))] (-> u64)
-  (set! (.top ctx) (index fp 2))
+;;; Returns once with the continuation procedure and again when that
+;;; procedure is invoked, with the delivered values and AUX set to 1.
+(defn capture! :inline (Never) [(ctx (ptr h/Ctx))] (-> u64)
+  (let [jump (primitive/cast (ptr u8) (primitive/alloc-stack-bytes (cast u64 JUMP-BYTES)))]
+    (if (!= (esc/_setjmp jump) 0)
+        (let [c (primitive/cast (ptr h/Ctx) (load-volatile-ctx))]
+          (set! (.aux c) 1)
+          (.scratch c))
+        (snapshot! ctx jump (stack-address)))))
+
+(defn rt-capture :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
+  (if (!= n 1)
+      (rt-arity ctx fp n)
+      (do
+        (set! (.top ctx) (index fp 2))
+        (set! (.aux ctx) 0)
+        (let [f (load (index fp 1))]
+          (cond (not (o/closure? f))
+                (wrong ctx "call-with-current-continuation" "not a procedure" f)
+                (tc/accepts? (code/certificate (o/closure-code f)) 1 0)
+                  (let [token (h/object! ctx o/KIND-TAIL-TOKEN 0 0)]
+                    (o/set-tail-token-saved! token o/FALSE)
+                    (o/set-tail-token-winders! token (o/cell-value (get WINDERS)))
+                    token)
+                :else (capture! ctx))))))
+
+;;; Reify the marker immediately before a handoff that can expose its
+;;; identity. The forwarding tail call has the original return target.
+;;; An inner continuation can retain the token and reenter this handoff, so
+;;; memoize the exposed procedure on the token itself.
+(defn rt-capture-forward :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64) (slot u64)] (-> u64)
+  (set! (.top ctx) (index fp (+ 1 (cast i64 n))))
   (set! (.aux ctx) 0)
-  (let [f (load (index fp 1))]
-    (if (not (o/closure? f))
-        (wrong ctx "call-with-current-continuation" "not a procedure" f)
-        (let [jump (primitive/alloc-stack-bytes (: 512 u64))]
-          (if (!= (esc/_setjmp (primitive/cast (ptr u8) jump)) 0)
-              (let [c (primitive/cast (ptr h/Ctx) (load-volatile-ctx))]
-                (set! (.aux c) 1)
-                (.scratch c))
-              (do (save-ctx! ctx)
-                  (let [low (- (stack-address) NATIVE-MARGIN)
-                        high (.native-base ctx)
-                        native-bytes (cast i64 (- high low))
-                        words (/ (- (primitive/cast i64 fp) (primitive/cast i64 (.stack-base ctx))) 8)
-                        stack-words (+ words 2)
-                        mark (h/root-mark ctx)
-                        rs (h/protect! ctx (h/object! ctx o/KIND-VECTOR stack-words 0))
-                        ; Every byte of it is written below, so it is not cleared first.
-                        rn (h/protect! ctx (h/raw-object! ctx o/KIND-BYTEVECTOR (+ (+ 512 24) native-bytes) 0))
-                        k (h/object! ctx o/KIND-CONTINUATION 0 0)
-                        base (.stack-base ctx)
-                        stack (h/protected ctx rs)
-                        native (h/protected ctx rn)]
-                    (for i (range 0 stack-words) (o/vector-set! stack i (load (index base i))))
-                    ; The bytevector: low, high, jump buffer, then the native stack.
-                    (let [data (o/bytevector-data native)]
-                      (store! (primitive/cast (ptr u64) data) low)
-                      (store! (primitive/cast (ptr u64) (primitive/index data 8)) high)
-                      (store! (primitive/cast (ptr u64) (primitive/index data 16)) (cast u64 stack-words))
-                      (h/copy-bytes! (primitive/index data 24) (primitive/cast (ptr u8) jump) 512)
-                      (h/copy-bytes! (primitive/index data (+ 24 512)) (primitive/cast (ptr u8) low) native-bytes))
-                    (o/set-continuation-stack! k stack)
-                    (o/set-continuation-native! k native)
-                    (let [rk (h/protect! ctx k)
-                          proc (h/object! ctx o/KIND-CLOSURE 1 0)]
-                      (o/set-closure-code! proc (get REINSTATE))
-                      (o/closure-set! proc 0 (h/protected ctx rk))
-                      (h/release! ctx mark)
-                      proc))))))))
+  (let [arg (index fp (+ 1 (cast i64 slot)))
+        saved (o/tail-token-saved (load arg))]
+    (if (!= saved o/FALSE)
+        saved
+        (let [k (capture! ctx)]
+          (when (= (.aux ctx) 0)
+            (let [token (load arg)]
+              (let [cont (o/closure-ref k 0)
+                    w (o/tail-token-winders token)]
+                (o/set-continuation-winders! cont w)
+                (h/write-barrier! ctx cont (primitive/cast (ptr u64) (primitive/iadd cont (primitive/cast u64 o/CONTINUATION-WINDERS))) w)
+                (o/set-tail-token-saved! token k)
+                (h/write-barrier! ctx token (primitive/cast (ptr u64) (primitive/iadd token (primitive/cast u64 o/TAIL-TOKEN-SAVED))) k))))
+          k))))
 
 ;;; The context, for code that runs again after a longjmp (whose locals are not to be trusted).
 (def SAVED-CTX (var-static u64 0))
 (defn save-ctx! [(ctx (ptr h/Ctx))] (-> void) (set SAVED-CTX (primitive/cast u64 ctx)))
 (defn load-volatile-ctx [] (-> u64) (get SAVED-CTX))
 
+;;; Wind before touching scratch or either stack. A winder is Scheme code
+;;; and can collect or invoke a continuation itself. The original frame
+;;; stays rooted below the helper's frame throughout.
+(defn wind-continuation! [(ctx (ptr h/Ctx)) (frame (ptr u64)) (winders u64)] (-> u64)
+  (if (not (fits? ctx frame 2))
+      (rt-stack-overflow ctx frame)
+      (let [f (o/cell-value (get WIND-TO))]
+        (if (not (o/closure? f))
+            (rt-not-procedure ctx f)
+            (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64 u64 u64 u64] u64)
+                                       (primitive/cast (ptr i8) (o/closure-code f)))]
+              (store! frame f)
+              (store! (index frame 1) winders)
+              (set! (.top ctx) (index frame 2))
+              (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 frame) f 1 winders 0 0 0))))))
+
+(defn rt-tail-return :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64))] (-> u64)
+  (let [end (index fp 2)
+        winders (o/tail-token-winders (load fp))]
+    (set! (.top ctx) end)
+    (if (= winders (o/cell-value (get WINDERS)))
+        (load (index fp 1))
+        (let [v (wind-continuation! ctx end winders)]
+          (if (= v err/ERROR) v (load (index fp 1)))))))
+
 ;;; A continuation procedure called with its n values at fp[1…]: the value
 ;;; (one, or several as a values object) put in `(.scratch ctx)`, the Scheme
 ;;; stack put back, then the native stack, and a longjmp to the capture.
 (defn rt-reinstate :cc (cc/C) [(ctx (ptr h/Ctx)) (fp (ptr u64)) (n u64)] (-> u64)
-  (let [count (primitive/cast i64 n)]
-    (set! (.top ctx) (index fp (+ 1 count)))
-    (set! (.scratch ctx)
-          (if (= count 1)
-              (load (index fp 1))
-              (let [mv (h/object! ctx o/KIND-VALUES count 0)]
-                (for i (range 0 count) (o/values-set! mv i (load (index fp (+ 1 i)))))
-                mv)))
-    (let [k (o/closure-ref (load fp) 0)
-          stack (o/continuation-stack k)
-          native (o/continuation-native k)
-          base (.stack-base ctx)
-          words (o/vector-length stack)]
-      (for i (range 0 words) (store! (index base i) (o/vector-ref stack i)))
-      (set! (.top ctx) (index base words))
-      (save-ctx! ctx)
-      (restore-native! native)
-      o/UNSPECIFIED)))
+  (block :reinstate
+    (let [count (primitive/cast i64 n)
+          end (index fp (+ 1 count))
+          winders (o/continuation-winders (o/closure-ref (load fp) 0))]
+      (set! (.top ctx) end)
+      (when (!= winders (o/cell-value (get WINDERS)))
+        (let [r (wind-continuation! ctx end winders)]
+          (when (= r err/ERROR) (return-from :reinstate r))))
+      (set! (.top ctx) end)
+      (set! (.scratch ctx)
+            (if (= count 1)
+                (load (index fp 1))
+                (let [mv (h/object! ctx o/KIND-VALUES count 0)]
+                  (for i (range 0 count) (o/values-set! mv i (load (index fp (+ 1 i)))))
+                  mv)))
+      (let [k (o/closure-ref (load fp) 0)
+            stack (o/continuation-stack k)
+            native (o/continuation-native k)
+            base (.stack-base ctx)
+            words (o/vector-length stack)]
+        (h/copy-bytes! (primitive/cast (ptr u8) base)
+                       (primitive/cast (ptr u8) (o/vector-data stack)) (* words 8))
+        (set! (.top ctx) (index base words))
+        (save-ctx! ctx)
+        (restore-native! native)
+        o/UNSPECIFIED))))
 
 ;;; Where the native stack is now: the address of a local in a frame of its
 ;;; own, below its caller's.
@@ -422,18 +759,15 @@
     (primitive/volatile-store! (primitive/cast (ptr u64) (mut marker)) 1)
     (primitive/cast u64 (primitive/cast (ptr u64) (mut marker)))))
 
-;;; Copies a continuation's native stack back where it was, from below it,
-;;; and jumps into it: frames of a page each are made until one is below
-;;; the region to copy over, and the copy made from there.
+;;; Restore from below the saved stack. Make stack frames one page at a
+;;; time until there is room to execute the copier beneath the saved image.
 (defn restore-native! :inline (Never) [(native u64)] (-> void)
-  ; The pad only takes up room: it is never read, so it is not cleared.
   (let [pad (primitive/alloc-stack-bytes (: 4096 u64))
         here (primitive/cast u64 pad)
         low (load (primitive/cast (ptr u64) (o/bytevector-data native)))]
     (primitive/volatile-store! (primitive/cast (ptr u8) pad) (: 1 u8))
     (if (> here (- low 8192))
         (do (restore-native! native)
-            ; Not a tail call: each level must keep its frame.
             (panic "scheme: a continuation returned to the code reinstating it"))
         (copy-and-jump! native))))
 
@@ -441,14 +775,25 @@
   (let [data (o/bytevector-data native)
         low (load (primitive/cast (ptr u64) data))
         high (load (primitive/cast (ptr u64) (primitive/index data 8)))
-        jump (primitive/alloc-stack-bytes (: 512 u64))]
-    (when (> (primitive/cast u64 jump) low) (panic "scheme: a continuation's stack would be copied over the code copying it"))
-    ; The jump buffer first, out of the bytevector (which the copy does not touch).
-    (h/copy-bytes! (primitive/cast (ptr u8) jump) (primitive/index data 24) 512)
-    (h/copy-bytes! (primitive/cast (ptr u8) low) (primitive/index data (+ 24 512)) (cast i64 (- high low)))
+        jump (load (primitive/cast (ptr u64) (primitive/index data 16)))
+        (mut marker) (: 0 u64)]
+    (primitive/volatile-store! (primitive/cast (ptr u64) (mut marker)) 1)
+    (when (>= (primitive/cast u64 (primitive/cast (ptr u64) (mut marker))) low)
+      (panic "scheme: a continuation's stack would be copied over the code copying it"))
+    (h/copy-bytes! (primitive/cast (ptr u8) low) (primitive/index data NATIVE-DATA) (cast i64 (- high low)))
     (esc/_longjmp (primitive/cast (ptr u8) jump) 1)))
 
 ;;; ---- values ----
+
+(defn rt-values2 :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64)
+  (let [mark (h/root-mark ctx)
+        ra (h/protect! ctx a)
+        rb (h/protect! ctx b)
+        mv (h/object! ctx o/KIND-VALUES 2 0)]
+    (o/values-set! mv 0 (h/protected ctx ra))
+    (o/values-set! mv 1 (h/protected ctx rb))
+    (h/release! ctx mark)
+    mv))
 
 (defn rt-values-list :cc (cc/C) [(ctx (ptr h/Ctx)) (l u64)] (-> u64)
   (let [n (d/list-length l)]
@@ -474,15 +819,54 @@
         (let [l (h/protected ctx acc)] (h/release! ctx mark) l))
       (h/cons! ctx v o/NULL)))
 
+;;; A watched global cell is about to change. With SCHEME_GUARD_LOG set,
+;;; each change says how many compiled procedures it sends to their slow
+;;; paths.
+(defn invalidate-cell! [(ctx (ptr h/Ctx)) (cell u64)] (-> void)
+  (when (!= (primitive/cast u64 (libc/getenv c"SCHEME_GUARD_LOG")) 0)
+    (let [nm (o/cell-name cell)]
+      (eprintln "scheme: guard: {} changed, {} procedures rely on it"
+                (if (o/symbol? nm) (d/symbol-text nm) "?") (h/guard-dependents ctx cell))))
+  (h/guard-invalidate! ctx cell))
+
+;;; Compiled set! and define of a watched global.
+(defn rt-invalidate-cell :cc (cc/C) [(ctx (ptr h/Ctx)) (cell u64)] (-> u64)
+  (invalidate-cell! ctx cell)
+  o/UNSPECIFIED)
+
 ;;; ---- records ----
 
+;;; A record type's part (its ancestors, then itself) is padded to at least this
+;;; many elements, so whether a record descends from a type at a depth below it
+;;; is the one compare at that index, with no bound to check. The padding is
+;;; UNDEFINED, which no variable holds once defined: a type read from one never
+;;; matches it.
+(const RECORD-TYPE-MIN-PART 8)
+
 (defn rt-make-record-type :cc (cc/C) [(ctx (ptr h/Ctx)) (name u64) (fields u64)] (-> u64)
+  (rt-make-record-subtype ctx name fields o/FALSE))
+
+;;; A record type descended from `parent` (a record type), or a root type if
+;;; `parent` is #f. Its part lists its ancestors and then itself.
+(defn rt-make-record-subtype :cc (cc/C) [(ctx (ptr h/Ctx)) (name u64) (fields u64) (parent u64)] (-> u64)
+  (when (and (!= parent o/FALSE) (not (o/record-type? parent)))
+    (wrong ctx "%make-record-subtype" "not a record type" parent))
   (let [mark (h/root-mark ctx)
         rn (h/protect! ctx name)
         rf (h/protect! ctx fields)
-        t (h/object! ctx o/KIND-RECORD-TYPE 0 0)]
+        rp (h/protect! ctx parent)
+        depth (if (= parent o/FALSE) 0 (+ (o/fixnum-value (o/record-type-depth parent)) 1))
+        size (if (< depth RECORD-TYPE-MIN-PART) RECORD-TYPE-MIN-PART (+ depth 1))
+        t (h/object! ctx o/KIND-RECORD-TYPE size 0)
+        p (h/protected ctx rp)]
     (o/set-record-type-name! t (h/protected ctx rn))
     (o/set-record-type-fields! t (h/protected ctx rf))
+    (o/set-record-type-depth! t (o/fixnum depth))
+    (for i (range 0 depth)
+      (o/record-type-set! t i (o/record-type-ref p i)))
+    (o/record-type-set! t depth t)
+    (for i (range (+ depth 1) size)
+      (o/record-type-set! t i o/UNDEFINED))
     (h/release! ctx mark)
     t))
 
@@ -500,6 +884,37 @@
 (defn rt-record-ref :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (type u64) (i u64)] (-> u64) (not-record ctx x type))
 (defn rt-record-set :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (type u64) (i u64) (v u64)] (-> u64) (not-record ctx x type))
 
+(defn record-slot-wrong [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64) (i u64)] (-> u64)
+  (cond (not (o/record? x)) (wrong ctx who "not a record" x)
+        :else (wrong ctx who "index out of range" i)))
+(defn rt-record-slot :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (i u64)] (-> u64)
+  (record-slot-wrong ctx "%record-slot" x i))
+(defn rt-record-slot-set :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (i u64) (v u64)] (-> u64)
+  (record-slot-wrong ctx "%record-slot-set!" x i))
+
+(defn fx-wraparound-wrong [(ctx (ptr h/Ctx)) (who (slice u8)) (a u64) (b u64)] (-> u64)
+  (if (o/fixnum? a) (wrong ctx who "not a fixnum" b) (wrong ctx who "not a fixnum" a)))
+(defn rt-fx-add-wraparound :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64)
+  (fx-wraparound-wrong ctx "fx+/wraparound" a b))
+(defn rt-fx-sub-wraparound :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64)
+  (fx-wraparound-wrong ctx "fx-/wraparound" a b))
+(defn rt-fx-mul-wraparound :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64)
+  (fx-wraparound-wrong ctx "fx*/wraparound" a b))
+(defn rt-fxsll-wraparound :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (n u64)] (-> u64)
+  (if (and (o/fixnum? a) (o/fixnum? n))
+      (wrong ctx "fxsll/wraparound" "a shift count out of range" n)
+      (fx-wraparound-wrong ctx "fxsll/wraparound" a n)))
+
+(defn fx-shift-wrong [(ctx (ptr h/Ctx)) (who (slice u8)) (a u64) (n u64)] (-> u64)
+  (cond
+    (not (o/fixnum? a)) (wrong ctx who "not a fixnum" a)
+    (or (not (o/fixnum? n)) (< (o/fixnum-value n) 0) (> (o/fixnum-value n) 63))
+      (wrong ctx who "an invalid shift count" n)
+    :else (wrong ctx who "fixnum overflow" a)))
+(defn rt-fxsll :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (n u64)] (-> u64) (fx-shift-wrong ctx "fxsll" a n))
+(defn rt-fxsra :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (n u64)] (-> u64) (fx-shift-wrong ctx "fxsra" a n))
+(defn rt-fxsrl :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (n u64)] (-> u64) (fx-shift-wrong ctx "fxsrl" a n))
+
 ;;; ---- errors ----
 
 (defn rt-make-error :cc (cc/C) [(ctx (ptr h/Ctx)) (message u64) (irritants u64)] (-> u64)
@@ -511,6 +926,8 @@
 
 (defn num-arg [(ctx (ptr h/Ctx)) (who (slice u8)) (x u64)] (-> bool) (ar/number? x))
 
+(defn rt-exact-integer? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (bool (and (ar/integer? x) (ar/exact? x))))
 (defn rt-exact? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
   (if (ar/number? x) (bool (ar/exact? x)) (wrong ctx "exact?" "not a number" x)))
 (defn rt-inexact? :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
@@ -541,6 +958,12 @@
 
 (defn rt-exact :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
   (if (ar/number? x) (ar/exact! ctx x) (wrong ctx "exact" "not a number" x)))
+
+(defn rt-flonum-check :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (o/flonum? x) x (wrong ctx "flonum" "not a flonum" x)))
+
+(defn rt-fixnum-check :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (o/fixnum? x) x (wrong ctx "fixnum" "not a fixnum" x)))
 
 (defn rt-inexact :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
   (if (ar/number? x) (ar/inexact! ctx x) (wrong ctx "inexact" "not a number" x)))
@@ -583,6 +1006,18 @@
 (defn rt-expt :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64) (e u64)] (-> u64)
   (cond (not (and (ar/number? b) (ar/number? e))) (wrong ctx "expt" "not a number" (if (ar/number? b) e b))
         (and (ar/exact? b) (o/fixnum? e)) (ar/expt-exact ctx b (o/fixnum-value e))
+        (and (o/flonum? b) (o/fixnum? e))
+          (let [ev (o/fixnum-value e)]
+            (if (and (>= ev 0) (<= ev 64))
+                (let [(mut res) 1.0
+                      (mut base) (d/flonum-value b)
+                      (mut n) ev]
+                  (while (> n 0)
+                    (when (!= (& n 1) 0) (set! res (* res base)))
+                    (set! n (>> n 1))
+                    (when (> n 0) (set! base (* base base))))
+                  (flo ctx res))
+                (flo ctx (math/pow (d/flonum-value b) (cast f64 ev)))))
         (and (ar/exact? b) (o/bignum? e))
           (cond (= b (o/fixnum 1)) b (= b (o/fixnum 0)) b
                 :else (err/raise! ctx (err/message-irritant ctx "expt" "the result is too large" e)))
@@ -590,15 +1025,7 @@
 
 (defn rt-exact-integer-sqrt :cc (cc/C) [(ctx (ptr h/Ctx)) (n u64)] (-> u64)
   (if (and (ar/exact-integer? n) (>= (ar/sign ctx "exact-integer-sqrt" n) 0))
-      (let [b (ar/to-big n)
-            s (ar/isqrt b)
-            r (big/sub b (big/mul s s))
-            mark (h/root-mark ctx)
-            rs (h/protect! ctx (ar/integer! ctx s false))
-            rr (h/protect! ctx (ar/integer! ctx r false))
-            pair (h/cons! ctx (h/protected ctx rs) (h/protected ctx rr))]
-        (h/release! ctx mark)
-        pair)
+      (ar/exact-integer-sqrt! ctx n)
       (wrong ctx "exact-integer-sqrt" "not a non-negative exact integer" n)))
 
 (defn rt-numerator :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
@@ -613,6 +1040,33 @@
 
 (defn rt-number-to-string :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (radix u64)] (-> u64)
   (cond (not (ar/number? x)) (wrong ctx "number->string" "not a number" x)
+        (o/fixnum? x)
+          (let [r (o/fixnum-value radix)]
+            (if (or (= r 10) (= r 16) (= r 8) (= r 2))
+                (let [n (o/fixnum-value x)
+                      mem (primitive/alloc-stack-bytes (: 272 u64))
+                      buf (primitive/cast (ptr u32) mem)
+                      (mut pos) 68
+                      neg (< n 0)
+                      (mut u) (if neg (primitive/isub (: 0 u64) (primitive/cast u64 n)) (primitive/cast u64 n))
+                      ur (primitive/cast u64 r)]
+                  (if (= u 0)
+                      (do (set! pos (- pos 1)) (store! (index buf pos) (: 48 u32)))
+                      (while (> u 0)
+                        (let [d (primitive/urem u ur)]
+                          (set! u (primitive/udiv u ur))
+                          (set! pos (- pos 1))
+                          (store! (index buf pos) (cast u32 (if (< d 10) (+ 48 d) (+ 87 d)))))))
+                  (when neg
+                    (set! pos (- pos 1))
+                    (store! (index buf pos) (: 45 u32)))
+                  (let [cnt (- 68 pos)
+                        s (h/raw-object! ctx o/KIND-STRING cnt 0)
+                        dst (o/string-data s)]
+                    (for i (range 0 cnt)
+                      (store! (index dst i) (load (index buf (+ pos i)))))
+                    s))
+                (d/string-from-utf8! ctx false (ar/to-text x r))))
         (or (o/flonum? x) (o/compnum? x)) (d/string-from-utf8! ctx false (w/text-of x w/MODE-DISPLAY))
         :else (d/string-from-utf8! ctx false (ar/to-text x (o/fixnum-value radix)))))
 
@@ -628,7 +1082,7 @@
   (if (o/symbol? s) (o/symbol-name s) (wrong ctx "symbol->string" "not a symbol" s)))
 
 (defn rt-string-to-symbol :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64)] (-> u64)
-  (if (o/string? s) (d/intern! ctx (d/utf8-of s)) (wrong ctx "string->symbol" "not a string" s)))
+  (if (o/string? s) (d/intern-string! ctx s) (wrong ctx "string->symbol" "not a string" s)))
 
 (defn string-arg? [(s u64)] (-> bool) (o/string? s))
 
@@ -643,32 +1097,72 @@
                 r (h/protect! ctx s)
                 a (o/fixnum-value start)
                 n (- (o/fixnum-value end) a)
-                out (h/object! ctx o/KIND-STRING n 0)
+                out (h/raw-object! ctx o/KIND-STRING n 0)
                 src (h/protected ctx r)]
-            (for i (range 0 n) (o/string-set! out i (o/string-ref src (+ a i))))
+            (d/copy-string-range! out 0 src a n)
             (h/release! ctx mark)
             out)))
 
 ;;; The strings of list `l` one after another.
+(defn rt-string-append2 :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64)
+  (cond (not (o/string? a)) (wrong ctx "string-append" "not a string" a)
+        (not (o/string? b)) (wrong ctx "string-append" "not a string" b)
+        :else
+          (let [na (o/string-length a) nb (o/string-length b)
+                mark (h/root-mark ctx)
+                ra (h/protect! ctx a)
+                rb (h/protect! ctx b)
+                out (h/raw-object! ctx o/KIND-STRING (+ na nb) 0)
+                sa (h/protected ctx ra)
+                sb (h/protected ctx rb)]
+            (d/copy-string-range! out 0 sa 0 na)
+            (d/copy-string-range! out na sb 0 nb)
+            (h/release! ctx mark)
+            out)))
+
+(defn rt-string-append3 :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64) (c u64)] (-> u64)
+  (cond (not (o/string? a)) (wrong ctx "string-append" "not a string" a)
+        (not (o/string? b)) (wrong ctx "string-append" "not a string" b)
+        (not (o/string? c)) (wrong ctx "string-append" "not a string" c)
+        :else
+          (let [na (o/string-length a) nb (o/string-length b) nc (o/string-length c)
+                mark (h/root-mark ctx)
+                ra (h/protect! ctx a)
+                rb (h/protect! ctx b)
+                rc (h/protect! ctx c)
+                out (h/raw-object! ctx o/KIND-STRING (+ (+ na nb) nc) 0)
+                sa (h/protected ctx ra)
+                sb (h/protected ctx rb)
+                sc (h/protected ctx rc)]
+            (d/copy-string-range! out 0 sa 0 na)
+            (d/copy-string-range! out na sb 0 nb)
+            (d/copy-string-range! out (+ na nb) sc 0 nc)
+            (h/release! ctx mark)
+            out)))
+
 (defn rt-string-append-list :cc (cc/C) [(ctx (ptr h/Ctx)) (l u64)] (-> u64)
-  (let [(mut total) 0 (mut p) l (mut bad) o/FALSE]
-    (while (o/pair? p)
-      (if (o/string? (o/car p)) (set! total (+ total (o/string-length (o/car p)))) (set! bad (o/car p)))
-      (set! p (o/cdr p)))
-    (if (!= bad o/FALSE)
-        (wrong ctx "string-append" "not a string" bad)
-        (let [mark (h/root-mark ctx)
-              r (h/protect! ctx l)
-              out (h/object! ctx o/KIND-STRING total 0)
-              (mut at) 0
-              (mut q) (h/protected ctx r)]
-          (while (o/pair? q)
-            (let [s (o/car q)]
-              (for i (range 0 (o/string-length s)) (o/string-set! out (+ at i) (o/string-ref s i)))
-              (set! at (+ at (o/string-length s))))
-            (set! q (o/cdr q)))
-          (h/release! ctx mark)
-          out))))
+  (block :append
+    (let [(mut total) 0 (mut p) l]
+      (while (o/pair? p)
+        (let [s (o/car p)]
+          (unless (o/string? s)
+            (return-from :append (wrong ctx "string-append" "not a string" s)))
+          (set! total (+ total (o/string-length s))))
+        (set! p (o/cdr p)))
+      (when (!= p o/NULL)
+        (return-from :append (wrong ctx "apply" "not a proper list" l)))
+      (let [mark (h/root-mark ctx)
+            r (h/protect! ctx l)
+            out (h/raw-object! ctx o/KIND-STRING total 0)
+            (mut at) 0
+            (mut q) (h/protected ctx r)]
+        (while (o/pair? q)
+          (let [s (o/car q) n (o/string-length s)]
+            (d/copy-string-range! out at s 0 n)
+            (set! at (+ at n)))
+          (set! q (o/cdr q)))
+        (h/release! ctx mark)
+        out))))
 
 ;;; -1, 0 or 1 as `a` sorts before, with or after `b`; folded first if `fold`.
 (defn rt-string-compare :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64) (fold u64)] (-> u64)
@@ -775,20 +1269,88 @@
 
 (defn rt-utf8-to-string :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64) (start u64) (end u64)] (-> u64)
   (if (o/bytevector? b)
-      (let [(mut bytes) (ArrayList::new [u8] (malloc-allocator))]
-        (for i (range (o/fixnum-value start) (o/fixnum-value end)) (push! (mut bytes) (o/bytevector-ref b i)))
-        (let [s (d/string-from-utf8! ctx false (slice bytes))]
-          (free! (mut bytes))
+      (let [from (o/fixnum-value start)
+            to (o/fixnum-value end)
+            n (- to from)
+            raw (primitive/index (o/bytevector-data b) from)
+            (mut ascii) true
+            (mut count) 0
+            (mut i) 0]
+        (while (< i n)
+          (let [b0 (cast i64 (load (primitive/index raw i)))]
+            (if (< b0 0x80)
+                (do (set! i (+ i 1)) (set! count (+ count 1)))
+                (do (set! ascii false)
+                    (let [step (cond (and (= (& b0 0xE0) 0xC0) (< (+ i 1) n) (= (& (cast i64 (load (primitive/index raw (+ i 1)))) 0xC0) 0x80)) 2
+                                     (and (= (& b0 0xF0) 0xE0) (< (+ i 2) n) (= (& (cast i64 (load (primitive/index raw (+ i 1)))) 0xC0) 0x80) (= (& (cast i64 (load (primitive/index raw (+ i 2)))) 0xC0) 0x80)) 3
+                                     (and (= (& b0 0xF8) 0xF0) (< (+ i 3) n) (= (& (cast i64 (load (primitive/index raw (+ i 1)))) 0xC0) 0x80) (= (& (cast i64 (load (primitive/index raw (+ i 2)))) 0xC0) 0x80) (= (& (cast i64 (load (primitive/index raw (+ i 3)))) 0xC0) 0x80)) 4
+                                     :else 1)]
+                      (set! i (+ i step))
+                      (set! count (+ count 1)))))))
+        (let [mark (h/root-mark ctx)
+              rb (h/protect! ctx b)
+              s (h/raw-object! ctx o/KIND-STRING count 0)
+              src (primitive/index (o/bytevector-data (h/protected ctx rb)) from)
+              dst (o/string-data s)]
+          (if ascii
+              (for j (range 0 count) (store! (primitive/index dst j) (cast u32 (load (primitive/index src j)))))
+              (let [(mut si) 0 (mut di) 0]
+                (while (< si n)
+                  (let [b0 (cast i64 (load (primitive/index src si)))]
+                    (cond
+                      (< b0 0x80)
+                        (do (store! (primitive/index dst di) (cast u32 b0)) (set! si (+ si 1)))
+                      (and (= (& b0 0xE0) 0xC0) (< (+ si 1) n) (= (& (cast i64 (load (primitive/index src (+ si 1)))) 0xC0) 0x80))
+                        (do (store! (primitive/index dst di) (cast u32 (| (<< (& b0 0x1F) 6) (& (cast i64 (load (primitive/index src (+ si 1)))) 0x3F)))) (set! si (+ si 2)))
+                      (and (= (& b0 0xF0) 0xE0) (< (+ si 2) n) (= (& (cast i64 (load (primitive/index src (+ si 1)))) 0xC0) 0x80) (= (& (cast i64 (load (primitive/index src (+ si 2)))) 0xC0) 0x80))
+                        (do (store! (primitive/index dst di) (cast u32 (| (| (<< (& b0 0x0F) 12) (<< (& (cast i64 (load (primitive/index src (+ si 1)))) 0x3F) 6)) (& (cast i64 (load (primitive/index src (+ si 2)))) 0x3F)))) (set! si (+ si 3)))
+                      (and (= (& b0 0xF8) 0xF0) (< (+ si 3) n) (= (& (cast i64 (load (primitive/index src (+ si 1)))) 0xC0) 0x80) (= (& (cast i64 (load (primitive/index src (+ si 2)))) 0xC0) 0x80) (= (& (cast i64 (load (primitive/index src (+ si 3)))) 0xC0) 0x80))
+                        (do (store! (primitive/index dst di) (cast u32 (| (| (<< (& b0 0x07) 18) (<< (& (cast i64 (load (primitive/index src (+ si 1)))) 0x3F) 12)) (| (<< (& (cast i64 (load (primitive/index src (+ si 2)))) 0x3F) 6) (& (cast i64 (load (primitive/index src (+ si 3)))) 0x3F))))) (set! si (+ si 4)))
+                      :else (do (store! (primitive/index dst di) (: 0xFFFD u32)) (set! si (+ si 1)))))
+                  (set! di (+ di 1)))))
+          (h/release! ctx mark)
           s))
       (wrong ctx "utf8->string" "not a bytevector" b)))
 
 (defn rt-string-to-utf8 :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (start u64) (end u64)] (-> u64)
   (if (o/string? s)
-      (let [(mut sb) (str/StrBuf::new (malloc-allocator))]
-        (for i (range (o/fixnum-value start) (o/fixnum-value end)) (d/encode! (mut sb) (cast i64 (o/string-ref s i))))
-        (let [text (finish! (mut sb))
-              b (h/object! ctx o/KIND-BYTEVECTOR (len text) 0)]
-          (for i (range 0 (len text)) (o/bytevector-set! b i (get text i)))
+      (let [from (o/fixnum-value start)
+            to (o/fixnum-value end)
+            n (- to from)
+            raw (primitive/index (o/string-data s) from)
+            (mut total) 0]
+        (for i (range 0 n)
+          (let [cp (load (primitive/index raw i))]
+            (set! total (+ total (cond (< cp 0x80) 1 (< cp 0x800) 2 (< cp 0x10000) 3 :else 4)))))
+        (let [mark (h/root-mark ctx)
+              rs (h/protect! ctx s)
+              b (h/raw-object! ctx o/KIND-BYTEVECTOR total 0)
+              src (primitive/index (o/string-data (h/protected ctx rs)) from)
+              dst (o/bytevector-data b)]
+          (if (= total n)
+              (for i (range 0 n) (store! (primitive/index dst i) (cast u8 (load (primitive/index src i)))))
+              (let [(mut di) 0]
+                (for i (range 0 n)
+                  (let [cp (cast i64 (load (primitive/index src i)))]
+                    (cond
+                      (< cp 0x80)
+                        (do (store! (primitive/index dst di) (cast u8 cp)) (set! di (+ di 1)))
+                      (< cp 0x800)
+                        (do (store! (primitive/index dst di) (cast u8 (| 0xC0 (>> cp 6))))
+                            (store! (primitive/index dst (+ di 1)) (cast u8 (| 0x80 (& cp 0x3F))))
+                            (set! di (+ di 2)))
+                      (< cp 0x10000)
+                        (do (store! (primitive/index dst di) (cast u8 (| 0xE0 (>> cp 12))))
+                            (store! (primitive/index dst (+ di 1)) (cast u8 (| 0x80 (& (>> cp 6) 0x3F))))
+                            (store! (primitive/index dst (+ di 2)) (cast u8 (| 0x80 (& cp 0x3F))))
+                            (set! di (+ di 3)))
+                      :else
+                        (do (store! (primitive/index dst di) (cast u8 (| 0xF0 (>> cp 18))))
+                            (store! (primitive/index dst (+ di 1)) (cast u8 (| 0x80 (& (>> cp 12) 0x3F))))
+                            (store! (primitive/index dst (+ di 2)) (cast u8 (| 0x80 (& (>> cp 6) 0x3F))))
+                            (store! (primitive/index dst (+ di 3)) (cast u8 (| 0x80 (& cp 0x3F))))
+                            (set! di (+ di 4))))))))
+          (h/release! ctx mark)
           b))
       (wrong ctx "string->utf8" "not a string" s)))
 
@@ -805,7 +1367,7 @@
   (primitive/cast (ptr Outputs) (get FILE-OUTPUTS)))
 
 (defn track-output! [(port u64)] (-> u64)
-  (when (and (o/port? port) (.output (pt/info port)) (>= (.fd (pt/info port)) 0))
+  (when (and (o/port? port) (pt/has-flags? (pt/info port) pt/PORT-OUTPUT) (>= (.fd (pt/info port)) 0))
     (push! (mut (.ports (file-outputs))) (pt/info port)))
   port)
 
@@ -832,20 +1394,18 @@
 
 ;;; The port, if it is an open port of the kind asked for (textual or binary input or output).
 (defn usable? [(port u64) (output bool) (binary bool)] (-> bool)
-  (and (o/port? port)
-       (let [p (pt/info port)]
-         (and (.open p) (if output (.output p) (.input p)) (= (.binary p) binary)))))
+  (and (o/port? port) (pt/usable? (pt/info port) output binary)))
 
 (defn bad-port [(ctx (ptr h/Ctx)) (who (slice u8)) (port u64)] (-> u64)
   (wrong ctx who "not an open port of the right kind" port))
 
 (defn rt-get-output-string :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
-  (if (and (o/port? port) (.output (pt/info port)) (not (.binary (pt/info port))) (< (.fd (pt/info port)) 0))
+  (if (and (o/port? port) (pt/has-flags? (pt/info port) pt/PORT-OUTPUT) (not (pt/has-flags? (pt/info port) pt/PORT-BINARY)) (< (.fd (pt/info port)) 0))
       (d/string-of-codes! ctx false (slice (.chars (pt/info port))))
       (bad-port ctx "get-output-string" port)))
 
 (defn rt-get-output-bytevector :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
-  (if (and (o/port? port) (.output (pt/info port)) (.binary (pt/info port)) (< (.fd (pt/info port)) 0))
+  (if (and (o/port? port) (pt/has-flags? (pt/info port) pt/PORT-OUTPUT) (pt/has-flags? (pt/info port) pt/PORT-BINARY) (< (.fd (pt/info port)) 0))
       (let [p (pt/info port)
             n (len (.bytes p))
             b (h/object! ctx o/KIND-BYTEVECTOR n 0)
@@ -856,27 +1416,17 @@
 
 (defn char-or-eof [(c i64)] (-> u64) (if (< c 0) o/EOF (o/char c)))
 
-(defn rt-read-char :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64) (peek u64)] (-> u64)
+(defn try-read-char :cc (cc/C) [(_ (ptr h/Ctx)) (port u64) (peek u64)] (-> u64)
   (if (usable? port false false)
       (char-or-eof (pt/next-char (port-of port) (!= peek o/FALSE)))
-      (bad-port ctx "read-char" port)))
+      o/UNDEFINED))
+
+(defn rt-read-char :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64) (_ u64)] (-> u64)
+  (bad-port ctx "read-char" port))
 
 (defn rt-read-line :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
   (if (usable? port false false)
-      (let [p (port-of port)
-            (mut out) (ArrayList::new [u32] (malloc-allocator))
-            (mut any) false]
-        (loop
-          (let [c (pt/next-char p false)]
-            (cond (< c 0) (break)
-                  (= c 10) (do (set! any true) (break))
-                  :else (do (set! any true) (push! (mut out) (cast u32 c))))))
-        (if (and (not any) (= (len out) 0))
-            o/EOF
-            (let [n (len out)]
-              ; A \r before the \n is part of the line ending.
-              (when (and (> n 0) (= (get out (- n 1)) 13)) (pop! (mut out)))
-              (d/string-of-codes! ctx false (slice out)))))
+      (pt/next-line! ctx (port-of port))
       (bad-port ctx "read-line" port)))
 
 (defn rt-read-string :cc (cc/C) [(ctx (ptr h/Ctx)) (k u64) (port u64)] (-> u64)
@@ -894,10 +1444,13 @@
 (defn rt-char-ready :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
   (if (o/port? port) o/TRUE (bad-port ctx "char-ready?" port)))
 
-(defn rt-read-u8 :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64) (peek u64)] (-> u64)
+(defn try-read-u8 :cc (cc/C) [(_ (ptr h/Ctx)) (port u64) (peek u64)] (-> u64)
   (if (usable? port false true)
       (let [b (pt/next-byte (port-of port) (!= peek o/FALSE))] (if (< b 0) o/EOF (o/fixnum b)))
-      (bad-port ctx "read-u8" port)))
+      o/UNDEFINED))
+
+(defn rt-read-u8 :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64) (_ u64)] (-> u64)
+  (bad-port ctx "read-u8" port))
 
 (defn rt-read-bytevector :cc (cc/C) [(ctx (ptr h/Ctx)) (k u64) (port u64)] (-> u64)
   (cond (not (usable? port false true)) (bad-port ctx "read-bytevector" port)
@@ -913,29 +1466,41 @@
                   (for i (range 0 (len out)) (o/bytevector-set! bv i (get out i)))
                   bv)))))
 
+(defn try-write-char :cc (cc/C) [(_ (ptr h/Ctx)) (c u64) (port u64)] (-> u64)
+  (if (and (o/char? c) (usable? port true false))
+      (do (pt/put-char! (port-of port) (o/char-payload c)) o/UNSPECIFIED)
+      o/UNDEFINED))
+
 (defn rt-write-char :cc (cc/C) [(ctx (ptr h/Ctx)) (c u64) (port u64)] (-> u64)
-  (cond (not (o/char? c)) (wrong ctx "write-char" "not a character" c)
-        (not (usable? port true false)) (bad-port ctx "write-char" port)
-        :else (do (pt/put-char! (port-of port) (o/char-payload c)) o/UNSPECIFIED)))
+  (if (o/char? c)
+      (bad-port ctx "write-char" port)
+      (wrong ctx "write-char" "not a character" c)))
 
 (defn rt-write-string :cc (cc/C) [(ctx (ptr h/Ctx)) (s u64) (port u64) (start u64) (end u64)] (-> u64)
   (cond (not (o/string? s)) (wrong ctx "write-string" "not a string" s)
         (not (usable? port true false)) (bad-port ctx "write-string" port)
-        :else (let [p (port-of port)]
-                (for i (range (o/fixnum-value start) (o/fixnum-value end)) (pt/put-char! p (cast i64 (o/string-ref s i))))
-                o/UNSPECIFIED)))
+        :else
+          (let [from (o/fixnum-value start)]
+            (pt/put-codes! (port-of port) (primitive/index (o/string-data s) from) (- (o/fixnum-value end) from))
+            o/UNSPECIFIED)))
+
+(defn try-write-u8 :cc (cc/C) [(_ (ptr h/Ctx)) (b u64) (port u64)] (-> u64)
+  (if (and (and (o/fixnum? b) (< b 512)) (usable? port true true))
+      (do (pt/put-byte! (port-of port) (cast u8 (o/fixnum-value b))) o/UNSPECIFIED)
+      o/UNDEFINED))
 
 (defn rt-write-u8 :cc (cc/C) [(ctx (ptr h/Ctx)) (b u64) (port u64)] (-> u64)
-  (cond (not (and (o/fixnum? b) (>= (o/fixnum-value b) 0) (< (o/fixnum-value b) 256))) (wrong ctx "write-u8" "not a byte" b)
-        (not (usable? port true true)) (bad-port ctx "write-u8" port)
-        :else (do (pt/put-byte! (port-of port) (cast u8 (o/fixnum-value b))) o/UNSPECIFIED)))
+  (if (and (o/fixnum? b) (< b 512))
+      (bad-port ctx "write-u8" port)
+      (wrong ctx "write-u8" "not a byte" b)))
 
 (defn rt-write-bytevector :cc (cc/C) [(ctx (ptr h/Ctx)) (bv u64) (port u64) (start u64) (end u64)] (-> u64)
   (cond (not (o/bytevector? bv)) (wrong ctx "write-bytevector" "not a bytevector" bv)
         (not (usable? port true true)) (bad-port ctx "write-bytevector" port)
-        :else (let [p (port-of port)]
-                (for i (range (o/fixnum-value start) (o/fixnum-value end)) (pt/put-byte! p (o/bytevector-ref bv i)))
-                o/UNSPECIFIED)))
+        :else
+          (let [from (o/fixnum-value start)]
+            (pt/put-bytes! (port-of port) (primitive/index (o/bytevector-data bv) from) (- (o/fixnum-value end) from))
+            o/UNSPECIFIED)))
 
 ;;; display (0), write (1), write-shared (2), write-simple (3) of `x` to `port`.
 (defn rt-put :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64) (port u64) (mode u64)] (-> u64)
@@ -946,7 +1511,7 @@
       (bad-port ctx "write" port)))
 
 (defn rt-flush :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64)] (-> u64)
-  (if (and (o/port? port) (.output (port-of port)))
+  (if (and (o/port? port) (pt/has-flags? (port-of port) pt/PORT-OUTPUT))
       (do (pt/flush! (port-of port)) o/UNSPECIFIED)
       (bad-port ctx "flush-output-port" port)))
 
@@ -954,8 +1519,8 @@
 (defn rt-close :cc (cc/C) [(ctx (ptr h/Ctx)) (port u64) (which u64)] (-> u64)
   (if (o/port? port)
       (let [p (port-of port) w (o/fixnum-value which)]
-        (cond (and (= w 1) (not (.input p))) (bad-port ctx "close-input-port" port)
-              (and (= w 2) (not (.output p))) (bad-port ctx "close-output-port" port)
+        (cond (and (= w 1) (not (pt/has-flags? p pt/PORT-INPUT))) (bad-port ctx "close-input-port" port)
+              (and (= w 2) (not (pt/has-flags? p pt/PORT-OUTPUT))) (bad-port ctx "close-output-port" port)
               :else (do (pt/close! p) o/UNSPECIFIED)))
       (bad-port ctx "close-port" port)))
 
@@ -965,8 +1530,15 @@
     (if (not (o/port? x))
         (if (< w 5) o/FALSE (bad-port ctx "port query" x))
         (let [p (port-of x)]
-          (bool (cond (= w 0) true (= w 1) (.input p) (= w 2) (.output p) (= w 3) (not (.binary p)) (= w 4) (.binary p)
-                      (= w 5) (and (.input p) (.open p)) :else (and (.output p) (.open p))))))))
+          (bool (cond (= w 0) true (= w 1) (pt/has-flags? p pt/PORT-INPUT) (= w 2) (pt/has-flags? p pt/PORT-OUTPUT) (= w 3) (not (pt/has-flags? p pt/PORT-BINARY)) (= w 4) (pt/has-flags? p pt/PORT-BINARY)
+                      (= w 5) (pt/has-flags? p (| pt/PORT-INPUT pt/PORT-OPEN)) :else (pt/has-flags? p (| pt/PORT-OUTPUT pt/PORT-OPEN))))))))
+
+(def SHARED-READER (var-static u64 0))
+
+(defn shared-reader [] (-> (ptr rd/Reader))
+  (when (= (get SHARED-READER) 0)
+    (set SHARED-READER (primitive/cast u64 (alloc/box! (malloc-allocator) rd/Reader (rd/reader-new "" "read")))))
+  (primitive/cast (ptr rd/Reader) (get SHARED-READER)))
 
 ;;; The next datum from a textual input port, or the end-of-file object. A
 ;;; syntax error is raised as a read error.
@@ -977,19 +1549,15 @@
             rest (pt/rest-utf8 p)
             text (.text rest)
             mark (h/root-mark ctx)
-            (mut r) (let [(mut r0) (rd/reader-new text "read")] (set! (.at r0) (.start rest)) r0)
+            r (shared-reader)
             buffer (esc/push!)]
+        (rd/reader-reset! r text (.start rest) "read")
         (if (= (esc/_setjmp buffer) 0)
-            (if (rd/more? (mut r))
-                (let [node (rd/read-node! (mut r))
-                      (mut labels) (rd/Labels :numbers (ArrayList::new [i64] (malloc-allocator)) :values (ArrayList::new [i64] (malloc-allocator)))
-                      v (rd/make! ctx (mut r) node false (mut labels))]
-                  (esc/pop!)
-                  (pt/advance-utf8! p (.at r))
-                  (h/release! ctx mark)
-                  (rd/reader-free! (mut r))
-                  v)
-                (do (esc/pop!) (pt/advance-utf8! p (.at r)) (rd/reader-free! (mut r)) o/EOF))
+            (let [v (rd/read-datum! ctx r)]
+              (esc/pop!)
+              (pt/advance-utf8! p (.at r))
+              (h/release! ctx mark)
+              v)
             (do (esc/pop!)
                 (h/release! ctx mark)
                 (pt/advance-utf8! p (len text))
@@ -1016,14 +1584,20 @@
 (extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
 (extern unlink :cc (cc/C) [(ptr i8)] (-> i32))
 (extern time :cc (cc/C) [(ptr i64)] (-> i64))
+(extern clock_gettime :cc (cc/C) [i32 (ptr i64)] (-> i32))
 
 (defn rt-exit :cc (cc/C) [(ctx (ptr h/Ctx)) (code u64)] (-> u64)
   (flush-all!)
-  (os/exit (cast i32 (cond (= code o/TRUE) 0 (= code o/FALSE) 1 (o/fixnum? code) (o/fixnum-value code) :else 0)))
+  (libc/exit (cast i32 (cond (= code o/TRUE) 0 (= code o/FALSE) 1 (o/fixnum? code) (o/fixnum-value code) :else 0)))
   o/UNSPECIFIED)
 
+(defstruct Timespec [(sec i64) (nsec i64)])
+
 (defn rt-current-second :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
-  (flo ctx (/ (cast f64 (clock/now)) 1000000000.0)))
+  (let [(mut ts) (Timespec :sec 0 :nsec 0)]
+    (if (= (clock_gettime 0 (primitive/cast (ptr i64) (mut ts))) 0)
+        (flo ctx (+ (cast f64 (.sec ts)) (/ (cast f64 (.nsec ts)) 1000000000.0)))
+        (flo ctx (cast f64 (time (primitive/cast (ptr i64) 0)))))))
 
 (defn rt-current-jiffy :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
   (o/fixnum (/ (clock/now) 1000)))
@@ -1031,7 +1605,7 @@
 (defn rt-getenv :cc (cc/C) [(ctx (ptr h/Ctx)) (name u64)] (-> u64)
   (if (o/string? name)
       (let [(mut c) (pt/c-path name)
-            v (os/getenv (primitive/cast (ptr i8) (.data c)))]
+            v (libc/getenv (primitive/cast (ptr i8) (.data c)))]
         (free! (mut c))
         (if (= (primitive/cast u64 v) 0) o/FALSE (d/string-from-utf8! ctx false (str/from-cstr v))))
       (wrong ctx "get-environment-variable" "not a string" name)))
@@ -1075,7 +1649,7 @@
   (do))
 
 (defn environ-pointer [] (-> (ptr (ptr i8)))
-  (os/os-pick (load (primitive/cast (ptr (ptr (ptr i8))) (os/dlsym (primitive/cast (ptr i8) 0) c"environ")))
+  (os/os-pick (load (primitive/cast (ptr (ptr (ptr i8))) (libc/dlsym (primitive/cast (ptr i8) 0) c"environ")))
               (load (_NSGetEnviron))
               (primitive/cast (ptr (ptr i8)) 0)))
 
@@ -1105,3 +1679,118 @@
 (def FEATURES (var-static u64 0))
 (defn set-features! [(l u64)] (-> void) (set FEATURES l))
 (defn rt-features :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64) (get FEATURES))
+
+;;; ---- bitwise, flonum bits, and eq-hash ----
+
+(defn rt-bit-binary [(ctx (ptr h/Ctx)) (op i64) (who (slice u8)) (a u64) (b u64)] (-> u64)
+  (cond
+    (not (ar/exact-integer? a)) (wrong ctx who "not an exact integer" a)
+    (not (ar/exact-integer? b)) (wrong ctx who "not an exact integer" b)
+    (and (o/fixnum? a) (o/fixnum? b))
+      (let [x (o/fixnum-value a) y (o/fixnum-value b)]
+        (o/fixnum (cond (= op 0) (& x y) (= op 1) (| x y) :else (^ x y))))
+    :else
+      (let [(mut ba) (ar/to-big a)
+            (mut bb) (ar/to-big b)
+            r (big/bit-op op ba bb)]
+        (big/big-free! (mut ba))
+        (big/big-free! (mut bb))
+        (ar/integer! ctx r false))))
+
+(defn rt-bit-and :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (rt-bit-binary ctx 0 "bitwise-and" a b))
+(defn rt-bit-ior :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (rt-bit-binary ctx 1 "bitwise-ior" a b))
+(defn rt-bit-xor :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (b u64)] (-> u64) (rt-bit-binary ctx 2 "bitwise-xor" a b))
+
+(defn rt-bit-not :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (cond
+    (o/fixnum? x) (o/fixnum (^ (o/fixnum-value x) -1))
+    (ar/exact-integer? x)
+      (let [(mut bx) (ar/to-big x)
+            r (big/bit-not bx)]
+        (big/big-free! (mut bx))
+        (ar/integer! ctx r false))
+    :else (wrong ctx "bitwise-not" "not an exact integer" x)))
+
+(defn rt-ash :cc (cc/C) [(ctx (ptr h/Ctx)) (a u64) (n u64)] (-> u64)
+  (cond
+    (not (ar/exact-integer? a)) (wrong ctx "arithmetic-shift" "not an exact integer" a)
+    (not (o/fixnum? n)) (wrong ctx "arithmetic-shift" "shift count out of range" n)
+    :else
+      (let [k (o/fixnum-value n)]
+        (cond
+          (= k 0) a
+          (and (o/fixnum? a) (< k 0))
+            (let [v (o/fixnum-value a)]
+              (if (<= k -63) (o/fixnum (if (< v 0) -1 0)) (o/fixnum (>> v (- 0 k)))))
+          (and (o/fixnum? a) (> k 0) (< k 62))
+            (let [v (o/fixnum-value a)
+                  shifted (<< v k)]
+              (if (and (= (>> shifted k) v) (o/fits-fixnum? shifted))
+                  (o/fixnum shifted)
+                  (let [(mut ba) (ar/to-big a)
+                        r (big/ash ba k)]
+                    (big/big-free! (mut ba))
+                    (ar/integer! ctx r false))))
+          :else
+            (let [(mut ba) (ar/to-big a)
+                  r (big/ash ba k)]
+              (big/big-free! (mut ba))
+              (ar/integer! ctx r false))))))
+
+(defn rt-bit-count :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (cond
+    (o/fixnum? x)
+      (let [v (o/fixnum-value x)]
+        (if (< v 0)
+            (o/fixnum (- (- 0 (big/u64-popcount (primitive/cast u64 (^ v -1)))) 1))
+            (o/fixnum (big/u64-popcount (primitive/cast u64 v)))))
+    (ar/exact-integer? x)
+      (let [(mut bx) (ar/to-big x)
+            c (big/bit-count bx)]
+        (big/big-free! (mut bx))
+        (o/fixnum c))
+    :else (wrong ctx "bitwise-bit-count" "not an exact integer" x)))
+
+(defn rt-flonum-to-bits :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (o/flonum? x)
+      (ar/integer! ctx (big/from-u64 (o/flonum-bits x)) false)
+      (wrong ctx "%flonum->bits" "not a flonum" x)))
+
+(defn rt-bits-to-flonum :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (cond
+    (o/fixnum? x) (d/flonum! ctx false (d/bits-f64 (primitive/cast u64 (o/fixnum-value x))))
+    (o/bignum? x)
+      (let [u (if (> (o/bignum-length x) 0) (o/bignum-ref x 0) (: 0 u64))]
+        (d/flonum! ctx false (d/bits-f64 (if (o/flag? x o/FLAG-NEGATIVE) (primitive/isub (: 0 u64) u) u))))
+    :else (wrong ctx "%bits->flonum" "not an exact integer" x)))
+
+(defn rt-flonum-to-f32-bits :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (o/flonum? x)
+      (let [(mut f) (cast f32 (d/flonum-value x))
+            u (load (primitive/cast (ptr u32) (mut f)))]
+        (o/fixnum (cast i64 u)))
+      (wrong ctx "%flonum->f32-bits" "not a flonum" x)))
+
+(defn rt-f32-bits-to-flonum :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (ar/exact-integer? x)
+      (let [(mut u) (if (o/fixnum? x)
+                        (cast u32 (& (primitive/cast u64 (o/fixnum-value x)) (: 0xFFFFFFFF u64)))
+                        (let [w (if (> (o/bignum-length x) 0) (o/bignum-ref x 0) (: 0 u64))]
+                          (cast u32 (& (if (o/flag? x o/FLAG-NEGATIVE) (primitive/isub (: 0 u64) w) w) (: 0xFFFFFFFF u64)))))
+            f (load (primitive/cast (ptr f32) (mut u)))]
+        (d/flonum! ctx false (cast f64 f)))
+      (wrong ctx "%f32-bits->flonum" "not an exact integer" x)))
+
+(defn rt-gc-count :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
+  (o/fixnum (.collections ctx)))
+
+(defn rt-collect :cc (cc/C) [(ctx (ptr h/Ctx))] (-> u64)
+  (h/major-collect! ctx 0)
+  o/UNSPECIFIED)
+
+(defn rt-eq-hash :cc (cc/C) [(ctx (ptr h/Ctx)) (x u64)] (-> u64)
+  (if (o/symbol? x)
+      (o/fixnum (cast i64 (& (o/symbol-hash x) (: 0x1FFFFFFF u64))))
+      (let [m (^ (>> x 3) (>> x 17))
+            h (primitive/imul m (: 2654435761 u64))]
+        (o/fixnum (cast i64 (& h (: 0x1FFFFFFF u64)))))))
