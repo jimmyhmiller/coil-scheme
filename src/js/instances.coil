@@ -1,0 +1,133 @@
+;;; Escape analysis for simple base classes. A virtual instance has no
+;;; guest identity. Its only uses are field projection, verified methods
+;;; and whole-value assignment. Anything else rejects the entire region.
+(module js.instances)
+(import "coil.alloc" :use [box!])
+(import "coil.primitive" :as prim)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "hl.rt" :use [value-allocator])
+(import "js.grammar" :use [Node])
+(import "js.text" :use [kind kid unwrap fmt lit buffer absent?])
+(import "js.bind" :as b :use [Unit Scope fresh found?])
+(import "js.ops" :as op)
+(import "js.emit" :use [h3])
+(import "js.functions" :as fn)
+(import "js.factories" :as factory)
+(import "js.kernel" :as k :use [Plan resolve])
+(import "js.numeric" :as q :use [Allocation Value require miss])
+(import "js.scalar" :as scalar :use [append record field])
+(import "js.loops" :as loop-ir)
+
+(defn instance? [(v Value)] (-> bool)
+  (!= (prim/cast i64 (.allocation v)) 0))
+(defn site [(p (ptr Plan)) (s (ptr Scope)) (callee Node)] (-> (ptr Allocation))
+  (require (= (kind callee) "Ident"))
+  (if (b/valid? (.method-scope p))
+    (do (require (instance? (.receiver p)))
+      (let [info (.allocation (.receiver p)) n (.definition info) name (kid n 0)
+          v (b/lookup s (.text callee))]
+      (require (and (not (absent? name)) (= (.text name) (.text callee))
+                    (found? v) (= v (b/own (b/scope (.u p) n) (.text name)))))
+      info))
+    (let [x (resolve p s callee) v (.v x) id (.id v)
+          n (if (= (kind (.decl v)) "ClassDecl") (.decl v) (unwrap (.init v)))
+          recipe (factory/analyze (.u p) n)]
+      (require (and (not (.local x)) (= (.writes x) 0) (= (.type (.value x)) "")
+                    (> (len (.names recipe)) 0)))
+      (let [u (.u p) plan (k/prepare p "plan" (fmt "(%js-class-plan {})" id))
+            proto (k/prepare p "prototype" (fmt "(%js-plan-prototype {})" plan))]
+        (k/check p (factory/guards u n recipe id plan))
+        (when (.guard recipe) (k/check p (factory/shape u n recipe proto)))
+        (box! (value-allocator) Allocation (Allocation :definition n :owner id :proto proto))))))
+(defn construct [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> Value)
+  (let [info (site p s (unwrap (kid n 0))) recipe (factory/analyze (.u p) (.definition info))
+        (mut values) (ArrayList::new [Value] (value-allocator)) (mut v) (record)]
+    (set! (.allocation v) info)
+    (when (= (kind n) "NewExpr")
+      (for arg (.kids (kid (kid n 1) 0))
+        (push! (mut values) (loop-ir/expression p s arg false))))
+    (for i (range 0 (len (.values recipe)))
+      (let [rhs (get (.values recipe) i)
+            value (if (= (kind rhs) "Ident")
+                      (let [index (factory/index (.params recipe) (.text rhs))]
+                        (require (and (>= index 0) (< index (len values))))
+                        (get values index))
+                      (loop-ir/expression p s rhs false))]
+        (append (mut v) (get (.names recipe) i) value)))
+    v))
+
+(defn target [(v Value) (name String)] (-> Node)
+  (block :done
+    (require (instance? v))
+    (for f (.fields v) (require (!= (.name f) name)))
+    (for m (.kids (kid (kid (.definition (.allocation v)) 2) 0))
+      (when (and (= (kind m) "Method") (= (.text (kid m 0)) name) (!= name "constructor"))
+        (return-from :done m)))
+    (miss)))
+(defn method [(p (ptr Plan)) (s (ptr Scope)) (callee Node) (args (ArrayList Node))] (-> Value)
+  (require (and (= (kind (kid callee 1)) "PropName") (< (.inlines p) 24)))
+  (set! (.inlines p) (+ (.inlines p) 1))
+  (let [u (.u p) name (.text (kid callee 1)) self (loop-ir/expression p s (kid callee 0) false)
+        m (target self name)]
+    (k/check p (h3 op/PlanMethod (.proto (.allocation self)) (lit name) (factory/method-tag u m)))
+    (invoke p self m (arguments p s args))))
+(defn arguments [(p (ptr Plan)) (s (ptr Scope)) (args (ArrayList Node))] (-> (ArrayList Value))
+  (let [(mut actuals) (ArrayList::new [Value] (value-allocator))]
+    (for arg args (push! (mut actuals) (loop-ir/expression p s arg false)))
+    actuals))
+(defn install [(p (ptr Plan)) (t (ptr Scope)) (params (ArrayList Node))
+               (actuals (ArrayList Value))] (-> void)
+  (require (and (= (.body t) t) (not (.uses-args t)) (not (.uses-target t))
+                (= (len params) (len actuals))))
+    (for local (.order t)
+      (require (not (contains? (.slots p) (.id local))))
+      (set! (.local (k/slot p local)) true))
+    (for i (range 0 (len params))
+      (let [formal (get params i)]
+        (require (fn/simple? formal))
+        (let [v (b/own t (.text (kid formal 0)))]
+          (require (and (found? v) (not (.written v)) (not (.redeclared v))))
+          (scalar/bind p v (get actuals i)))))
+  0)
+(defn result [(p (ptr Plan)) (t (ptr Scope)) (body Node)] (-> Value)
+  (let [count (len (.kids body)) tail (kid (kid body (- count 1)) 0)]
+    (if (and (= count 2) (= (kind (kid body 0)) "If"))
+        (let [branch (kid body 0) ret (kid branch 1)]
+          (require (and (= (kind ret) "Return") (absent? (kid branch 2))))
+          (q/conditional (loop-ir/predicate p t (kid branch 0)) (loop-ir/expression p t (kid ret 0) false)
+                         (loop-ir/expression p t tail false)))
+        (do (scalar/locals p t body 0) (loop-ir/expression p t tail false)))))
+(defn invoke [(p (ptr Plan)) (self Value) (m Node) (actuals (ArrayList Value))] (-> Value)
+  (let [t (b/scope (.u p) m) body (kid (b/fun-body m) 0) count (len (.kids body))
+        params (fn/params m) outer (.receiver p) caller (.method-scope p)]
+    (require (and (> count 0) (<= count 12) (= (kind (kid body (- count 1))) "Return")))
+    (install p t params actuals)
+    (set! (.receiver p) self)
+    (set! (.method-scope p) t)
+    (let [value (result p t body)]
+      (set! (.method-scope p) caller) (set! (.receiver p) outer)
+      (for local (.order t) (remove! (mut (.slots p)) (.id local)))
+      value)))
+
+;;; Loop-carried records must have a stable set of numeric fields.
+;;; Compute all right-hand sides before overwriting any component.
+(defn registers [(p (ptr Plan)) (v Value) (out (mut str/StringBuilder))] (-> Value)
+  (let [(mut copy) (record)]
+    (set! (.allocation copy) (.allocation v))
+    (for f (.fields v)
+      (let [id (fresh (.u p) "component")]
+        (str/format! (mut out) "({} {})" id (q/checked (load (.value f))))
+        (append (mut copy) (.name f) (q/real id))))
+    copy))
+(defn assign [(p (ptr Plan)) (lhs Value) (rhs Value)] (-> String)
+  (require (and (= (.type rhs) "record") (= (instance? lhs) (instance? rhs))
+                (> (len (.fields lhs)) 0) (= (len (.fields lhs)) (len (.fields rhs)))))
+  (when (instance? lhs)
+    (require (= (.owner (.allocation lhs)) (.owner (.allocation rhs)))))
+  (let [(mut temps) (buffer) (mut stores) (buffer)]
+    (for f (.fields lhs)
+      (let [id (fresh (.u p) "next")]
+        (str/format! (mut temps) "({} {})" id (q/checked (field rhs (.name f))))
+        (str/format! (mut stores) "(set! {} {})" (.code (.value f)) id)))
+    (fmt "(let* ({}) {})" (as-str temps) (as-str stores))))

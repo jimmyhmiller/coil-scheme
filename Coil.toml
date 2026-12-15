@@ -1,6 +1,7 @@
 [package]
 name = "scheme"
 source-roots = ["src", "tests"]
+exclude = ["src/js"]
 
 [dependencies]
 native-backend = { path = "../coil/src/native-backend" }

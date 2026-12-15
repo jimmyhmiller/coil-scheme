@@ -1,0 +1,54 @@
+;;; Verify AArch64 instruction folds independently of register allocation.
+(module scheme.tests.compact-calls)
+(import "coil.primitive" :as p)
+(import "scheme.compact-calls" :as calls)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "native-backend.machine-a64" :as machine)
+                     (import "native-backend.machine-x64" :as machine))
+
+(defn check [(ok bool) (name String)] (-> void)
+  (unless ok (panic "compact transfer: {}" name)))
+
+(defn main [] (-> i64)
+  (check (= (calls/pair-word 0xf90007f3 0xf90003f4) 0xa9004ff4) "descending stores")
+  (check (= (calls/pair-word 0xf94000c1 0xf94004c2) 0xa94008c1) "ascending loads")
+  (check (= (calls/pair-word 0xf940fcc1 0xf94100c2) 0xa95f88c1) "last encodable pair")
+  (check (= (calls/pair-word 0xf94100c1 0xf94104c2) 0) "offset overflow")
+  (check (= (calls/pair-word 0xf9400021 0xf9400422) 0) "address dependency")
+  (check (= (calls/pair-word 0xf94000c1 0xf94004c1) 0) "overlapping destinations")
+  (check (= (calls/pair-word 0xf94000c1 0xf94004e2) 0) "different bases")
+  (check (= (calls/pair-word 0xf94000c1 0xf90004c2) 0) "mixed access")
+  (let [(mut out) (machine/compiled-none)
+        input [0x14000007 0xf90007f3 0xf90003f4 0xf94000c1 0xf94004c2
+               0xf90007f3 0xf90003f4 0xf94000c1 0xf94004c2 0x17fffffb
+               0xf94000c1 0xf94004c2 0xf90007f3 0xf90003f4]
+        expected [0x14000006 0xa9004ff4 0xf94000c1 0xf94004c2
+                  0xf90007f3 0xf90003f4 0xa94008c1 0x17fffffc
+                  0xf94000c1 0xf94004c2 0xf90007f3 0xf90003f4]
+        (mut positions) (zeroed (array i64 15))
+        pos (data (: (mut positions) (slice i64)))]
+    (extend-zeroed! (mut (.code out)) (* (len input) 4))
+    (let [words (p/cast (ptr u32) (.data (.code out)))]
+      (for i (range 0 (len input))
+        (store! (index words i) (cast u32 (get input i))))
+      ;; The branch to 4, relocations at 5 and 13 and row at 11 prevent
+      ;; folding. Both value marks attached to a pair follow its new PC.
+      (push! (mut (.reloc-at out)) 20)
+      (push! (mut (.reloc-at out)) 52)
+      (push! (mut (.rows out)) 44)
+      (push! (mut (.rows out)) 10)
+      (push! (mut (.marks out)) 1)
+      (push! (mut (.marks out)) 28)
+      (push! (mut (.marks out)) 2)
+      (push! (mut (.marks out)) 32)
+      (check (calls/mark! words (len input) pos) "local branches")
+      (calls/transfers! (mut out) words (len input) pos)
+      (calls/pack! (mut out) words (len input) pos)
+      (check (= (len (.code out)) (* (len expected) 4)) "length")
+      (for i (range 0 (len expected))
+        (check (= (load (index words i)) (cast u32 (get expected i))) "packed instructions"))
+      (check (and (= (get (.marks out) 1) 24) (= (get (.marks out) 3) 24)) "value marks")
+      (check (= (get (.rows out) 0) 36) "source row")
+      (check (and (= (get (.reloc-at out) 0) 16) (= (get (.reloc-at out) 1) 44)) "relocations"))
+    (machine/compiled-free! (mut out)))
+  0)

@@ -24,6 +24,10 @@ immediate char 7 payload
 # What the collector leaves in a weak pair's or an ephemeron's key once the
 # key is gone (Chez's #!bwp).
 immediate bwp 8
+# Private delimiters on the precise stack. These are never Scheme values
+# returned by any procedure, nor can the JS program fabricate one.
+immediate host-frame 9
+immediate host-private-frame 10
 
 # A header is (length << 16) | (kind << 8) | (flags << 3) | 7. What `length`
 # counts is the kind's: the elements of its last part, if it has one.
@@ -76,3 +80,27 @@ kind tail-token { saved winders }
 # them by: it finds every one through its own lists (heap.coil, weak pairs).
 kind weak-pair { key: raw value: raw }
 kind ephemeron { key: raw value: raw }
+
+# An extension object. All slots (including metadata) are Scheme values,
+# traced and relocated like a vector, but not exposed to vector-ref.
+kind host-object { class shape proto properties storage count payload extra } [value]
+kind host-cache { name shape index child-shape parent-shape parent-index parent mask grand-shape alt-shape alt-index second-shape second-index overflow getter-child getter-owner getter-index write-guard method-child method-version method-info third-shape third-index }
+kind host-exception { value }
+# JS long substring. Header length is the number of UTF-16 units.
+# base is always a flat string and offset is a fixnum in code units.
+kind host-slice { base offset }
+# Private RegExp result. Selected captures or their lengths, otherwise undefined.
+kind host-captures [value]
+# An unforgeable lexical private name, shared by its getter and setter.
+kind host-private { label method getter setter environment index owner static }
+kind class-plan { prototype capacity origin constructor }
+kind host-iteration { previous source position iterator advance close }
+kind regexp-guard { proto shape instance exec-index exec search-index symbol-search test search test-index epoch saved-regex saved-subject saved-start saved-input }
+kind array-guard { array chain push-slot iterator-slot iterator iterator-prototype iterator-shape next-slot next ctor ctor-shape ctor-slot species-slot species-get string string-shape string-iterator-slot chars chars-proto chars-shape chars-next-slot chars-next iterator-base base-shape }
+# Borrowed immutable Latin-1 or UTF-16. The owner controls both the
+# original allocation and the lazy contiguous char32_t representation.
+kind host-external-string { owner cache: raw bytes: raw width: raw }
+
+# Concatenated JavaScript strings have the combined code unit count in
+# the header. Both operands move with the collector until flattening.
+kind host-rope { left right context: raw flat: raw }

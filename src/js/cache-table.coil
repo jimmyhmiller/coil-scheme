@@ -1,0 +1,48 @@
+;;; A table lives in the same Scheme image as the code that uses it.
+;;; A string describes a named property, #f a computed member, a vector
+;;; the ordered keys of an object literal. The compiler shares descriptors
+;;; and immutable shape tags, never mutable caches at different sites.
+(module js.cache-table)
+(import "coil.alloc" :use [box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :as str :use [StringBuilder])
+(import "hl.rt" :use [value-allocator])
+(import "js.text" :use [fmt buffer])
+
+(defstruct Table
+  [(name String) (keys (HashMap String i64)) (names StringBuilder) (indices (ArrayList i64))])
+(defn create [(name String)] (-> (ptr Table))
+  (let [a (value-allocator)]
+    (box! a Table (Table :name name :keys (HashMap::new [String i64] a)
+                         :names (buffer) :indices (ArrayList::new [i64] a)))))
+(defn site! [(table (ptr Table)) (key String)] (-> String)
+  (let [at (len (.indices table))
+        index (match (get (.keys table) key)
+                (Some [i] i)
+                (None []
+                  (let [i (len (.keys table))]
+                    (set! (mut (.keys table)) key i)
+                    (str/format! (mut (.names table)) " {}" key)
+                    i)))]
+    (push! (mut (.indices table)) index)
+    (fmt "(%vector-ref/u {} {})" (.name table) at)))
+
+;;; Bytevectors avoid a word and a fixnum tag per property use in the
+;;; immutable image. Index width is implied by the size of the key table.
+(defn packed [(table (ptr Table))] (-> String)
+  (let [(mut out) (buffer) n (len (.keys table))
+        hex (cast (slice u8) "0123456789abcdef")]
+    (if (> n 65536)
+        (do (push-str! (mut out) "#(")
+            (for i (.indices table) (str/format! (mut out) " {}" i))
+            (push-str! (mut out) ")"))
+        (do (push-str! (mut out) "#u8x\"")
+            (for i (.indices table)
+              (push! (mut out) (get hex (& (>> i 4) 15)))
+              (push! (mut out) (get hex (& i 15)))
+              (when (> n 256)
+                (push! (mut out) (get hex (>> i 12)))
+                (push! (mut out) (get hex (& (>> i 8) 15)))))
+            (push! (mut out) #\")))
+    (finish! (mut out))))

@@ -1,0 +1,26 @@
+[package]
+name = "coil-js"
+entry = "main.coil"
+source-roots = ["."]
+
+[link]
+libs = ["z"]
+
+[dependencies]
+hl-core = { path = "../../out/js/coil-frontend/hl/packages/core" }
+hl-syntax = { path = "../../out/js/coil-frontend/hl/packages/syntax" }
+scheme = { path = "../.." }
+
+[readers]
+".def" = "js.reader"
+".host" = "js.registry"
+".methods" = "js.method-reader"
+".syntax" = "hl.syntax"
+".jsops" = "js.selector"
+
+[modules]
+"js.grammar" = "js.syntax"
+"js.ops" = "../hopc/coil/ops.def"
+"js.host" = "../hopc/coil/standalone.host"
+"js.method-table" = "../hopc/coil/native.methods"
+"js.machine" = "machine.jsops"

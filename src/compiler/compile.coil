@@ -8,6 +8,7 @@
 ;;; innermost first, so that a closure's code address is known where the
 ;;; closure is made. scheme.emit says how a procedure's CIR is laid out.
 (module scheme.compile)
+(import "scheme.live-bindings" :as live)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.hashmap" :use [HashMap])
@@ -19,6 +20,11 @@
 (import "native-backend.target" :as target)
 (target/machine-pick (import "native-backend.machine-a64" :as machine) (import "native-backend.machine-x64" :as machine))
 (target/machine-pick (import "native-backend.a64.target" :as isa) (import "native-backend.x64.target" :as isa))
+(import "scheme.macho" :as mo)
+(import "scheme.pipeline" :as pipe)
+(import "scheme.image" :as im)
+(import "scheme.compact-calls" :as calls)
+(import "scheme.escape" :as esc)
 (import "scheme.objects" :as o)
 (import "scheme.heap" :as h)
 (import "scheme.ast" :as a)
@@ -32,6 +38,7 @@
 (import "scheme.code" :as code)
 (import "scheme.data" :as d)
 (import "coil.string" :as str)
+(import "coil.slice" :use [subslice])
 (import "coil.fs" :as fs)
 (import "coil.result" :use [err?])
 (import "coil.os" :as os)
@@ -52,6 +59,7 @@
    (arena (ptr code/Arena))
    (work (ptr machine/Work))
    (ta asm/Asm)
+   (pipeline (ptr pipe/Pipeline))
    (fresh machine/Compiled)
    (func (ptr cir/Func))
    (level i64)
@@ -85,6 +93,9 @@
    (unit-slot i64)                ; the guard slot of the procedure being compiled (-1 if none yet)
    (guard-checks i64)             ; guard-ok tests emitted so far (entry-guard variants weigh them)
    (in-unit bool)                 ; whether compile-proc! is running
+   ; AOT definitions with an unconditional initializer already scheduled
+   ; in the image. They still need a load since the value can change.
+   (initialized-cells (HashMap u64 bool))
    (mutated-syms (HashMap u64 bool))
    (sa-slot (ptr u64))
    (checked-vars i64)
@@ -97,7 +108,7 @@
   (let [al (malloc-allocator)
         c (alloc/box! al Compiler
                 (Compiler :w w :ctx (.ctx w) :arena (code/arena-new) :work (machine/work-create)
-                          :ta (asm/Asm::new) :fresh (machine/compiled-none)
+                          :ta (asm/Asm::new) :pipeline (primitive/cast (ptr pipe/Pipeline) 0) :fresh (machine/compiled-none)
                           :func (alloc/box! al cir/Func (cir/Func::new)) :level level :raise-cell raise-cell :tail-forward 0 :tail-return 0 :callcc-code 0 :vector-code 0 :vector-closure 0 :list-closure 0 :winders-cell 0
                           :rest-result (HashMap::new [u64 bool] al) :primitive-wrapper (HashMap::new [u64 i64] al)
                           :inlinable (HashMap::new [u64 i64] al) :inlinable-code (HashMap::new [u64 i64] al)
@@ -105,12 +116,17 @@
                           :param-is-closure (HashMap::new [i64 bool] al) :immortal-closure (ArrayList::new [u64] al)
                           :code-of (ArrayList::new [u64] al) :fast-code-of (ArrayList::new [u64] al)
                           :nc-code-of (ArrayList::new [u64] al) :lam-nc (ArrayList::new [bool] al)
-                          :lam-leaf (ArrayList::new [u64] al) :has-numeric (ArrayList::new [bool] al) :has-fast-tail (ArrayList::new [bool] al) :has-leaf-cdr false :has-leaf-vref false :leaf-slot -1 :unit-slot -1 :guard-checks 0 :in-unit false :mutated-syms (HashMap::new [u64 bool] al) :sa-slot (alloc/box! al u64 0) :checked-vars 0 :in-oneshot false :compiled 0 :cir-insts 0 :ns 0))]
-    (code/begin-batch! (.arena c))
-    (let [tramp (emit-error-trampoline! c)]
-      (code/end-batch! (.arena c))
-      (when (!= (h/register-rt! (.ctx c) tramp) 0)
-        (fail "error trampoline must occupy rt-table slot 0")))
+                          :lam-leaf (ArrayList::new [u64] al) :has-numeric (ArrayList::new [bool] al) :has-fast-tail (ArrayList::new [bool] al) :has-leaf-cdr false :has-leaf-vref false :leaf-slot -1 :unit-slot -1 :guard-checks 0 :in-unit false :initialized-cells (HashMap::new [u64 bool] al)
+                          :mutated-syms (HashMap::new [u64 bool] al) :sa-slot (alloc/box! al u64 0) :checked-vars 0 :in-oneshot false :compiled 0 :cir-insts 0 :ns 0))]
+    (when (im/active?) (set! (.ta (im/current)) (field c ta)))
+    (when (= (.rt-count (.ctx c)) 0)
+      (code/begin-batch! (.arena c))
+      ;; Reserve slot zero before registering any other routine. A closed
+      ;; standalone image may never generate an error branch to it.
+      (let [tramp (if (im/standalone?) (: 0 u64) (emit-error-trampoline! c))]
+        (code/end-batch! (.arena c))
+        (when (!= (h/register-rt! (.ctx c) tramp) 0)
+          (fail "error trampoline must occupy rt-table slot 0"))))
     c))
 
 (defn fail [(what (slice u8))] (-> never) (panic "scheme: compiler: {}" what))
@@ -120,7 +136,7 @@
 ;;; not if the program mutates it, which would leave the procedure on its
 ;;; slow paths.
 (defn epoch-safe-cell? [(c (ptr Compiler)) (cell u64)] (-> bool)
-  (not (contains? (.mutated-syms c) (o/cell-name cell))))
+  (and (not (get im/COMPACT)) (not (contains? (.mutated-syms c) (o/cell-name cell)))))
 
 ;;; The validity word of the procedure being compiled: every variant
 ;;; compile-proc! makes of it checks the same one.
@@ -167,12 +183,19 @@
               (push! (mut (.free lam)) v))
             (set! l (.parent lam))))))))
 
+(defn checked-flonum? [(w (ptr a/World)) (i i64)] (-> bool)
+  (let [n (a/node w i)]
+    (and (= (.kind n) a/N-PRIM) (= (.count n) 1) (= (prims/name (.a n)) "%flonum-check"))))
+
 (defn analyze! [(w (ptr a/World)) (i i64) (cur i64)] (-> void)
   (let [n (a/node w i)
         k (.kind n)]
     (cond
       (= k a/N-LOCAL) (note-use! w (.a n) cur)
-      (= k a/N-SET-LOCAL) (do (note-use! w (.a n) cur) (analyze! w (.b n) cur))
+      (= k a/N-SET-LOCAL)
+        (do (note-use! w (.a n) cur)
+            (unless (checked-flonum? w (.b n)) (set! (.float-writes (a/var w (.a n))) false))
+            (analyze! w (.b n) cur))
       (or (= k a/N-SET-GLOBAL) (= k a/N-DEFINE)) (analyze! w (.b n) cur)
       (= k a/N-IF) (do (analyze! w (.a n) cur) (analyze! w (.b n) cur) (analyze! w (.c n) cur))
       (= k a/N-DO)
@@ -208,7 +231,7 @@
 ;;; What is known of a variable `v` (or, `v` -1, of a global `cell`) while it
 ;;; is in force: its type, a least vector length, and, a fixnum, the bounds of
 ;;; its number (`lo` to `hi`; e/WORD-MIN to e/WORD-MAX when nothing is known).
-(defstruct TypeFact [(v i64) (cell u64) (ty u8) (min-len i64) (lo i64) (hi i64)])
+(defstruct TypeFact [(prev i64) (typed i64) (v i64) (cell u64) (ty u8) (min-len i64) (lo i64) (hi i64)])
 (defstruct PairField [(v i64) (is-cdr bool) (cv u32) (scope-len i64)])
 
 (defstruct Proc
@@ -232,7 +255,8 @@
    ; Variables (SELF for the closure) needed after it for themselves, not
    ; for a node: the box an assignment stores into, read after its value.
    (after-ids (ArrayList i64))
-   (pair-locals (ArrayList TypeFact)) ; type facts valid through successive operands
+   (pair-locals (ArrayList TypeFact)) ; facts in scope, in insertion order
+   (fact-heads (HashMap i64 i64))     ; latest fact per local, -1 for global facts
    (pair-pure bool)                   ; true when no set-car!/set-cdr! can run in this proc
    (pair-cars (ArrayList PairField))  ; cached (car v)/(cdr v) in pair-pure procedures
    ; The clause being compiled, and where a tail call of this procedure
@@ -245,6 +269,7 @@
    (unchecked-self-loop bool)
    (fallback-call i64)              ; > 0 while compiling the generic fallback call of a type test
    (inline-depth i64)
+   (inline-location u64)
    (inlined-lams (ArrayList i64))
    (loop-vars (ArrayList i64))
    (param-known (HashMap i64 i64))
@@ -335,12 +360,14 @@
 ;;; Tells the safepoint about to be written what is needed after it.
 (defn mark-live! [(p (ptr Proc))] (-> void)
   (let [gg (g p)]
-    (clear! (mut (.live gg)))
-    (set! (.live-all gg) false)
-    (for id (.after-live p) (set! (mut (.live gg)) id true))
-    (for id (.after-ids p) (set! (mut (.live gg)) id true))))
+    (unless (.resident gg)
+      (clear! (mut (.live gg)))
+      (set! (.live-all gg) false)
+      (for id (.after-live p) (set! (mut (.live gg)) id true))
+      (for id (.after-ids p) (set! (mut (.live gg)) id true)))))
 
-(defn after-push! [(p (ptr Proc)) (i i64)] (-> void) (uses-into! p i (mut (.after-live p))))
+(defn after-push! [(p (ptr Proc)) (i i64)] (-> void)
+  (unless (.resident (g p)) (uses-into! p i (mut (.after-live p)))))
 ;;; What the next turn of loop `lam` needs, as its body is compiled: what the
 ;;; loop uses from outside itself. Its parameters, and whatever its body binds,
 ;;; are given new values on every way back to its start before anything reads them.
@@ -373,7 +400,7 @@
 (defn raw-var [(p (ptr Proc)) (v i64)] (-> u32)
   (let [ic (immortal-var-closure p v)]
     (if (!= ic 0)
-        (e/ku (g p) ic)
+        (e/ref! (g p) ic)
         (let [cv (get-or (.vars p) v)]
           (if (>= cv 0)
               (e/use (g p) (cast u32 cv))
@@ -424,30 +451,50 @@
         (.a n)
         -1)))
 
+;;; Branches and inline calls roll back to a stack mark. Index the stack
+;;; by binder so local proofs never scan the other locals in a wide scope.
+;;; Global facts have a separate chain, including their validity barriers.
+;;; Each entry summarizes the active proofs for this binding. Remember
+;;; where the type was established, since a loop can weaken a nursery
+;;; vector proof in place. Popping a mark recovers all three summaries.
+(defn push-fact! [(p (ptr Proc)) (v i64) (cell u64) (ty u8)
+                  (ml i64) (lo i64) (hi i64)] (-> void)
+  (let [prev (get-or (.fact-heads p) v) index (len (.pair-locals p))
+        (mut typed) (if (= ty e/TY-NONE) -1 index)
+        (mut minimum) ml (mut lower) lo (mut upper) hi]
+    (when (and (>= v 0) (>= prev 0))
+      (let [last (get (.pair-locals p) prev)]
+        (when (< typed 0) (set! typed (.typed last)))
+        (when (< minimum (.min-len last)) (set! minimum (.min-len last)))
+        (when (and (= lo e/WORD-MIN) (= hi e/WORD-MAX))
+          (set! lower (.lo last))
+          (set! upper (.hi last)))))
+    (set! (mut (.fact-heads p)) v index)
+    (push! (mut (.pair-locals p))
+           (TypeFact :prev prev :typed typed :v v :cell cell :ty ty
+                     :min-len minimum :lo lower :hi upper))))
+
 (defn add-type-fact! [(p (ptr Proc)) (v i64) (ty u8)] (-> void)
   (when (and (>= v 0) (!= ty e/TY-NONE))
     (let [cur (var-known-type p v)]
       (unless (or (and (= ty e/TY-VECTOR) (or (= cur e/TY-MUT-VECTOR) (= cur e/TY-NURSERY-VECTOR)))
                   (and (= ty e/TY-MUT-VECTOR) (= cur e/TY-NURSERY-VECTOR)))
-        (push! (mut (.pair-locals p)) (TypeFact :v v :cell 0 :ty ty :min-len 0 :lo e/WORD-MIN :hi e/WORD-MAX))))))
+        (push-fact! p v 0 ty 0 e/WORD-MIN e/WORD-MAX)))))
 
 ;;; The fixnum `v` holds is within `b`.
 (defn add-bounds-fact! [(p (ptr Proc)) (v i64) (b e/Bounds)] (-> void)
   (when (and (>= v 0) (or (> (.lo b) FIXNUM-MIN) (< (.hi b) FIXNUM-MAX)))
-    (push! (mut (.pair-locals p)) (TypeFact :v v :cell 0 :ty e/TY-NONE :min-len 0 :lo (.lo b) :hi (.hi b)))))
+    (push-fact! p v 0 e/TY-NONE 0 (.lo b) (.hi b))))
 
 ;;; The bounds of the fixnum variable `v` holds, as far as the facts say.
 (defn var-known-bounds [(p (ptr Proc)) (v i64)] (-> e/Bounds)
-  (if (.mutated (a/var (world p) v))
-      (fixnum-bounds)
-      (block :find
-        (let [(mut i) (- (len (.pair-locals p)) 1)]
-          (while (>= i 0)
-            (let [f (get (.pair-locals p) i)]
-              (when (and (= (.v f) v) (or (> (.lo f) e/WORD-MIN) (< (.hi f) e/WORD-MAX)))
-                (return-from :find (e/Bounds :lo (.lo f) :hi (.hi f)))))
-            (set! i (- i 1))))
-        (fixnum-bounds))))
+  (let [i (get-or (.fact-heads p) v)]
+    (if (or (< i 0) (.mutated (a/var (world p) v)))
+        (fixnum-bounds)
+        (let [f (get (.pair-locals p) i)]
+          (if (or (> (.lo f) e/WORD-MIN) (< (.hi f) e/WORD-MAX))
+              (e/Bounds :lo (.lo f) :hi (.hi f))
+              (fixnum-bounds))))))
 
 ;;; The least and greatest fixnums.
 (const FIXNUM-MIN (- 0 4611686018427387904))
@@ -527,24 +574,16 @@
 
 (defn add-vec-min-len! [(p (ptr Proc)) (v i64) (ml i64)] (-> void)
   (when (and (>= v 0) (> ml 0))
-    (push! (mut (.pair-locals p)) (TypeFact :v v :cell 0 :ty e/TY-NONE :min-len ml :lo e/WORD-MIN :hi e/WORD-MAX))))
+    (push-fact! p v 0 e/TY-NONE ml e/WORD-MIN e/WORD-MAX)))
 
 (defn var-known-min-len [(p (ptr Proc)) (v i64)] (-> i64)
-  (let [w (world p) vr (a/var w v)]
-    (if (or (< v 0) (.mutated vr))
-        0
-        (let [(mut best) 0
-              (mut i) (- (len (.pair-locals p)) 1)]
-          (while (>= i 0)
-            (let [f (get (.pair-locals p) i)]
-              (when (and (= (.v f) v) (> (.min-len f) best))
-                (set! best (.min-len f))))
-            (set! i (- i 1)))
-          best))))
+  (let [i (get-or (.fact-heads p) v)]
+    (if (or (< v 0) (< i 0) (.mutated (a/var (world p) v)))
+        0 (.min-len (get (.pair-locals p) i)))))
 
 (defn add-global-fact! [(p (ptr Proc)) (cell u64) (ty u8)] (-> void)
   (when (and (!= cell 0) (!= ty e/TY-NONE))
-    (push! (mut (.pair-locals p)) (TypeFact :v -1 :cell cell :ty ty :min-len 0 :lo e/WORD-MIN :hi e/WORD-MAX))))
+    (push-fact! p -1 cell ty 0 e/WORD-MIN e/WORD-MAX)))
 
 ;;; The variable whose value `v` was bound to, through any chain of unassigned
 ;;; variables bound to unassigned variables; else v.
@@ -574,13 +613,15 @@
         xv (if (>= xl 0) (alias-root p xl) -1)]
     (when (and (>= xv 0) (> (.level c) 0) (.in-unit c) (= (.kind tn) a/N-GLOBAL)
                (epoch-safe-cell? c (.value tn)) (o/record-type? (o/cell-value (.value tn))))
-      (push! (mut (.pair-locals p)) (TypeFact :v xv :cell (.value tn) :ty e/TY-NONE :min-len 0 :lo e/WORD-MIN :hi e/WORD-MAX)))))
+      (push-fact! p xv (.value tn) e/TY-NONE 0 e/WORD-MIN e/WORD-MAX))))
 
 (defn var-record-of? [(p (ptr Proc)) (v i64) (cell u64)] (-> bool)
-  (let [r (alias-root p v)]
+  (let [(mut i) (get-or (.fact-heads p) (alias-root p v))]
     (block :find
-      (for f (.pair-locals p)
-        (when (and (= (.v f) r) (= (.cell f) cell)) (return-from :find true)))
+      (while (>= i 0)
+        (let [f (get (.pair-locals p) i)]
+          (when (= (.cell f) cell) (return-from :find true))
+          (set! i (.prev f))))
       false)))
 
 (defn add-node-fact! [(p (ptr Proc)) (i i64) (ty u8)] (-> void)
@@ -591,16 +632,18 @@
       :else (do))))
 
 (defn invalidate-global-facts! [(p (ptr Proc))] (-> void)
-  (push! (mut (.pair-locals p)) (TypeFact :v -1 :cell 0 :ty e/TY-NONE :min-len 0 :lo e/WORD-MIN :hi e/WORD-MAX)))
+  (let [last (get-or (.fact-heads p) -1)]
+    (when (and (>= last 0) (!= (.cell (get (.pair-locals p) last)) 0))
+      (push-fact! p -1 0 e/TY-NONE 0 e/WORD-MIN e/WORD-MAX))))
 
 (defn global-known-type [(p (ptr Proc)) (cell u64)] (-> u8)
   (block :find
-    (let [(mut i) (- (len (.pair-locals p)) 1)]
+    (let [(mut i) (get-or (.fact-heads p) -1)]
       (while (>= i 0)
         (let [f (get (.pair-locals p) i)]
-          (when (and (< (.v f) 0) (= (.cell f) 0)) (return-from :find e/TY-NONE))
-          (when (and (< (.v f) 0) (= (.cell f) cell)) (return-from :find (.ty f))))
-        (set! i (- i 1))))
+          (when (= (.cell f) 0) (return-from :find e/TY-NONE))
+          (when (= (.cell f) cell) (return-from :find (.ty f))))
+        (set! i (.prev (get (.pair-locals p) i)))))
     e/TY-NONE))
 
 (defn var-known-type [(p (ptr Proc)) (v i64)] (-> u8)
@@ -608,15 +651,12 @@
     (cond
       (and (not (.mutated vr)) (>= (.known vr) 0)) e/TY-CLOSURE
       (and (not (.mutated vr)) (contains? (.param-is-closure (.c p)) v)) e/TY-CLOSURE
+      (>= (get-or (.fvars p) v) 0) e/TY-FLONUM
       (.mutated vr) e/TY-NONE
       :else
-        (block :find
-          (let [(mut i) (- (len (.pair-locals p)) 1)]
-            (while (>= i 0)
-              (let [f (get (.pair-locals p) i)]
-                (when (and (= (.v f) v) (!= (.ty f) e/TY-NONE)) (return-from :find (.ty f))))
-              (set! i (- i 1))))
-          e/TY-NONE))))
+        (let [i (get-or (.fact-heads p) v)
+              typed (if (>= i 0) (.typed (get (.pair-locals p) i)) -1)]
+          (if (>= typed 0) (.ty (get (.pair-locals p) typed)) e/TY-NONE)))))
 
 (defn const-type [(val u64)] (-> u8)
   (cond
@@ -700,7 +740,17 @@
       (= k a/N-PRIM)
         (let [name (prims/name (.a n))]
           (cond
+            (and (= name "%select") (= (.count n) 3))
+              (let [yes (expr-type p (a/kid w n 1))
+                    no (expr-type p (a/kid w n 2))]
+                (if (= yes no) yes e/TY-NONE))
             (= name "cons") e/TY-PAIR
+            (or (= name "%js-object") (= name "%js-function") (= name "%js-receiver")) e/TY-JS-OBJECT
+            (or (= name "%js-array-of") (= name "%js-keys")) e/TY-JS-ARRAY
+            (or (= name "%js-key-count") (= name "%js-int32")) e/TY-FIXNUM
+            (and (= name "%js-length")
+                 (let [t (expr-type p (a/kid w n 1))] (or (= t e/TY-JS-ARRAY) (= t e/TY-STRING))))
+              e/TY-FIXNUM
             (or (= name "vector-length") (= name "string-length")
                 (= name "bytevector-length") (= name "char->integer") (= name "length")) e/TY-FIXNUM
             (or (= name "make-vector") (= name "%make-vector")) e/TY-MUT-VECTOR
@@ -723,8 +773,18 @@
                   :else e/TY-NONE))
             (= name "abs")
               (if (= (expr-type p (a/kid w n 0)) e/TY-FLONUM) e/TY-FLONUM e/TY-NONE)
-            (= name "%flonum-check") e/TY-FLONUM
-            (= name "%fixnum-check") e/TY-FIXNUM
+            (and (= name "%js-sqrt") (= (expr-type p (a/kid w n 1)) e/TY-FLONUM)) e/TY-FLONUM
+            (or (= name "%flonum-check") (= name "%js-f64-ref/u") (= name "%js-f32-ref/u")
+                (= name "%js-fmin/u") (= name "%js-fmax/u")) e/TY-FLONUM
+            (or (= name "%fx-add/u") (= name "%fx-sub/u") (= name "%fx-mul/u") (= name "%fx-remainder/u")
+                (= name "%js-band/u") (= name "%js-bxor/u") (= name "%js-bor/u") (= name "%js-int32-f64/u")
+                (= name "%js-shl/u") (= name "%js-shr/u") (= name "%js-lshr/u") (= name "%js-imul/u")
+                (= name "%fx-band/u") (= name "%fx-bor/u") (= name "%fx-bxor/u")
+                (= name "%fx-shr-mask/u") (= name "%js-signed-offset/u")
+                (= name "%fixnum-check") (= name "%fixnum/u") (= name "%js-unit/u") (= name "%js-f64-start/u") (= name "%js-f32-start/u")
+                (= name "%js-view-size/u") (= name "%js-view-offset/u") (= name "%js-u8-ref/u")
+                (= name "%js-i8-ref/u") (= name "%js-u16-ref/u") (= name "%js-i16-ref/u")
+                (= name "%js-u32-ref/u") (= name "%js-u32-offset/u") (= name "%js-i32-ref/u") (= name "%js-clamp-f64/u")) e/TY-FIXNUM
             (or (= name "fx+/wraparound") (= name "fx-/wraparound") (= name "fx*/wraparound")
                 (= name "fxsll/wraparound") (= name "fxsll") (= name "fxsra") (= name "fxsrl"))
               e/TY-FIXNUM
@@ -748,6 +808,13 @@
             (= name "inexact")
               (let [t0 (expr-type p (a/kid w n 0))]
                 (if (or (= t0 e/TY-FIXNUM) (= t0 e/TY-FLONUM)) e/TY-FLONUM e/TY-NONE))
+            ; A remainder has smaller absolute value than its divisor.
+            ; No pair of fixnums can produce a non-fixnum remainder.
+            (= name "remainder")
+              (let [ta (expr-type p (a/kid w n 0)) tb (expr-type p (a/kid w n 1))]
+                (if (and (or (= ta e/TY-FIXNUM) (= ta e/TY-INDEX))
+                         (or (= tb e/TY-FIXNUM) (= tb e/TY-INDEX)))
+                    e/TY-FIXNUM e/TY-NONE))
             (= name "quotient")
               (let [k1 (a/node w (a/kid w n 1))]
                 (if (and (= (expr-type p (a/kid w n 0)) e/TY-FIXNUM)
@@ -842,7 +909,10 @@
           :else (do))))))
 
 (defn forget-pairs! [(p (ptr Proc)) (mark i64)] (-> void)
-  (while (> (len (.pair-locals p)) mark) (pop! (mut (.pair-locals p)))))
+  (while (> (len (.pair-locals p)) mark)
+    (let [f (get (.pair-locals p) (- (len (.pair-locals p)) 1))]
+      (set! (mut (.fact-heads p)) (.v f) (.prev f))
+      (pop! (mut (.pair-locals p))))))
 
 ;;; A predicate can establish facts in the arm where it is true (and some prims
 ;;; prove their operand types whenever they return normally, true or false).
@@ -865,6 +935,13 @@
                   (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-FIXNUM)
                 (and truth (= (.count n) 1) (= name "flonum?"))
                   (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-FLONUM)
+                (and truth (= (.count n) 1) (= name "%js-small-index?"))
+                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-INDEX)
+                (and truth (= (.count n) 1) (= name "%js-array?"))
+                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-JS-ARRAY)
+                (and truth (= (.count n) 1)
+                     (or (= name "%js-nonnull-object?") (= name "%js-object?") (= name "%js-function?")))
+                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-JS-OBJECT)
                 (and truth (= (.count n) 1) (= name "pair?"))
                   (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-PAIR)
                 (and truth (= (.count n) 1) (= name "vector?"))
@@ -890,6 +967,9 @@
 (defstruct Held [(value u32) (temp bool)])
 
 (defn evaluate-all [(p (ptr Proc)) (xs (slice i64)) (operator bool)] (-> (ArrayList Held))
+  (evaluate-with-cells p xs operator 0))
+
+(defn evaluate-with-cells [(p (ptr Proc)) (xs (slice i64)) (operator bool) (late i64)] (-> (ArrayList Held))
   (let [w (world p)
         pairs (len (.pair-locals p))
         (mut out) (ArrayList::new [Held] (malloc-allocator))
@@ -915,8 +995,11 @@
                                 (find-pair-field p av (= (prims/name (.a xin)) "cdr"))
                                 0))
                           0)]
-        (if (!= cached-cv 0)
-            (push! (mut out) (Held :value cached-cv :temp true))
+        (cond
+            (and (!= late 0) (!= (& late (<< 1 i)) 0))
+              (push! (mut out) (Held :value (e/ref! (g p) (.value xin)) :temp false))
+            (!= cached-cv 0) (push! (mut out) (Held :value cached-cv :temp true))
+            :else
             (do (for j (range (+ i 1) (len xs)) (after-push! p (get xs j)))
                 (let [v (if (and operator (= i 0)) (operator-value p xi) (value p xi))]
                   (after-pop! p mark)
@@ -954,7 +1037,7 @@
         (push! (mut bargs) (e/k gg nreq))
         (for j (range 0 nreg)
           (push! (mut bargs) (e/use gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))))))
-        (e/c-call! gg (e/ku gg (.rec-target p)) (slice bargs) true)
+        (e/c-call! gg (e/ref! gg (.rec-target p)) (slice bargs) true)
         (free! (mut bargs)))
       (let [v (expr p i true)]
         (unless (e/terminated? (g p))
@@ -971,15 +1054,15 @@
 ;;; The global in `cell`, raising if it has no value yet.
 (defn global-value [(p (ptr Proc)) (cell u64)] (-> u32)
   (let [gg (g p)
-        v (e/ld gg (e/ku gg cell) o/CELL-VALUE)]
-    (if (!= (o/cell-value cell) o/UNDEFINED)
+        v (e/cell-load! gg cell)]
+    (if (or (!= (o/cell-value cell) o/UNDEFINED) (contains? (.initialized-cells (.c p)) cell))
         v
         (let [bad (e/block! gg)
               ok (e/block! gg)]
           (e/branch! gg (e/eq gg v (e/ku gg o/UNDEFINED)) bad ok)
           (e/at! gg bad)
           (cir/mark-cold! (.fp gg) bad)
-          (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound)) [(e/ku gg cell)])
+          (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound)) [(e/ref! gg cell)])
           (e/at! gg ok)
           v))))
 
@@ -992,13 +1075,36 @@
     (e/br! gg done)
     (e/at! gg done)))
 
+;;; A six-field source location includes the enclosing scope's origin.
+;;; Append the inlined call site to preserve logical frames even after
+;;; the callee's physical frame is gone. Other debug formats stay opaque.
+(defn source-location [(p (ptr Proc)) (here u64)] (-> u64)
+  (let [caller (.inline-location p)]
+    (if (and (!= caller 0) (o/vector? caller) (= (o/vector-length here) 6)
+             (= (% (o/vector-length caller) 6) 0))
+        (let [n (o/vector-length caller)
+              out (h/immortal-object! (.ctx (.c p)) o/KIND-VECTOR (+ 6 n) o/FLAG-IMMUTABLE)]
+          (for i (range 0 6) (o/vector-set! out i (o/vector-ref here i)))
+          (for i (range 0 n) (o/vector-set! out (+ 6 i) (o/vector-ref caller i)))
+          out)
+        here)))
+
 (defn expr [(p (ptr Proc)) (i i64) (tail bool)] (-> u32)
+  (let [w (world p) n (a/node w i)]
+    (if (and (!= (.location n) 0) (im/active?))
+        (let [fp (.fp (g p)) saved (.cur-loc fp)]
+          (cir/set-loc! fp (source-location p (.location n)))
+          (let [value (expr-body p i tail n)]
+            (cir/set-loc! fp saved)
+            value))
+        (expr-body p i tail n))))
+
+(defn expr-body [(p (ptr Proc)) (i i64) (tail bool) (n a/Node)] (-> u32)
   (let [w (world p)
-        n (a/node w i)
         k (.kind n)
         gg (g p)]
     (cond
-      (= k a/N-CONST) (e/ku gg (.value n))
+      (= k a/N-CONST) (e/value! gg (.value n))
       (= k a/N-LOCAL) (var-value p (.a n))
       (= k a/N-GLOBAL) (global-value p (.value n))
       (= k a/N-SET-LOCAL)
@@ -1007,9 +1113,12 @@
                 (e/br! gg (.bailout-block gg))
                 (let [dead (e/block! gg)] (e/at! gg dead))
                 (unspecified p))
-            (let [v (.a n)
+            (let [v (.a n) fv (get-or (.fvars p) v)
                   rhs (a/node w (.b n))]
-              (if (and (boxed? w v) (= (.kind rhs) a/N-PRIM) (= (.count rhs) 2)
+              (cond
+                (>= fv 0)
+                  (do (e/def! gg (cast u32 fv) (emit-f64! p (.b n))) (unspecified p))
+                (and (boxed? w v) (= (.kind rhs) a/N-PRIM) (= (.count rhs) 2)
                        (let [pn (prims/name (.a rhs))] (or (= pn "%add") (= pn "%sub"))))
                   ; Fast no-write-barrier fixnum arithmetic update for boxed locals (e.g. counters).
                   (let [is-add (= (prims/name (.a rhs)) "%add")
@@ -1064,6 +1173,7 @@
                           (clear! (mut (.known-types gg)))))
                       (pop! (mut (.after-ids p)))
                       (unspecified p)))
+                :else
                   (let [; A boxed variable's box (or the closure it is reached through)
                         ; is read after the value, which may collect.
                         x (if (boxed? w v)
@@ -1090,7 +1200,7 @@
                   held (e/temp! gg x)
                   cval (.value n)]
               (global-value p cval)
-              (let [cell (e/ku gg cval)
+              (let [cell (e/ref! gg cval)
                     v (e/use gg held)]
                 (e/scope-pop! gg smark)
                 (e/st-wb-old! gg cell cell o/CELL-VALUE v)
@@ -1107,7 +1217,7 @@
                 (unspecified p))
             (let [x (value p (.b n))
                   cval (.value n)
-                  cell (e/ku gg cval)]
+                  cell (e/ref! gg cval)]
               (e/st-wb-old! gg cell cell o/CELL-VALUE x)
               (unless (and (not (epoch-safe-cell? (.c p) cval)) (not (o/flag? cval o/FLAG-WATCHED)))
                 (bump-epoch-if-watched! gg cell)
@@ -1135,9 +1245,33 @@
             (after-pop! p mark)
             c))
       (= k a/N-CALL) (call-expr p n tail)
+      ;; Reserve two consecutive, always-live roots for this logical
+      ;; invocation. Unwinds, inlining, and GC use the ordinary scope
+      ;; machinery. A false identity is a visibility boundary. Sloppy
+      ;; functions retain their frame even for a final direct call.
+      (and (= k a/N-PRIM) (= (.count n) 2)
+           (or (= (prims/name (.a n)) "%js-frame") (= (prims/name (.a n)) "%js-trace-frame")))
+        (let [id (a/kid w n 0) body (a/kid w n 1) mark (e/scope-mark gg)
+              traced (= (prims/name (.a n)) "%js-trace-frame")
+              private (and (= (.kind (a/node w id)) a/N-CONST) (= (.value (a/node w id)) o/FALSE))
+              after (after-mark p)]
+          (after-push! p body)
+          (let [who (value p id)]
+            (after-pop! p after)
+            (e/temp! gg (e/ku gg (if traced o/HOST-PRIVATE-FRAME o/HOST-FRAME)))
+            (e/temp! gg who))
+          (let [result (expr p body (and private tail (not traced)))]
+            (e/scope-pop! gg mark)
+            ;; Leave an observable JavaScript activation before returning.
+            ;; The root boundary is public to native stack walkers, including
+            ;; those in a caller that catches an exception. This is also why
+            ;; a final helper call may not inherit this frame's return PC.
+            (when (and (or traced (not private)) (not (e/terminated? gg)))
+              (e/st! gg (.ctxv gg) h/CTX-TOP (e/frame gg)))
+            result))
       (= k a/N-PRIM) (prim-expr p i n false 0 0)
       (= k a/N-RECORD) (record-expr p n)
-      (= k a/N-LET) (let-expr p n tail)
+      (= k a/N-LET) (if (= (.a n) a/LET-ESCAPE) (local-block! p n tail) (let-expr p n tail))
       (= k a/N-LETREC) (letrec-expr p n tail)
       (= k a/N-DO) (do-expr p n tail)
       :else (fail "a node of a kind the compiler does not know"))))
@@ -1336,7 +1470,7 @@
                   (set! last-v v))))
           (let [(mut fargs) (ArrayList::new [u32] (malloc-allocator))]
             (when has-const0
-              (push! (mut fargs) (e/ku gg (.value (a/node w (a/kid w n 0))))))
+              (push! (mut fargs) (e/value! gg (.value (a/node w (a/kid w n 0))))))
             (for t temps (push! (mut fargs) (e/use gg t)))
             (push! (mut fargs) last-v)
             (e/scope-pop! gg smark)
@@ -1347,7 +1481,7 @@
               (free! (mut fargs))
               r)))
         (match (flonum-const-bits w i)
-          (Some [_] (e/ku gg (.value n)))
+          (Some [_] (e/value! gg (.value n)))
           (None []
             (let [pos (load idx)]
               (store! idx (+ pos 1))
@@ -1411,7 +1545,7 @@
                       (= ty e/TY-FLONUM)
                         (push! (mut lf64s) (e/unbox-float gg lv))
                       (= ty e/TY-FIXNUM)
-                        (do (when exact-operand (e/guard! gg (fixnum-double-exact? gg lv)))
+                        (do (when exact-operand (e/case-guard! gg (fixnum-double-exact? gg lv)))
                             (unless (.case-dead gg)
                               (push! (mut lf64s) (e/fixnum-to-f64 gg lv))))
                       hint
@@ -1421,15 +1555,15 @@
                               got-f (e/block! gg)]
                           (e/branch! gg (e/fixnum? gg lv) is-fix not-fix)
                           (e/at! gg is-fix)
-                          (when exact-operand (e/guard! gg (fixnum-double-exact? gg lv)))
+                          (when exact-operand (e/case-guard! gg (fixnum-double-exact? gg lv)))
                           (if (.case-dead gg)
                               (set! (.case-dead gg) false)
                               (do (e/def! gg fv (e/fixnum-to-f64 gg lv))
                                   (e/br! gg got-f)))
                           (e/at! gg not-fix)
-                          (e/guard! gg (e/object? gg lv))
+                          (e/case-guard! gg (e/object? gg lv))
                           (unless (.case-dead gg)
-                            (e/guard! gg (e/kind-is gg lv o/KIND-FLONUM)))
+                            (e/case-guard! gg (e/kind-is gg lv o/KIND-FLONUM)))
                           (unless (.case-dead gg)
                             (e/def! gg fv (e/unbox-float gg lv))
                             (e/br! gg got-f))
@@ -1437,9 +1571,9 @@
                           (e/at! gg got-f)
                           (push! (mut lf64s) (e/use gg fv)))
                       :else
-                        (do (e/guard! gg (e/object? gg lv))
+                        (do (e/case-guard! gg (e/object? gg lv))
                             (unless (.case-dead gg)
-                              (e/guard! gg (e/kind-is gg lv o/KIND-FLONUM)))
+                              (e/case-guard! gg (e/kind-is gg lv o/KIND-FLONUM)))
                             (unless (.case-dead gg)
                               (push! (mut lf64s) (e/unbox-float gg lv))))))))
               (unless (.case-dead gg)
@@ -1536,7 +1670,7 @@
                       kl (if (.mutated vr) -1 (.known vr))]
                   (when (>= kl 0)
                     (let [ci (find-inlinable-clause w kl (.count n) false)]
-                      (when (and (>= ci 0) (= (inlinable-clause-kind w kl (a/clause w ci) false) 0))
+                      (when (and (>= ci 0) (= (inlinable-clause-kind w kl ci false) 0))
                         (let [cl (a/clause w ci)]
                           (for j (range 0 (.count n))
                             (when (tc/variable? w (a/kid w n j) v)
@@ -1765,10 +1899,118 @@
         (set! (mut (.known-types gg)) r e/TY-FIXNUM)
         r))))
 
+;;; An outlined host call has a fixed signature and no inline guards to
+;;; specialize. Evaluate left to right. Only arguments crossing another
+;;; safepoint need temporary roots. The last such point is enough to decide
+;;; this for the entire call, including nested operand expressions.
+(defn compact-host! [(p (ptr Proc)) (n a/Node) (test bool) (yes u32) (no u32)] (-> u32)
+  (let [w (world p)
+        gg (g p)
+        mark (e/scope-mark gg)
+        (mut buffer) (zeroed (array u32 8))
+        values (: (mut buffer) (slice u32))
+        args (subslice values 1 8)
+        (mut roots) 0
+        (mut count) 7
+        (mut last) 0]
+    (set! values 0 (.ctxv gg))
+    (while (> count 1)
+      (let [arg (a/node w (a/kid w n (- count 1)))]
+        (unless (and (= (.kind arg) a/N-CONST) (= (.value arg) (o/fixnum 0))) (break))
+        (set! count (- count 1))))
+    (set! last (- count 1))
+    (while (and (> last 0) (not (may-collect? p (a/kid w n last))))
+      (set! last (- last 1)))
+    (for i (range 0 count)
+      (let [v (value p (a/kid w n i))]
+        (if (and (< i last) (not (e/constant? gg v)))
+            (do (set! roots (| roots (<< 1 i)))
+                (set! args i (e/temp! gg v)))
+            (set! args i v))))
+    (when (!= roots 0)
+      (for i (range 0 last)
+        (when (!= (& roots (<< 1 i)) 0)
+          (set! args i (e/use gg (get args i)))))
+      (e/scope-pop! gg mark))
+    (let [target (im/require-helper! (.a n) count)
+          op (get args 0)
+          call-args (subslice values 0 (+ count 1))
+          r (if (and (e/constant? gg op) (>= (e/constant gg op) 0) (<= (e/constant gg op) 65535))
+                (let [(mut suffix) 0]
+                  ;; Hidden operands and explicit JS undefined arguments
+                  ;; are both real values. Restore them in a shared entry,
+                  ;; only after evaluating all operands left to right.
+                  (while (> count 1)
+                    (let [v (get args (- count 1))]
+                      (unless (e/constant? gg v) (break))
+                      (let [imm (im/immediate-code (e/constant gg v))]
+                        (when (= imm 0) (break))
+                        (set! suffix (| suffix (<< imm (* 2 (- count 2))))))
+                      (set! count (- count 1))))
+                  (set! (.has-slow-call gg) true)
+                  (set! args 0 (e/add gg (.fpv gg) (e/spill! gg)))
+                  (e/call! gg (im/host-entry! target (e/constant gg op) suffix) (cir/none)
+                           (subslice values 0 (+ count 1)) false))
+                (e/outlined! gg target call-args))]
+      (when (prims/invokes? (.a n))
+        (invalidate-global-facts! p)
+        (set! (.epoch-known p) false))
+      (if test (do (e/branch! gg (e/truthy gg r) yes no) 0) r))))
+
 (defn prim-expr-plain [(p (ptr Proc)) (n a/Node) (test bool) (yes u32) (no u32)] (-> u32)
-  (if (and (not test) (fixnum-checked-sum? p n))
-      (fixnum-checked-sum! p n)
-      (prim-expr-plain-general p n test yes no)))
+  (cond
+    (and (im/direct-values?) (prims/outline? (.a n))) (prim-expr-plain-general p n test yes no)
+    (and (get im/COMPACT) (.resident (g p)) (prims/outline? (.a n))) (compact-host! p n test yes no)
+    ; A proven vector slot needs neither guards nor operand liveness
+    ; analysis. The literal index cannot collect or observe the vector.
+    (and (= (.count n) 2) (= (prims/name (.a n)) "%vector-ref/u")
+         (let [index (a/node (world p) (a/kid (world p) n 1))]
+           (and (= (.kind index) a/N-CONST) (o/fixnum? (.value index))
+                (>= (o/fixnum-value (.value index)) 0) (< (o/fixnum-value (.value index)) 268435455))))
+      (let [w (world p) gg (g p)
+            idx (o/fixnum-value (.value (a/node w (a/kid w n 1))))
+            vec (a/node w (a/kid w n 0))
+            r (if (and (= (.kind vec) a/N-CONST) (o/vector? (.value vec))
+                       (o/flag? (.value vec) o/FLAG-IMMUTABLE) (< idx (o/vector-length (.value vec))))
+                  (e/value! gg (o/vector-ref (.value vec) idx))
+                  (e/ld gg (value p (a/kid w n 0)) (+ o/VECTOR-DATA (* 8 idx))))]
+        (if test (do (e/branch! gg (e/truthy gg r) yes no) 0) r))
+    (and (not test) (fixnum-checked-sum? p n)) (fixnum-checked-sum! p n)
+    :else (prim-expr-plain-general p n test yes no)))
+
+;;; Loading an initialized cell is unobservable. Delay it only across
+;;; other simple reads. In particular, a later operand may call Scheme,
+;;; rebind the global or raise, even if the primitive never reads it.
+(defn late-cells [(p (ptr Proc)) (n a/Node)] (-> i64)
+  (let [mask (prims/late-mask (.a n)) (mut bits) 0 (mut i) (.count n)]
+    (when (!= mask 0)
+      (while (> i 0)
+        (set! i (- i 1))
+        (let [arg (a/node (world p) (a/kid (world p) n i)) k (.kind arg)]
+          (cond
+            (and (= k a/N-GLOBAL)
+                 (or (!= (o/cell-value (.value arg)) o/UNDEFINED)
+                     (contains? (.initialized-cells (.c p)) (.value arg))))
+              (set! bits (| bits (& mask (<< 1 i))))
+            (or (= k a/N-CONST) (and (= k a/N-LOCAL) (< (get-or (.fvars p) (.a arg)) 0))) (do)
+            :else (set! i 0)))))
+    bits))
+
+;;; The importer supplies a value result guarantee. This bypasses the
+;;; host dispatcher and exception edge, while preserving the same GC
+;;; safepoint, left-to-right operand evaluation and test convention.
+(defn imported-value! [(p (ptr Proc)) (n a/Node) (args (slice u32))] (-> u32)
+  (let [w (world p) gg (g p) image (im/current) op (a/node w (a/kid w n 0))]
+    (unless (and (= (prims/name (.a n)) "%host") (= (.kind op) a/N-CONST) (o/fixnum? (.value op)))
+      (esc/fail! "%host-values: expected a literal %host operation"))
+    (let [i (>> (o/fixnum-value (.value op)) (.value-shift image))]
+      (unless (and (>= i 0) (< i (len (.value-targets image))))
+        (esc/fail! "%host-values: operation index out of range"))
+      (e/prim-begin! gg)
+      (let [routine (primitive/cast (ptr i8) (get (.value-targets image) i))
+            value (e/collecting-call! gg routine args false)]
+        (unless (e/terminated? gg) (e/deliver! gg value)))
+      (e/prim-end! gg))))
 
 (defn prim-expr-plain-general [(p (ptr Proc)) (n a/Node) (test bool) (yes u32) (no u32)] (-> u32)
   (let [w (world p)
@@ -1785,7 +2027,8 @@
         (let [(mut kids) (ArrayList::new [i64] (malloc-allocator))]
           (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
           (let [mark (e/scope-mark gg)
-                held (evaluate-all p (slice kids) false)
+                late (late-cells p n)
+                held (evaluate-with-cells p (slice kids) false late)
                 (mut args) (ArrayList::new [u32] (malloc-allocator))]
             (for h held (push! (mut args) (held-value p h)))
             (e/scope-pop! gg mark)
@@ -1793,9 +2036,16 @@
             (when test (e/test-next! gg yes no))
             (for j (range 0 (.count n))
               (let [kj (a/kid w n j)
-                    ty (expr-type p kj)]
+                    ty (if (!= (& late (<< 1 j)) 0) e/TY-NONE (expr-type p kj))]
                 (when (!= ty e/TY-NONE)
                   (set! (mut (.known-types gg)) (get args j) ty))
+                ; A string has a fixed extent, even when individual
+                ; code units can be mutated. Keep relocations symbolic.
+                (when (= ty e/TY-STRING)
+                  (let [arg (a/node w kj)]
+                    (when (= (.kind arg) a/N-CONST)
+                      (set! (mut (.known-lengths gg)) (get args j)
+                            (e/k gg (o/string-length (.value arg)))))))
                 (when (or (= ty e/TY-FIXNUM) (= ty e/TY-INDEX))
                   (let [b (expr-bounds p kj)]
                     (when (or (> (.lo b) FIXNUM-MIN) (< (.hi b) FIXNUM-MAX))
@@ -1811,16 +2061,25 @@
             (let [krc (known-record-cell p n pnm)
                   rtd (if (!= krc 0) -1 (known-record-type-depth p n pnm))
                   r (cond
+                      (and (im/direct-values?) (prims/outline? (.a n))) (imported-value! p n (slice args))
                       (!= krc 0) (emit-known-record! p n pnm (slice args) krc test yes no)
-                      (< rtd 0) (pc/emit! gg (.a n) (slice args))
+                      (< rtd 0) (pc/emit-late! gg (.a n) (slice args) late)
                       (= pnm "%record-is?") (emit-record-is! p n (slice args) rtd test yes no)
                       :else (emit-with-record-type-depth! p n (slice args) rtd))]
+              (when (prims/invokes? (.a n))
+                (invalidate-global-facts! p)
+                (set! (.epoch-known p) false))
               ; A field access returns only for a record of its type: what
               ; follows (whichever way a test of the field goes) may count on it.
               (when (and (or (= pnm "%record-iref") (= pnm "%record-iset!")) (>= (.count n) 3))
                 (add-record-of-fact! p (a/kid w n 0) (a/kid w n 1)))
               (when (and (!= (.bailout-block gg) 0xFFFFFFFF)
                          (or (= pnm "set-car!") (= pnm "set-cdr!") (= pnm "string-set!")
+                             (= pnm "%js-put-name") (= pnm "%js-delete") (= pnm "%js-put-length") (= pnm "%js-field-write") (= pnm "%js-commit-fields") (= pnm "%js-store-index?") (= pnm "%js-map-set") (= pnm "%js-visit-store")
+                             (= pnm "%js-u8-set!/u") (= pnm "%js-u16-set!/u") (= pnm "%js-u32-set!/u")
+                             (= pnm "%js-output") (= pnm "%js-store-immediate!/u") (= pnm "%js-f64-set!/u") (= pnm "%js-f32-set!/u") (= pnm "%js-commit-output!/u") (= pnm "%js-put") (= pnm "%js-push")
+                             (= pnm "%js-push-one") (= pnm "%js-try-push") (= pnm "%js-attach-info") (= pnm "%js-note-capacity")
+                             (= pnm "%js-reserve-capacity")
                              (= pnm "bytevector-u8-set!") (= pnm "%record-set!") (= pnm "%record-iset!") (= pnm "%record-slot-set!")
                              (= pnm "%record-slot-set!/u") (= pnm "%vector-set!/u")
                              (= pnm "set-weak-car!") (= pnm "set-weak-cdr!")
@@ -1905,11 +2164,31 @@
 
 ;;; Whether a let binding initialized by `i` may be held unboxed. Reading an
 ;;; unboxed variable where a Scheme value is wanted allocates a box, which the
-;;; may-collect analyses count only against the initializer; a constant or a
-;;; variable allocates nothing, so binding one unboxed would hide that.
-(defn unboxable-init? [(w (ptr a/World)) (i i64)] (-> bool)
-  (let [k (.kind (a/node w i))]
-    (not (or (= k a/N-CONST) (= k a/N-LOCAL)))))
+;;; may-collect analyses count only against the initializer. A constant or
+;;; a boxed variable allocates nothing. An alias of an unboxed variable is
+;;; already a potentially collecting read, so keep its FP representation.
+(defn unboxable-init? [(p (ptr Proc)) (i i64)] (-> bool)
+  (let [n (a/node (world p) i) k (.kind n)]
+    (and (!= k a/N-CONST)
+         (or (!= k a/N-LOCAL) (>= (get-or (.fvars p) (.a n)) 0)))))
+
+;;; A raw array address is never live across a collecting expression.
+;;; Both addressing operands must be stable, non-allocating reads.
+(defn f64-address-operands? [(p (ptr Proc)) (n a/Node)] (-> bool)
+  (let [w (world p)]
+    (block :ok
+      (for j (range 0 2)
+        (let [x (a/node w (a/kid w n j))]
+          (unless (or (= (.kind x) a/N-CONST)
+                      (and (= (.kind x) a/N-LOCAL) (not (.mutated (a/var w (.a x))))
+                           (< (get-or (.fvars p) (.a x)) 0)))
+            (return-from :ok false))))
+      true)))
+
+;;; CIR FRINT uses 0 for nearest, ties to even, 1 for positive
+;;; infinity, 2 for negative infinity and 3 for toward zero.
+(defn rounding-mode [(name (slice u8))] (-> i64)
+  (case name "round" 0 "ceiling" 1 "floor" 2 "truncate" 3 -1))
 
 (defn f64-expr? [(p (ptr Proc)) (i i64)] (-> bool)
   (let [w (world p) n (a/node w i) k (.kind n)]
@@ -1922,26 +2201,55 @@
         (let [ct (const-test-truth p (.a n))]
           (cond (= ct 1) (f64-expr? p (.b n))
                 (= ct 0) (f64-expr? p (.c n))
-                :else false))
+                ; A data-dependent choice can merge in an FP register
+                ; without evaluating the unselected arm. Only rebox an
+                ; initializer whose allocation is already visible to GC
+                ; liveness analysis. Keep mutations on the general path.
+                :else (and (may-collect? p i) (read-only-expr? w i)
+                           (f64-expr? p (.b n)) (f64-expr? p (.c n)))))
       (= k a/N-LET)
         (let [mark (len (.pair-locals p))
               count (/ (.count n) 2)
               ok (block :ok
                    (for j (range 0 count)
                      (let [v (a/kid w n (* j 2))
-                           init (a/kid w n (+ (* j 2) 1))]
-                       (when (or (.mutated (a/var w v)) (.captured (a/var w v))
-                                 (not (f64-num-expr? p init)))
+                           init (a/kid w n (+ (* j 2) 1))
+                           x (a/node w init)]
+                       (when (or (.mutated (a/var w v)) (.captured (a/var w v)))
                          (return-from :ok false))
-                       (add-type-fact! p v (if (f64-expr? p init) e/TY-FLONUM e/TY-FIXNUM))))
+                       (cond
+                         (f64-expr? p init) (add-type-fact! p v e/TY-FLONUM)
+                         (and (or (= (.kind x) a/N-CONST) (= (.kind x) a/N-LOCAL)
+                                  (and (= (.kind x) a/N-PRIM) (= (prims/name (.a x)) "%fixnum/u")
+                                       (read-only-expr? w init)))
+                              (let [ty (expr-type p init)] (or (= ty e/TY-FIXNUM) (= ty e/TY-INDEX))))
+                           (add-type-fact! p v e/TY-FIXNUM)
+                         :else (return-from :ok false))))
                    (f64-expr? p (.b n)))]
           (forget-pairs! p mark)
           ok)
       (= k a/N-PRIM)
         (let [name (prims/name (.a n))]
           (cond
+            (and (= (.count n) 2) (= name "%inexact-fn"))
+              (let [op (a/node w (a/kid w n 0))]
+                (and (= (.kind op) a/N-CONST) (o/fixnum? (.value op))
+                     (<= (.value op) (o/fixnum 8))
+                     (f64-expr? p (a/kid w n 1))))
+            (and (= (.count n) 3) (= name "%select"))
+              (and (f64-expr? p (a/kid w n 1)) (f64-expr? p (a/kid w n 2)))
             (and (= (.count n) 1) (= name "inexact")) (f64-num-expr? p (a/kid w n 0))
-            (and (= (.count n) 1) (= name "abs")) (f64-expr? p (a/kid w n 0))
+            (and (= (.count n) 2) (or (= name "%js-f64-ref/u") (= name "%js-f32-ref/u"))) (f64-address-operands? p n)
+            (and (= (.count n) 2) (or (= name "%js-fmin/u") (= name "%js-fmax/u")))
+              (and (f64-expr? p (a/kid w n 0)) (f64-expr? p (a/kid w n 1)))
+            (= name "%js-sqrt")
+              (block :ok
+                (for j (range 0 (.count n))
+                  (when (and (!= j 1) (!= (.kind (a/node w (a/kid w n j))) a/N-CONST))
+                    (return-from :ok false)))
+                (f64-expr? p (a/kid w n 1)))
+            (and (= (.count n) 1) (or (= name "abs") (>= (rounding-mode name) 0)))
+              (f64-expr? p (a/kid w n 0))
             (and (= (.count n) 1) (= name "%flonum-check")) true
             (and (= (.count n) 2) (or (= name "%add") (= name "%sub") (= name "%mul") (= name "%div")))
               (let [k0 (a/kid w n 0) k1 (a/kid w n 1)]
@@ -2009,18 +2317,43 @@
                 (>= sv 0) (e/use gg (cast u32 sv))
                 :else (e/unbox-float gg (raw-var p (.a n)))))
       (= k a/N-IF)
-        (if (= (const-test-truth p (.a n)) 1)
-            (emit-f64! p (.b n))
-            (emit-f64! p (.c n)))
+        (let [ct (const-test-truth p (.a n))]
+          (cond
+            (= ct 1) (emit-f64! p (.b n))
+            (= ct 0) (emit-f64! p (.c n))
+            :else
+              (let [result (cir/new-var! (.fp gg) cop/T-F64)
+                    yes (e/block! gg) no (e/block! gg) join (e/block! gg)
+                    mark (after-mark p)]
+                (after-push! p (.b n))
+                (after-push! p (.c n))
+                (test! p (.a n) yes no)
+                (after-pop! p mark)
+                (let [before (.epoch-known p)]
+                  (e/at! gg yes)
+                  (e/def! gg result (emit-f64! p (.b n)))
+                  (e/br! gg join)
+                  (let [first (.epoch-known p)]
+                    (set! (.epoch-known p) before)
+                    (e/at! gg no)
+                    (e/def! gg result (emit-f64! p (.c n)))
+                    (e/br! gg join)
+                    (e/at! gg join)
+                    (set! (.epoch-known p) (and first (.epoch-known p)))
+                    (e/use gg result))))))
       (= k a/N-LET)
         (let [tmark (len (.pair-locals p))
+              smark (e/scope-mark gg)
               count (/ (.count n) 2)
               (mut saved-v) (ArrayList::new [i64] (malloc-allocator))
               (mut saved-fv) (ArrayList::new [i64] (malloc-allocator))]
           (for j (range 0 count)
             (let [v (a/kid w n (* j 2))
                   init (a/kid w n (+ (* j 2) 1))]
-              (if (f64-expr? p init)
+              (let [mark (after-mark p)]
+                (for m (range (+ j 1) count) (after-push! p (a/kid w n (+ (* m 2) 1))))
+                (after-push! p (.b n))
+                (if (f64-expr? p init)
                   (let [val (emit-f64! p init)
                         fv (cir/new-var! (.fp gg) cop/T-F64)
                         prev (get-or (.fvars p) v)]
@@ -2031,18 +2364,34 @@
                     (add-type-fact! p v e/TY-FLONUM))
                   (let [val (value p init)]
                     (bind! p v val)
-                    (add-type-fact! p v e/TY-FIXNUM)))))
+                    (add-type-fact! p v e/TY-FIXNUM)))
+                (after-pop! p mark))))
           (let [r (emit-f64! p (.b n))]
             (for j (range 0 (len saved-v))
               (let [v (get saved-v j) prev (get saved-fv j)]
                 (if (>= prev 0) (set! (mut (.fvars p)) v prev) (remove! (mut (.fvars p)) v))))
             (free! (mut saved-v))
             (free! (mut saved-fv))
+            (e/scope-pop! gg smark)
             (forget-pairs! p tmark)
             r))
       (= k a/N-PRIM)
         (let [name (prims/name (.a n))]
           (cond
+            (= name "%inexact-fn")
+              (let [op (o/fixnum-value (.value (a/node w (a/kid w n 0))))
+                    arg (emit-f64! p (a/kid w n 1))]
+                (if (= op 8) (e/float-un gg cop/OP-FSQRT arg)
+                    (let [target (e/plain-target gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unary-real)))]
+                      (e/typed-call! gg (cir/none) target [(e/k gg op) arg] false cop/T-F64))))
+            (>= (rounding-mode name) 0)
+              (cir/op1-inst! (.fp gg) cop/OP-FRINT cop/T-F64 (emit-f64! p (a/kid w n 0))
+                             (rounding-mode name) 0)
+            (= name "%select")
+              (let [test (e/truthy gg (value p (a/kid w n 0)))
+                    yes (emit-f64! p (a/kid w n 1))
+                    no (emit-f64! p (a/kid w n 2))]
+                (cir/op3! (.fp gg) cop/OP-SELECT cop/T-F64 test yes no 0 0))
             (= name "inexact") (emit-f64-num! p (a/kid w n 0))
             (= name "%flonum-check")
               (cond
@@ -2062,9 +2411,15 @@
                     (e/at! gg ok)
                     (e/unbox-float gg v)))
             (= name "abs") (e/float-un gg cop/OP-FABS (emit-f64! p (a/kid w n 0)))
+            (= name "%js-f32-ref/u")
+              (e/host-f32-ref gg (value p (a/kid w n 0)) (value p (a/kid w n 1)))
+            (= name "%js-f64-ref/u")
+              (e/host-f64-ref gg (value p (a/kid w n 0)) (value p (a/kid w n 1)))
+            (= name "%js-sqrt") (e/float-un gg cop/OP-FSQRT (emit-f64! p (a/kid w n 1)))
             (= name "sqrt") (e/float-un gg cop/OP-FSQRT (emit-f64! p (a/kid w n 0)))
             :else
               (let [op (cond (= name "%add") cop/OP-FADD (= name "%sub") cop/OP-FSUB
+                             (= name "%js-fmin/u") cop/OP-FMIN (= name "%js-fmax/u") cop/OP-FMAX
                              (= name "%mul") cop/OP-FMUL :else cop/OP-FDIV)
                     a (emit-f64-num! p (a/kid w n 0))
                     b (emit-f64-num! p (a/kid w n 1))]
@@ -2099,7 +2454,24 @@
                          :else cir/F-OEQ)
               cmp (e/float-cmp gg pred a b)]
           (if test (do (e/branch! gg cmp yes no) 0) (e/bool gg cmp)))
-      (and (not test) (> (.level (.c p)) 0) (f64-expr? p node-id))
+      (and (not test) (> (.level (.c p)) 0) (= name "%js-int32-f64/u") (= (.count n) 1)
+           (f64-expr? p (a/kid w n 0)))
+        (e/js-int32-float gg (emit-f64! p (a/kid w n 0)))
+      (and (not test) (> (.level (.c p)) 0) (= name "%js-clamp-f64/u") (= (.count n) 1)
+           (f64-expr? p (a/kid w n 0)))
+        (e/clamp-u8 gg (emit-f64! p (a/kid w n 0)))
+      (and (not test) (> (.level (.c p)) 0) (or (= name "%js-f64-set!/u") (= name "%js-f32-set!/u"))
+           (= (.count n) 3) (f64-address-operands? p n) (f64-expr? p (a/kid w n 2)))
+        (let [x (emit-f64! p (a/kid w n 2))]
+          (set! (.has-mutated gg) true)
+          (if (= name "%js-f32-set!/u")
+              (e/host-f32-store! gg (value p (a/kid w n 0)) (value p (a/kid w n 1)) x)
+              (e/host-f64-store! gg (value p (a/kid w n 0)) (value p (a/kid w n 1)) x)))
+      ;; A non-allocating primitive such as %js-fmin/u can select a
+      ;; boxed operand in place. Reboxing the result here would insert
+      ;; a collection invisible to may-collect?, leaving earlier
+      ;; arguments unrooted. Unboxed consumers still fuse the operation.
+      (and (not test) (> (.level (.c p)) 0) (prims/slow? (.a n)) (f64-expr? p node-id))
         (box-f64! p (emit-f64! p node-id))
       (should-unbox-float? p n) (emit-unboxed-float! p node-id test yes no)
       (and (not test) (> (.level (.c p)) 0) (cons-chain? (world p) n)) (emit-cons-chain! p node-id)
@@ -2142,6 +2514,8 @@
           (test! p e2 yes no)
           (forget-pairs! p pairs))
       (= k a/N-PRIM) (do (prim-expr p i n true yes no) (do))
+      (and (= k a/N-LET) (!= (.a n) a/LET-ESCAPE))
+        (do (let-body! p n false true yes no) (do))
       (= k a/N-IF)
         (let [mark (after-mark p)
               then (e/block! gg)
@@ -2352,7 +2726,8 @@
         (let [name (prims/name (.a n))
               k0 (a/kid w n 0) k1 (a/kid w n 1)
               n0 (a/node w k0) n1 (a/node w k1)]
-          (or (and (or (= name "%add") (= name "%sub")) (tc/variable? w k0 v)
+          (or (= name "fx+/wraparound") (= name "fx-/wraparound")
+              (and (or (= name "%add") (= name "%sub")) (tc/variable? w k0 v)
                    (= (.kind n1) a/N-CONST) (o/fixnum? (.value n1))
                    (let [d (o/fixnum-value (.value n1))] (and (>= d -1024) (<= d 1024))))
               (and (= name "%add") (tc/variable? w k1 v)
@@ -2654,12 +3029,13 @@
             (for j (range 0 count) (e/def! gg (get state j) (get values j)))
             (free! (mut held)))
           (forget-pairs! p bmark))
+        (e/check-interrupt! gg)
         (e/br! gg head)
         (e/at! gg done)
         (for idx (range 0 (len (.pair-locals p)))
           (let [f (get (.pair-locals p) idx)]
             (when (= (.ty f) e/TY-NURSERY-VECTOR)
-              (set! (mut (.pair-locals p)) idx (TypeFact :v (.v f) :cell (.cell f) :ty e/TY-MUT-VECTOR :min-len (.min-len f) :lo (.lo f) :hi (.hi f))))))
+              (set! (mut (.pair-locals p)) idx (TypeFact :prev (.prev f) :typed (.typed f) :v (.v f) :cell (.cell f) :ty e/TY-MUT-VECTOR :min-len (.min-len f) :lo (.lo f) :hi (.hi f))))))
         (for nid licm-added (remove! (mut (.loop-licm p)) nid))
         (free! (mut licm-added))
         (unless pure-loop (invalidate-global-facts! p) (set! (.epoch-known p) false))
@@ -2679,6 +3055,14 @@
 
 (defn boolean-prim? [(name (slice u8))] (-> bool)
   (or (= name "eq?") (= name "eqv?") (= name "equal?") (= name "not")
+      (= name "%js-type-object?") (= name "%js-nonnull-object?") (= name "%js-object?")
+      (= name "%js-number-eq?") (= name "%js-int-set?")
+      (= name "%js-small-index?") (= name "%js-index-in-range?") (= name "%js-has-enumerated")
+      (= name "%js-symbol?") (= name "%js-array?") (= name "%js-function?")
+      (= name "%js-default-instance?") (= name "%js-inherits") (= name "%js-scheme-function?")
+      (= name "%js-in") (= name "%js-bigint?") (= name "%js-ge-nan") (= name "%js-le-nan")
+      (= name "%js-reflexive?") (= name "%js-equal") (= name "%js-strict-equal") (= name "%js-has-own") (= name "%js-truthy")
+      (= name "%js-lt") (= name "%js-gt") (= name "%js-le") (= name "%js-ge")
       (= name "null?") (= name "pair?") (= name "boolean?") (= name "char?")
       (= name "symbol?") (= name "string?") (= name "vector?") (= name "bytevector?")
       (= name "procedure?") (= name "number?") (= name "eof-object?")
@@ -2742,7 +3126,7 @@
                            (match (get (.inlinable c) cur)
                              (Some [gl]
                                (let [ci (find-inlinable-clause w gl (.count n) false)]
-                                 (and (>= ci 0) (= (inlinable-clause-kind w gl (a/clause w ci) false) 0)
+                                 (and (>= ci 0) (= (inlinable-clause-kind w gl ci false) 0)
                                       (no-gc-in-fast-tail-expr? p (.body (a/clause w ci)) (- depth 1)))))
                              (None [] false))))))
              (block :ok
@@ -2901,85 +3285,103 @@
                     (e/at! gg join)
                     (set! (.epoch-known p) (and ek-before ek-no))
                     (e/use gg result))))))
-      :else
-        (let [mark (e/scope-mark gg)
-              tmark (len (.pair-locals p))
-              count (/ (.count n) 2)
-              cache-body (and (not (.cached-heap gg)) (= count 1)
-                              (let [init (a/kid w n 1)]
-                                (and (not (body-has-non-tail-call? w init false))
-                                     (not (body-has-non-tail-call? w (.b n) tail))
-                                     (inline-allocation? w init)
-                                     (inline-allocation? w (.b n)))))
-              cache-inits (and (not cache-body) (not (.cached-heap gg)) (>= count 2)
-                               (let [(mut nalloc) 0 (mut any-nt) false]
-                                 (for j (range 0 count)
-                                   (let [init (a/kid w n (+ (* j 2) 1))]
-                                     (when (body-has-non-tail-call? w init false) (set! any-nt true))
-                                     (when (inline-allocation? w init) (set! nalloc (+ nalloc 1)))))
-                                 (and (not any-nt) (>= nalloc 2))))]
-          (when (or cache-body cache-inits) (e/cache-heap! gg))
-          (let [(mut unboxed-v) (ArrayList::new [i64] (malloc-allocator))
-                (mut unboxed-prev) (ArrayList::new [i64] (malloc-allocator))]
-            (for j (range 0 count)
-              (let [v (a/kid w n (* j 2))
-                    init (a/kid w n (+ (* j 2) 1))
-                    amark (after-mark p)]
-                (for m (range (+ j 1) count) (after-push! p (a/kid w n (+ (* m 2) 1))))
-                (after-push! p (.b n))
-                (if (and (> (.level (.c p)) 0) (not (.mutated (a/var w v))) (not (.captured (a/var w v)))
-                         (unboxable-init? w init)
-                         (f64-expr? p init))
-                    (let [fval (emit-f64! p init)
-                          fv (cir/new-var! (.fp gg) cop/T-F64)
-                          prev (get-or (.fvars p) v)]
-                      (e/def! gg fv fval)
-                      (push! (mut unboxed-v) v)
-                      (push! (mut unboxed-prev) prev)
-                      (set! (mut (.fvars p)) v (cast i64 fv))
-                      (add-type-fact! p v e/TY-FLONUM))
-                    (let [x (value p init)]
-                      (remember-pair! p init)
-                      (if (and (not (boxed? w v)) (not (.mutated (a/var w v))) (e/constant? gg x))
-                          (bind-const! p v x)
-                          (bind! p v (if (boxed? w v) (make-box p x) x)))
-                      (note-alias! p v init)
-                      (unless (.mutated (a/var w v))
-                        (let [ty (expr-type p init)
-                              nursery-vec (and (= count 1) (!= (.bailout-block gg) 0xFFFFFFFF)
-                                               (fresh-vector-init? (.c p) init)
-                                               (no-gc-in-do-loop? p (.b n)))]
-                          (cond
-                            nursery-vec (add-type-fact! p v e/TY-NURSERY-VECTOR)
-                            (and (= ty e/TY-NONE) (!= (.bailout-block gg) 0xFFFFFFFF) (fresh-vector-init? (.c p) init))
-                              (add-type-fact! p v e/TY-MUT-VECTOR)
-                            :else (add-type-fact! p v ty))
-                          (when (= ty e/TY-FIXNUM) (add-bounds-fact! p v (expr-bounds p init)))))))
-                (after-pop! p amark)))
-            (when cache-inits
-              (e/publish-heap! gg)
-              (set! (.cached-heap gg) false))
-            (let [r (expr p (.b n) tail)]
-              (for j (range 0 (len unboxed-v))
-                (let [v (get unboxed-v j) prev (get unboxed-prev j)]
-                  (if (>= prev 0) (set! (mut (.fvars p)) v prev) (remove! (mut (.fvars p)) v))))
-              (free! (mut unboxed-v))
-              (free! (mut unboxed-prev))
-              (when cache-body
-                (unless (e/terminated? gg) (e/publish-heap! gg))
-                (set! (.cached-heap gg) false))
-              (forget-pairs! p tmark)
-              (e/scope-pop! gg mark)
-              r))))))
+      :else (let-body! p n tail false 0 0))))
+
+;;; Share bindings and live-root tracking between value and test contexts.
+;;; A test may jump directly to either successor. Only cache allocations
+;;; across the body when there is a single point to publish the heap.
+(defn let-body! [(p (ptr Proc)) (n a/Node) (tail bool) (test bool) (yes u32) (no u32)] (-> u32)
+  (let [w (world p) gg (g p)]
+    (let [mark (e/scope-mark gg)
+          tmark (len (.pair-locals p))
+          count (/ (.count n) 2)
+          cache-body (and (not test) (not (.cached-heap gg)) (= count 1)
+                          (let [init (a/kid w n 1)]
+                            (and (not (body-has-non-tail-call? w init false))
+                                 (not (body-has-non-tail-call? w (.b n) tail))
+                                 (inline-allocation? w init)
+                                 (inline-allocation? w (.b n)))))
+          cache-inits (and (not cache-body) (not (.cached-heap gg)) (>= count 2)
+                           (let [(mut nalloc) 0 (mut any-nt) false]
+                             (for j (range 0 count)
+                               (let [init (a/kid w n (+ (* j 2) 1))]
+                                 (when (body-has-non-tail-call? w init false) (set! any-nt true))
+                                 (when (inline-allocation? w init) (set! nalloc (+ nalloc 1)))))
+                             (and (not any-nt) (>= nalloc 2))))]
+      (when (or cache-body cache-inits) (e/cache-heap! gg))
+      (let [(mut unboxed-v) (ArrayList::new [i64] (malloc-allocator))
+            (mut unboxed-prev) (ArrayList::new [i64] (malloc-allocator))]
+        (for j (range 0 count)
+          (let [v (a/kid w n (* j 2))
+                init (a/kid w n (+ (* j 2) 1))
+                amark (after-mark p)]
+            (unless (.resident gg)
+              (for m (range (+ j 1) count) (after-push! p (a/kid w n (+ (* m 2) 1))))
+              (after-push! p (.b n)))
+            ; Every assignment must check its value, including assignments on
+            ; cold paths. A single unannotated write keeps the normal slot.
+            (if (and (> (.level (.c p)) 0) (not (.captured (a/var w v)))
+                     (or (not (.mutated (a/var w v)))
+                         (and (.float-writes (a/var w v)) (checked-flonum? w init)))
+                     (unboxable-init? p init)
+                     (f64-expr? p init))
+                (let [fval (emit-f64! p init)
+                      fv (cir/new-var! (.fp gg) cop/T-F64)
+                      prev (get-or (.fvars p) v)]
+                  (e/def! gg fv fval)
+                  (push! (mut unboxed-v) v)
+                  (push! (mut unboxed-prev) prev)
+                  (set! (mut (.fvars p)) v (cast i64 fv))
+                  (add-type-fact! p v e/TY-FLONUM))
+                (let [x (value p init)]
+                  (remember-pair! p init)
+                  ; The initializer may call out or raise even when the
+                  ; variable itself has no live use.
+                  (when (.needed (a/var w v))
+                    (if (and (not (boxed? w v)) (not (.mutated (a/var w v))) (e/constant? gg x))
+                        (bind-const! p v x)
+                        (bind! p v (if (boxed? w v) (make-box p x) x)))
+                    (note-alias! p v init))
+                  (unless (.mutated (a/var w v))
+                    (let [ty (expr-type p init)
+                          nursery-vec (and (= count 1) (!= (.bailout-block gg) 0xFFFFFFFF)
+                                           (fresh-vector-init? (.c p) init)
+                                           (no-gc-in-do-loop? p (.b n)))]
+                      (cond
+                        nursery-vec (add-type-fact! p v e/TY-NURSERY-VECTOR)
+                        (and (= ty e/TY-NONE) (!= (.bailout-block gg) 0xFFFFFFFF) (fresh-vector-init? (.c p) init))
+                          (add-type-fact! p v e/TY-MUT-VECTOR)
+                        :else (add-type-fact! p v ty))
+                      (when (= ty e/TY-FIXNUM) (add-bounds-fact! p v (expr-bounds p init)))))))
+            (after-pop! p amark)))
+        (when cache-inits
+          (e/publish-heap! gg)
+          (set! (.cached-heap gg) false))
+        (let [r (if test (do (test! p (.b n) yes no) 0) (expr p (.b n) tail))]
+          (for j (range 0 (len unboxed-v))
+            (let [v (get unboxed-v j) prev (get unboxed-prev j)]
+              (if (>= prev 0) (set! (mut (.fvars p)) v prev) (remove! (mut (.fvars p)) v))))
+          (free! (mut unboxed-v))
+          (free! (mut unboxed-prev))
+          (when cache-body
+            (unless (e/terminated? gg) (e/publish-heap! gg))
+            (set! (.cached-heap gg) false))
+          (forget-pairs! p tmark)
+          (e/scope-pop! gg mark)
+          r)))))
+
+(defn alloc-box! [(gg (ptr e/Gen)) (x u32)] (-> u32)
+  (e/prim-begin! gg)
+  (e/case-begin! gg)
+  (e/case-end! gg (e/alloc-object gg o/KIND-BOX 0 [x]))
+  (e/slow-case! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-box)) [x] true)
+  (e/prim-end! gg))
 
 (defn make-box [(p (ptr Proc)) (x u32)] (-> u32)
   (let [gg (g p)]
-    (mark-live! p)
-    (e/prim-begin! gg)
-    (e/case-begin! gg)
-    (e/case-end! gg (e/alloc-object gg o/KIND-BOX 0 [x]))
-    (e/slow-case! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-box)) [x] true)
-    (e/prim-end! gg)))
+    (if (and (get im/COMPACT) (.resident gg) (= (.bailout-block gg) 0xFFFFFFFF))
+        (e/outlined! gg (im/symbol! (.box-helper (im/current))) [(.ctxv gg) x])
+        (do (mark-live! p) (alloc-box! gg x)))))
 
 ;;; ---- inline named-let and general procedure inlining ----
 
@@ -3128,6 +3530,10 @@
               (after-pop! p mark)))
           (inline-loop-body! p (a/kid w n (- (.count n) 1)) join res)
           (forget-pairs! p pairs))
+      (and (= k a/N-LET) (= (.a n) a/LET-ESCAPE))
+        ; A local exit in an inlined tail position returns the result
+        ; of this loop. Keep its normal tail calls as back edges too.
+        (emit-block-body! p n false true join res)
       (= k a/N-LET)
         (if (and (or-let? w n) (boolean-expr? w (a/kid w n 1)))
             (let [e1 (a/kid w n 1)
@@ -3159,7 +3565,7 @@
                   (after-push! p (.b n))
                   ; A flonum binding is held unboxed, as let-expr holds one.
                   (if (and (> (.level (.c p)) 0) (not (.mutated (a/var w v))) (not (.captured (a/var w v)))
-                           (unboxable-init? w init)
+                           (unboxable-init? p init)
                            (f64-expr? p init))
                       (let [fval (emit-f64! p init)
                             fv (cir/new-var! (.fp gg) cop/T-F64)
@@ -3755,7 +4161,7 @@
         lam (a/lam w l)
         nfree (len (.free lam))
         (mut out) (ArrayList::new [u8] (malloc-allocator))]
-    (when (and (> (.level c) 0) (> nfree 0) (<= nfree 8) (= (len (.clauses lam)) 1))
+    (when (and (not (get im/COMPACT)) (> (.level c) 0) (> nfree 0) (<= nfree 8) (= (len (.clauses lam)) 1))
       (let [cl (a/clause w (get (.clauses lam) 0))]
         (when (and (< (.rest cl) 0) (<= (.count cl) 6))
           (let [(mut scan) (FvScan :c c
@@ -3847,6 +4253,23 @@
 
 ;;; A closure of procedure `l`. `pending` are the letrec's procedures not
 ;;; yet made, whose places it leaves to be filled in.
+;;; The closure allocator receives the code address and each capture
+;;; in a register. Pending recursive bindings are filled after allocation.
+(defn pending-capture? [(fv i64) (self-var i64) (pending (ArrayList i64))] (-> bool)
+  (or (= fv self-var) (block :is (for x pending (when (= x fv) (return-from :is true))) false)))
+
+(defn compact-closure! [(p (ptr Proc)) (l i64) (self-var i64) (pending (ArrayList i64))] (-> u32)
+  (let [gg (g p) captures (.free (a/lam (world p) l)) n (len captures)
+        (mut buffer) (zeroed (array u32 8)) values (: (mut buffer) (slice u32))
+        entry (im/symbol! (get (.closure-helpers (im/current)) n))]
+    (set! values 0 (.ctxv gg))
+    (set! values 1 (e/ref! gg (get (.code-of (.c p)) l)))
+    (for i (range 0 n)
+      (let [fv (get captures i)]
+        (set! values (+ i 2) (if (pending-capture? fv self-var pending)
+                                (e/ku gg o/UNSPECIFIED) (raw-var p fv)))))
+    (e/outlined! gg entry (subslice values 0 (+ n 2)))))
+
 (defn closure [(p (ptr Proc)) (l i64) (self-var i64) (pending (ArrayList i64))] (-> u32)
   (let [w (world p)
         gg (g p)
@@ -3858,8 +4281,13 @@
         is-nc (and (< l (len (.lam-nc (.c p)))) (get (.lam-nc (.c p)) l))
         leaf-tag (if (< l (len (.lam-leaf (.c p)))) (get (.lam-leaf (.c p)) l) LEAF-NONE)]
     (when (= code-address 0) (fail "a procedure is made before its code is compiled"))
-    (if (and (= nfree 0) (< l (len (.immortal-closure (.c p)))) (!= (get (.immortal-closure (.c p)) l) 0))
-        (e/ku gg (get (.immortal-closure (.c p)) l))
+    (cond (and (= nfree 0) (< l (len (.immortal-closure (.c p)))) (!= (get (.immortal-closure (.c p)) l) 0))
+        (e/ref! gg (get (.immortal-closure (.c p)) l))
+        (and (get im/COMPACT) (.resident gg) (= (.bailout-block gg) 0xFFFFFFFF)
+             (= fast-code 0) (= nc-code 0) (not is-nc) (= leaf-tag LEAF-NONE)
+             (< nfree (len (.closure-helpers (im/current)))))
+        (compact-closure! p l self-var pending)
+        :else
         (do (mark-live! p)
             (let [fast (e/block! gg)
                   slow (e/block! gg)
@@ -3871,7 +4299,7 @@
               (let [(mut fvals) (ArrayList::new [u32] (malloc-allocator))]
                 (for f (range 0 nfree)
                   (let [fv (get (.free lam) f)
-                        val (if (or (= fv self-var) (block :is (for x pending (when (= x fv) (return-from :is true))) false))
+                        val (if (pending-capture? fv self-var pending)
                                 (e/ku gg o/UNSPECIFIED)
                                 (raw-var p fv))]
                     (push! (mut fvals) val)))
@@ -3879,7 +4307,7 @@
                 (let [base-flags (if is-nc o/FLAG-NO-COLLECT 0)
                       uncond-leaf (if (= leaf-tag LEAF-FV0) LEAF-FV0 0)
                       cond-leaf (if (or (= leaf-tag LEAF-FV0-CDR) (= leaf-tag LEAF-VREF-FV0)) leaf-tag 0)
-                      (mut chosen-code) (e/ku gg code-address)
+                      (mut chosen-code) (e/ref! gg code-address)
                       (mut chosen-hdr) (e/ku gg (o/header o/KIND-CLOSURE nfree (| base-flags uncond-leaf)))]
                   (when (!= fast-code 0)
                     (let [(mut fvt) (infer-fv-types! (.c p) l)]
@@ -3944,31 +4372,31 @@
                                               (let [nxt (e/block! gg)]
                                                 (e/branch! gg (e/ne gg (e/band gg (e/header gg val) (e/ku gg o/FLAG-NO-COLLECT)) (e/k gg 0)) nxt use-fast)
                                                 (e/at! gg nxt)))))))
-                                    (e/def! gg code-var (e/ku gg nc-code))
+                                    (e/def! gg code-var (e/ref! gg nc-code))
                                     (when (!= cond-leaf 0) (e/def! gg hdr-var (e/ku gg (o/header o/KIND-CLOSURE nfree (| base-flags cond-leaf)))))
                                     (e/br! gg picked)
                                     (e/at! gg use-fast)
-                                    (e/def! gg code-var (e/ku gg fast-code))
+                                    (e/def! gg code-var (e/ref! gg fast-code))
                                     (when (!= cond-leaf 0) (e/def! gg hdr-var (e/ku gg (o/header o/KIND-CLOSURE nfree (| base-flags cond-leaf)))))
                                     (e/br! gg picked)
                                     (e/at! gg use-slow)
                                     (cir/mark-cold! (.fp gg) use-slow)
-                                    (e/def! gg code-var (e/ku gg code-address))
+                                    (e/def! gg code-var (e/ref! gg code-address))
                                     (when (!= cond-leaf 0) (e/def! gg hdr-var (e/ku gg (o/header o/KIND-CLOSURE nfree base-flags))))
                                     (e/br! gg picked)
                                     (e/at! gg picked)
                                     (set! chosen-code (e/use gg code-var))
                                     (when (!= cond-leaf 0) (set! chosen-hdr (e/use gg hdr-var))))
                                   (if (not any-branch)
-                                      (do (set! chosen-code (e/ku gg fast-code))
+                                      (do (set! chosen-code (e/ref! gg fast-code))
                                           (when (!= cond-leaf 0)
                                             (set! chosen-hdr (e/ku gg (o/header o/KIND-CLOSURE nfree (| base-flags cond-leaf))))))
-                                      (do (e/def! gg code-var (e/ku gg fast-code))
+                                      (do (e/def! gg code-var (e/ref! gg fast-code))
                                           (when (!= cond-leaf 0) (e/def! gg hdr-var (e/ku gg (o/header o/KIND-CLOSURE nfree (| base-flags cond-leaf)))))
                                           (e/br! gg picked)
                                           (e/at! gg use-slow)
                                           (cir/mark-cold! (.fp gg) use-slow)
-                                          (e/def! gg code-var (e/ku gg code-address))
+                                          (e/def! gg code-var (e/ref! gg code-address))
                                           (when (!= cond-leaf 0) (e/def! gg hdr-var (e/ku gg (o/header o/KIND-CLOSURE nfree base-flags))))
                                           (e/br! gg picked)
                                           (e/at! gg picked)
@@ -3988,10 +4416,10 @@
               (cir/mark-cold! (.fp gg) slow)
               (if (!= (.bailout-block gg) 0xFFFFFFFF)
                   (e/br! gg (.bailout-block gg))
-                  (let [cl (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-closure)) [(e/ku gg code-address) (e/k gg nfree)])]
+                  (let [cl (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-closure)) [(e/ref! gg code-address) (e/k gg nfree)])]
                     (for f (range 0 nfree)
                       (let [fv (get (.free lam) f)]
-                        (unless (or (= fv self-var) (block :is (for x pending (when (= x fv) (return-from :is true))) false))
+                        (unless (pending-capture? fv self-var pending)
                           (e/st-wb! gg cl cl (+ o/CLOSURE-DATA (* 8 f)) (raw-var p fv)))))
                     (e/def! gg res cl)
                     (e/br! gg join)))
@@ -4021,7 +4449,7 @@
               other (e/block! gg)]
           (e/branch! gg (e/eq gg f (e/ku gg o/UNDEFINED)) unbound other)
           (e/at! gg unbound)
-          (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound)) [(e/ku gg cell)])
+          (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound)) [(e/ref! gg cell)])
           (e/at! gg other)
           (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure)) [f])))
     (e/at! gg ok)))
@@ -4059,12 +4487,49 @@
 (defn operator-value [(p (ptr Proc)) (i i64)] (-> u32)
   (let [n (a/node (world p) i)]
     (if (= (.kind n) a/N-GLOBAL)
-        (e/ld (g p) (e/ku (g p) (.value n)) o/CELL-VALUE)
+        (e/ld (g p) (e/value! (g p) (.value n)) o/CELL-VALUE)
         (let [prev (.in-call-op p)]
           (set! (.in-call-op p) true)
           (let [v (value p i)]
             (set! (.in-call-op p) prev)
             v)))))
+
+(defn emit-block-body! [(p (ptr Proc)) (n a/Node) (tail bool) (inline-loop bool)
+                        (join u32) (res u32)] (-> void)
+  (let [w (world p)
+        gg (g p)
+        k (a/kid w n 0)
+        binding (a/var w k)]
+    (unless (and (not (.mutated binding)) (not (.captured binding))
+                 (escape-only-use? w (.b n) k))
+      (fail "%block exit must be called locally with exactly one argument"))
+    (set! (mut (.escape-tail p)) k tail)
+    (unless tail
+      (set! (mut (.escape-join p)) k join)
+      (set! (mut (.escape-res p)) k res))
+    (cond
+      inline-loop (inline-loop-body! p (.b n) join res)
+      tail (tail! p (.b n))
+      :else
+        (let [v (value p (.b n))]
+          (unless (e/terminated? gg)
+            (e/def! gg res v)
+            (e/br! gg join))))
+    (remove! (mut (.escape-tail p)) k)
+    (unless tail
+      (remove! (mut (.escape-join p)) k)
+      (remove! (mut (.escape-res p)) k))))
+
+(defn local-block! [(p (ptr Proc)) (n a/Node) (tail bool)] (-> u32)
+  (let [gg (g p)
+        join (if tail 0 (e/block! gg))
+        res (if tail 0 (e/var! gg))]
+    (emit-block-body! p n tail false join res)
+    (if tail 0
+        (do (e/at! gg join)
+            (invalidate-global-facts! p)
+            (set! (.epoch-known p) false)
+            (e/use gg res)))))
 
 ;;; Local escape call/cc: when `v` is never captured, mutated, or passed as a value,
 ;;; and every use is a direct 1-arg call `(v e)`, `(call/cc (lambda (v) body))`
@@ -4151,7 +4616,7 @@
     (e/at! gg is-obj)
     (e/branch! gg (e/kind-is gg f o/KIND-CLOSURE) is-cl slow)
     (e/at! gg is-cl)
-    (e/branch! gg (e/eq gg (e/ld gg f o/CLOSURE-CODE) (e/ku gg (.callcc-code c))) fast slow)
+    (e/branch! gg (e/eq gg (e/ld gg f o/CLOSURE-CODE) (e/ref! gg (.callcc-code c))) fast slow)
     (e/at! gg fast)
     (push! (mut (.inlined-lams p)) cb-lam)
     (set! (mut (.escape-tail p)) k tail)
@@ -4292,6 +4757,7 @@
   (let [w (world p) gg (g p) cl (a/clause w (.clause p))]
     (for j (range 0 (len args))
       (e/def! gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))) (get args j)))
+    (e/check-interrupt! gg)
     (e/br! gg (.header p))))
 
 ;;; A tail call of this procedure as a jump: the arguments made, the
@@ -4341,6 +4807,7 @@
               (let [j (get fidxs i)
                     pv (get (.kids w) (+ (.first cl) j))]
                 (e/def! gg (cast u32 (get-or (.fvars p) pv)) (get fvals i))))
+            (e/check-interrupt! gg)
             (e/br! gg (.header p))
             (free! (mut bvals)))
           (free! (mut boxed-idx))
@@ -4366,11 +4833,23 @@
         nargs (if (and (e/constant? g retry) (= (e/constant g retry) 0))
                   (e/k g count)
                   (e/bor g (e/k g count) (e/shl g retry (e/k g 32))))
-        extent (cond tail (e/k g 0)
-                     skip-spill (e/k g 0)
-                     :else (do (mark-live! p) (e/spill! g)))
+        ; A call that cannot collect can skip writing live roots, but
+        ; recursion must still advance the checked frame pointer. Keep
+        ; the word initialized in case the overflow handler collects.
         fp (e/frame g)
-        callee (if (or tail skip-spill) fp (e/add g fp extent))]
+        extent (cond tail (e/k g 0)
+                     (and skip-spill (not (.resident g))) (e/k g 8)
+                     :else (do (mark-live! p) (e/spill-for-call! g)))
+        callee (if tail fp (e/add g fp extent))]
+    (when (and skip-spill (not tail))
+      (unless (.checked-stack p)
+        (let [over (e/block! g) fits (e/block! g)]
+          (e/check-stack! g callee over fits)
+          (e/at! g over)
+          (cir/mark-cold! (.fp g) over)
+          (e/error-call! g (primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow)) [fp])
+          (e/at! g fits)))
+      (unless (.resident g) (e/st! g fp 0 (e/k g 0))))
     (for j (range 4 count) (e/st! g callee (* 8 (+ j e/ARGS)) (get args j)))
     (let [r (cond
               (= count 0) (e/call! g sym target [(.ctxv g) callee f nargs] tail)
@@ -4413,7 +4892,7 @@
         fast (e/block! g)
         join (if tail fast (e/block! g))
         result (if tail 0 (e/var! g))]
-    (if known (e/br! g fast) (e/branch! g (e/eq g target (e/ku g address)) fast slow))
+    (if known (e/br! g fast) (e/branch! g (e/eq g target (e/ref! g address)) fast slow))
     (e/at! g fast)
     (let [value (if (= address (.vector-code (.c p))) (inline-vector! g args slow)
                     (rest-result! g args slow))]
@@ -4436,6 +4915,21 @@
     (None [] (let [cert (tc/certificate (.w c) (field c inlinable) l)]
                (set! (mut (.certificates c)) l cert)
                cert))))
+
+(defn compact-invoke! [(p (ptr Proc)) (op a/Node) (f u32) (args (slice u32)) (tail bool)] (-> u32)
+  (let [gg (g p)]
+    ; Preserve the name of an unbound operator. Delay this test until
+    ; after the operands, as for the ordinary procedure guard.
+    (when (and (= (.kind op) a/N-GLOBAL)
+               (= (o/cell-value (.value op)) o/UNDEFINED)
+               (not (contains? (.initialized-cells (.c p)) (.value op))))
+      (let [unbound (e/block! gg) bound (e/block! gg)]
+        (e/branch! gg (e/eq gg f (e/ku gg o/UNDEFINED)) unbound bound)
+        (e/at! gg unbound)
+        (cir/mark-cold! (.fp gg) unbound)
+        (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound)) [(e/ref! gg (.value op))])
+        (e/at! gg bound)))
+    (invoke-sym! p (im/symbol! (.invoke-helper (im/current))) (cir/none) f args (e/k gg 0) tail false)))
 
 ;;; A marker can follow a tail call if its actual callee agrees to the
 ;;; same restriction. If that guard fails, capture the same continuation
@@ -4463,7 +4957,7 @@
                     (e/branch! g (e/eq g (e/band g bits (e/ku g mask)) (e/ku g want)) ordinary reify))))
           (e/at! g reify)
           (cir/mark-cold! (.fp g) reify)
-          (invoke! p (e/rt-target g (primitive/cast (ptr i8) (.tail-forward c))) f args (e/k g j) true)
+          (invoke! p (e/ref! g (.tail-forward c)) f args (e/k g j) true)
           (e/at! g ordinary))))))
 
 (defn forwards-tail? [(p (ptr Proc)) (n a/Node)] (-> bool)
@@ -4485,7 +4979,7 @@
     (e/at! g not-cl)
     (e/branch! g (e/kind-is g f o/KIND-TAIL-TOKEN) token bad)
     (e/at! g token)
-    (let [current (e/ld g (e/ku g (.winders-cell c)) o/CELL-VALUE)
+    (let [current (e/ld g (e/ref! g (.winders-cell c)) o/CELL-VALUE)
           saved (e/ld g f o/TAIL-TOKEN-WINDERS)]
       (e/branch! g (e/eq g saved current) direct wind))
     (e/at! g direct)
@@ -4493,7 +4987,7 @@
     (cir/ret1! (.fp g) (get args 0))
     (e/at! g wind)
     (cir/mark-cold! (.fp g) wind)
-    (invoke! p (e/rt-target g (primitive/cast (ptr i8) (.tail-return c))) f args (e/k g 0) true)
+    (invoke! p (e/ref! g (.tail-return c)) f args (e/k g 0) true)
     (e/at! g bad)
     (cir/mark-cold! (.fp g) bad)
     (e/error-call! g (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure)) [f])
@@ -4501,7 +4995,7 @@
 
 (defn new-tail-token! [(c (ptr Compiler)) (g (ptr e/Gen)) (slow u32)] (-> u32)
   (let [p (e/reserve! g (e/k g (* 8 (o/words-of o/KIND-TAIL-TOKEN 0))) slow)
-        winders (e/ld g (e/ku g (.winders-cell c)) o/CELL-VALUE)
+        winders (e/ld g (e/ref! g (.winders-cell c)) o/CELL-VALUE)
         token (e/add g p (e/ku g o/OBJECT-TAG))]
     (e/st! g p 0 (e/ku g (o/header o/KIND-TAIL-TOKEN 0 0)))
     (e/st! g token o/TAIL-TOKEN-SAVED (e/ku g o/FALSE))
@@ -4525,10 +5019,10 @@
         fast (e/block! g) slow (e/block! g)
         join (if tail fast (e/block! g))
         result (if tail 0 (e/var! g))]
-    (e/branch! g (e/eq g target (e/ku g (.callcc-code c))) fast slow)
+    (e/branch! g (e/eq g target (e/ref! g (.callcc-code c))) fast slow)
     (e/at! g fast)
     (let [token (new-tail-token! c g slow)
-          value (invoke! p (e/ku g callback) arg [token] (e/k g 0) tail)]
+          value (invoke! p (e/ref! g callback) arg [token] (e/k g 0) tail)]
       (unless tail (e/def! g result value) (e/br! g join)))
     (e/at! g slow)
     (cir/mark-cold! (.fp g) slow)
@@ -4564,7 +5058,7 @@
 (defn wrapper-operand [(g (ptr e/Gen)) (w (ptr a/World)) (cl a/Clause)
                           (i i64) (args (slice u32))] (-> u32)
   (let [n (a/node w i)]
-    (if (= (.kind n) a/N-CONST) (e/ku g (.value n)) (get args (param-index w cl (.a n))))))
+    (if (= (.kind n) a/N-CONST) (e/value! g (.value n)) (get args (param-index w cl (.a n))))))
 
 (defn invoke-primitive-wrapper! [(p (ptr Proc)) (l i64) (address u64) (target u32) (f u32)
                           (args (slice u32)) (retry u32) (tail bool)] (-> u32)
@@ -4574,7 +5068,7 @@
         (let [body (a/node w (.body cl)) name (prims/name (.a body))
               start (e/block! g) slow (e/block! g)
               join (if tail start (e/block! g)) result (if tail 0 (e/var! g))]
-          (e/branch! g (e/eq g target (e/ku g address)) start slow)
+          (e/branch! g (e/eq g target (e/ref! g address)) start slow)
           (e/at! g start)
           (let [a (wrapper-operand g w cl (a/kid w body 0) args)]
             (push! (mut (.prim-fail g)) slow)
@@ -4856,24 +5350,32 @@
           tot)
       :else 0)))
 
-(defn inlinable-clause-kind [(w (ptr a/World)) (l i64) (cl a/Clause) (allow-unroll bool)] (-> i64)
-  (if (and (loopable? w cl) (inline-safe-body? w (.body cl)))
-      (let [lim (if allow-unroll 108 64)
-            sz (node-count w (.body cl) lim)]
-        (if (> sz (- lim 4))
+;;; Compute the policy-independent answer once. A caller that disallows
+;;; unrolling can still inline kinds 0 and 1 with the same size limits.
+;;; Bound the size walk before inspecting the whole body for safe uses.
+(defn classify-clause [(w (ptr a/World)) (l i64) (cl a/Clause)] (-> i64)
+  (if (loopable? w cl)
+      (let [sz (node-count w (.body cl) 101)]
+        (if (or (> sz 100) (not (inline-safe-body? w (.body cl))))
             -1
             (let [rk (self-recursion-kind w (.body cl) l (.name (a/lam w l)) (.count cl) true)]
               (cond (and (= rk 0) (<= sz 60)) 0
                     (and (= rk 1) (<= sz 52)) 1
-                    (and allow-unroll (= rk 2) (<= sz 100)) 2
+                    (= rk 2) 2
                     :else -1))))
       -1))
+
+(defn inlinable-clause-kind [(w (ptr a/World)) (l i64) (ci i64) (allow-unroll bool)] (-> i64)
+  (let [cl (elem (mut (.clauses w)) ci)]
+    (when (= (.inline-kind cl) a/INLINE-UNKNOWN)
+      (set! (.inline-kind cl) (classify-clause w l (a/clause w ci))))
+    (if (and (= (.inline-kind cl) 2) (not allow-unroll)) -1 (.inline-kind cl))))
 
 (defn has-inlinable-clause-any? [(w (ptr a/World)) (l i64)] (-> bool)
   (let [lam (a/lam w l)]
     (block :found
       (for ci (.clauses lam)
-        (when (>= (inlinable-clause-kind w l (a/clause w ci) true) 0) (return-from :found true)))
+        (when (>= (inlinable-clause-kind w l ci true) 0) (return-from :found true)))
       false)))
 
 (defn has-inlinable-clause? [(w (ptr a/World)) (l i64)] (-> bool)
@@ -4884,7 +5386,7 @@
     (block :found
       (for ci (.clauses lam)
         (let [cl (a/clause w ci)]
-          (when (and (< (.rest cl) 0) (= (.count cl) nargs) (>= (inlinable-clause-kind w l cl allow-unroll) 0))
+          (when (and (< (.rest cl) 0) (= (.count cl) nargs) (>= (inlinable-clause-kind w l ci allow-unroll) 0))
             (return-from :found ci))))
       -1)))
 
@@ -5138,7 +5640,7 @@
         gg (g p)
         lam (a/lam w l)
         cl (a/clause w ci)
-        kind (inlinable-clause-kind w l cl true)
+        kind (inlinable-clause-kind w l ci true)
         mark (e/scope-mark gg)
         tmark (len (.pair-locals p))
         lmark (len (.loop-vars p))
@@ -5148,6 +5650,7 @@
         old-loop-self (.loop-self-val p)
         old-loop-self-var (.loop-self-is-var p)
         old-unchecked (.unchecked-self-loop p)
+        old-location (.inline-location p)
         (mut saved-fv-id) (ArrayList::new [i64] (malloc-allocator))
         (mut saved-fv-var) (ArrayList::new [i64] (malloc-allocator))
         (mut saved-fv-slot) (ArrayList::new [i64] (malloc-allocator))
@@ -5157,6 +5660,7 @@
         (mut added-self) (ArrayList::new [i64] (malloc-allocator))
         aid-mark (len (.after-ids p))]
     (push! (mut (.inlined-lams p)) l)
+    (set! (.inline-location p) (.cur-loc (.fp gg)))
     (set! (.inline-depth p) (+ (.inline-depth p) 1))
     ; Bind captured free variables from self-cl with fresh unique scope IDs so
     ; they never collide with outer variables or e/SELF across enclosing loops.
@@ -5315,6 +5819,7 @@
       (set! (.loop-self-is-var p) old-loop-self-var)
       (set! (.unchecked-self-loop p) old-unchecked)
       (set! (.inline-depth p) (- (.inline-depth p) 1))
+      (set! (.inline-location p) old-location)
       (while (> (len (.loop-vars p)) lmark) (pop! (mut (.loop-vars p))))
       (for pv added-known (remove! (mut (.param-known p)) pv))
       (for pv added-const-cl (remove! (mut (.param-const-cl p)) pv))
@@ -5372,7 +5877,8 @@
                            (!= (.lam (a/var w (.v f))) l))
                   (push! (mut keep) f)))))
           (forget-pairs! p tmark)
-          (for f keep (push! (mut (.pair-locals p)) f))
+          (for f keep
+            (push-fact! p (.v f) (.cell f) e/TY-NONE 0 e/WORD-MIN e/WORD-MAX))
           (free! (mut keep)))
         (for j (range 0 (len prop-v))
           (add-type-fact! p (get prop-v j) (get prop-ty j)))
@@ -5404,7 +5910,7 @@
                            (match (get (.inlinable c) cur)
                              (Some [gl]
                                (let [ci (find-inlinable-clause w gl (.count n) false)]
-                                 (and (>= ci 0) (= (inlinable-clause-kind w gl (a/clause w ci) false) 0)
+                                 (and (>= ci 0) (= (inlinable-clause-kind w gl ci false) 0)
                                       (no-global-mutation-c? c (.body (a/clause w ci)) (- depth 1)))))
                              (None [] false)))))))
       (= k a/N-SET-LOCAL) (no-global-mutation-c? c (.b n) depth)
@@ -5678,7 +6184,7 @@
 (defn bail-inline-ok? [(p (ptr Proc)) (lam i64) (ci i64) (tail bool) (cur-cl u64)] (-> bool)
   (let [w (world p) cl (a/clause w ci)]
     (or (= (.bailout-block (g p)) 0xFFFFFFFF)
-        (and (= (inlinable-clause-kind w lam cl false) 0)
+        (and (= (inlinable-clause-kind w lam ci false) 0)
              (or (not tail)
                  (fast-tail-safe-in? (.c p) lam (.body cl) true -1 -1 cur-cl 3))))))
 
@@ -5756,7 +6262,7 @@
                               (not (has-3way-call? w (.body (a/clause w raw-local-ci)))))
                           (bail-inline-ok? p known raw-local-ci tail 0)
                           (or (= (.inline-depth p) 0)
-                              (!= (inlinable-clause-kind w known (a/clause w raw-local-ci) allow-unroll) 1)
+                              (!= (inlinable-clause-kind w known raw-local-ci allow-unroll) 1)
                               (not (body-has-non-tail-call? w (.body (a/clause w raw-local-ci)) tail)))
                           (or (.checked-stack p) bail (not (body-has-non-tail-call? w (.body (a/clause w raw-local-ci)) tail))))
                      raw-local-ci -1)
@@ -5777,7 +6283,7 @@
                               (not (has-3way-call? w (.body (a/clause w raw-param-ci)))))
                           (bail-inline-ok? p param-lam raw-param-ci tail 0)
                           (or (= (.inline-depth p) 0)
-                              (!= (inlinable-clause-kind w param-lam (a/clause w raw-param-ci) allow-unroll) 1)
+                              (!= (inlinable-clause-kind w param-lam raw-param-ci allow-unroll) 1)
                               (not (body-has-non-tail-call? w (.body (a/clause w raw-param-ci)) tail)))
                           (or (.checked-stack p) bail (not (body-has-non-tail-call? w (.body (a/clause w raw-param-ci)) tail))))
                      raw-param-ci -1)
@@ -5801,7 +6307,7 @@
                                (not (has-3way-call? w (.body (a/clause w raw-global-ci)))))
                            (bail-inline-ok? p global-lam raw-global-ci tail 0)
                            (or (= (.inline-depth p) 0)
-                               (!= (inlinable-clause-kind w global-lam (a/clause w raw-global-ci) allow-unroll) 1)
+                               (!= (inlinable-clause-kind w global-lam raw-global-ci allow-unroll) 1)
                                (not (body-has-non-tail-call? w (.body (a/clause w raw-global-ci)) tail)))
                            (or (.checked-stack p) bail (not (body-has-non-tail-call? w (.body (a/clause w raw-global-ci)) tail))))
                       raw-global-ci -1)
@@ -5822,7 +6328,7 @@
                               (not (has-3way-call? w (.body (a/clause w raw-gcode-ci)))))
                           (bail-inline-ok? p gcode-lam raw-gcode-ci tail gcode-cur)
                           (or (= (.inline-depth p) 0)
-                              (!= (inlinable-clause-kind w gcode-lam (a/clause w raw-gcode-ci) allow-unroll) 1)
+                              (!= (inlinable-clause-kind w gcode-lam raw-gcode-ci allow-unroll) 1)
                               (not (body-has-non-tail-call? w (.body (a/clause w raw-gcode-ci)) tail)))
                           (or (.checked-stack p) bail (not (body-has-non-tail-call? w (.body (a/clause w raw-gcode-ci)) tail))))
                      raw-gcode-ci -1)
@@ -5849,7 +6355,7 @@
                              (= (len (.clauses lamj)) 1)
                              (not (.mutated (a/var w pv)))
                              (let [clj (a/clause w (get (.clauses lamj) 0))]
-                               (and (>= (inlinable-clause-kind w lj clj false) 0)
+                               (and (>= (inlinable-clause-kind w lj (get (.clauses lamj) 0) false) 0)
                                     (or (.checked-stack p) (not (body-has-non-tail-call? w (.body clj) false)))
                                     (param-call-only? w (.body hcl) pv (.count clj) ho-lam (.name (a/lam w ho-lam)) j))))))]
         (push! (mut skip-lam) skip)
@@ -5954,7 +6460,7 @@
                     slow (e/block! gg)
                     join (if tail fast (e/block! gg))
                     res (if tail 0 (e/var! gg))
-                    expected (e/ku gg param-cl)]
+                    expected (e/ref! gg param-cl)]
                 (e/branch! gg (e/eq gg f expected) fast slow)
                 (e/at! gg fast)
                 (let [v (emit-inlined-clause! p param-lam param-ci (slice args) (slice arg-nodes) expected 0 false false tail)]
@@ -5980,7 +6486,7 @@
                                   (e/at! gg join)
                                   (e/use gg res)))))))
             (and (>= global-ci 0) use-epoch (.epoch-known p))
-              (let [expected (e/ku gg global-cl)
+              (let [expected (e/ref! gg global-cl)
                     gname (.name (a/lam w global-lam))
                     same-g (and (o/symbol? gname) (= (o/cell-name (.value op)) gname))
                     uamark (after-mark p)]
@@ -6006,7 +6512,7 @@
                     slow (e/block! gg)
                     join (if tail fast (e/block! gg))
                     res (if tail 0 (e/var! gg))
-                    expected (e/ku gg global-cl)
+                    expected (e/ref! gg global-cl)
                     gname (.name (a/lam w global-lam))
                     same-g (and (o/symbol? gname) (= (o/cell-name (.value op)) gname))
                     ek-before (.epoch-known p)]
@@ -6089,7 +6595,7 @@
               (let [gname (.name (a/lam w gcode-lam))
                     same-g (and (o/symbol? gname) (= (o/cell-name (.value op)) gname))
                     need-self (or (> (len (.free (a/lam w gcode-lam))) 0)
-                                  (= (inlinable-clause-kind w gcode-lam (a/clause w gcode-ci) true) 1))
+                                  (= (inlinable-clause-kind w gcode-lam gcode-ci true) 1))
                     self-cl (if need-self (operator-value p (.a n)) (e/ku gg 0))]
                 (watch! (.c p) (.value op))
                 (let [v (emit-inlined-clause! p gcode-lam gcode-ci (slice args) (slice arg-nodes) self-cl gcode-cur true same-g tail)]
@@ -6113,10 +6619,10 @@
                       (e/at! gg is-obj)
                       (e/branch! gg (e/kind-is gg f o/KIND-CLOSURE) is-cl slow)
                       (e/at! gg is-cl)
-                      (e/branch! gg (e/eq gg (e/ld gg f o/CLOSURE-CODE) (e/ku gg gcode-addr)) fast slow)))
+                      (e/branch! gg (e/eq gg (e/ld gg f o/CLOSURE-CODE) (e/ref! gg gcode-addr)) fast slow)))
                 (e/at! gg fast)
                 (let [need-self (or (> (len (.free (a/lam w gcode-lam))) 0)
-                                    (= (inlinable-clause-kind w gcode-lam (a/clause w gcode-ci) true) 1))
+                                    (= (inlinable-clause-kind w gcode-lam gcode-ci true) 1))
                       self-cl (if use-epoch (if need-self (operator-value p (.a n)) (e/ku gg 0)) f)
                       v (emit-inlined-clause! p gcode-lam gcode-ci (slice args) (slice arg-nodes) self-cl gcode-cur false same-g tail)]
                   (unless tail (e/def! gg res v) (e/br! gg join)))
@@ -6142,7 +6648,7 @@
                                 (e/at! gg join)
                                 (e/use gg res)))))))
             (> ctor-kind 0)
-              (let [expected (e/ku gg (if (= ctor-kind 1) (.vector-closure (.c p)) (.list-closure (.c p))))
+              (let [expected (e/ref! gg (if (= ctor-kind 1) (.vector-closure (.c p)) (.list-closure (.c p))))
                     fast (e/block! gg)
                     slow (e/block! gg)
                     join (if tail fast (e/block! gg))
@@ -6237,7 +6743,7 @@
                     (e/branch! gg (e/eq gg (get args null-arg-idx) (e/ku gg o/NULL)) null-hit null-miss)
                     (e/at! gg null-hit)
                     (let [nv (cond
-                               (= null-ret-kind 1) (e/ku gg null-ret-val)
+                               (= null-ret-kind 1) (e/value! gg null-ret-val)
                                (= null-ret-kind 2) (get args null-ret-arg)
                                :else (e/bool gg (e/eq gg (get args null-ret-arg) (e/ku gg o/NULL))))]
                       (if tail
@@ -6254,7 +6760,7 @@
                                   slow (e/block! gg)
                                   join (e/block! gg)
                                   res (e/var! gg)
-                                  self-expected (if (!= imm-self 0) (e/ku gg imm-self) (e/use gg (.self p)))]
+                                  self-expected (if (!= imm-self 0) (e/ref! gg imm-self) (e/use gg (.self p)))]
                               (e/branch! gg (e/eq gg f self-expected) fast slow)
                               (e/at! gg fast)
                               (let [retry (if (and (= (.kind op) a/N-GLOBAL) (= (.value op) (.retry-cell p))) (e/k gg 1) (e/k gg 0))
@@ -6275,7 +6781,7 @@
                               (cond
                                 (and (!= epoch-imm-cl 0) (.epoch-known p))
                                   (do (watch! (.c p) (.value op))
-                                      (let [fc (e/ku gg epoch-imm-cl)
+                                      (let [fc (e/ref! gg epoch-imm-cl)
                                             ft (e/ld gg fc o/CLOSURE-CODE)]
                                         (invoke! p ft fc (slice args) (e/k gg 0) tail)))
                                 (!= epoch-imm-cl 0)
@@ -6286,7 +6792,7 @@
                                     (watch! (.c p) (.value op))
                                     (e/branch! gg (guard-ok gg (.c p)) fast slow)
                                     (e/at! gg fast)
-                                    (let [fc (e/ku gg epoch-imm-cl)
+                                    (let [fc (e/ref! gg epoch-imm-cl)
                                           ft (e/ld gg fc o/CLOSURE-CODE)
                                           fv (invoke! p ft fc (slice args) (e/k gg 0) tail)]
                                       (unless tail (e/def! gg res fv) (e/br! gg join)))
@@ -6316,6 +6822,12 @@
                                       (e/br! gg (.bailout-block gg))
                                       (let [dead (e/block! gg)] (e/at! gg dead))
                                       (e/ku gg o/UNSPECIFIED))
+                                (and (get im/COMPACT) (.resident gg) (< known 0)
+                                     (!= op-ty e/TY-CLOSURE) (!= op-ty e/TY-NC-CLOSURE)
+                                     (not bail) (not skip-nc) (not forwards) (not tail-tok)
+                                     (not (and (= (.kind op) a/N-GLOBAL) (= (.value op) (.retry-cell p))))
+                                     (= (callcc-callback p n op) 0))
+                                  (compact-invoke! p op f (slice args) tail)
                                 :else
                                   (do (cond
                                         (or tail-tok (>= known 0) (= op-ty e/TY-CLOSURE) (= op-ty e/TY-NC-CLOSURE)) (do)
@@ -6359,7 +6871,7 @@
                  (get (.fast-code-of (.c p)) known) 0)
         nc (if (and (>= known 0) (< known (len (.nc-code-of (.c p)))))
                (get (.nc-code-of (.c p)) known) 0)]
-    (if (and (!= address 0) (= fast 0) (= nc 0)) (e/ku (g p) address) (e/ld (g p) f o/CLOSURE-CODE))))
+    (if (and (!= address 0) (= fast 0) (= nc 0)) (e/ref! (g p) address) (e/ld (g p) f o/CLOSURE-CODE))))
 
 ;;; ---- a procedure's CIR ----
 
@@ -6400,10 +6912,10 @@
           (e/at! g typed)))
       (when (!= (.cell entry) 0)
         (let [bound (e/block! g)]
-          (e/branch! g (e/eq g (e/ld g (e/ku g (.cell entry)) o/CELL-VALUE) (.xv g)) bound fallback)
+          (e/branch! g (e/eq g (e/ld g (e/ref! g (.cell entry)) o/CELL-VALUE) (.xv g)) bound fallback)
           (e/at! g bound)))
       (let [ty (if (.floating entry) cop/T-F64 cop/T-I64)
-            r (e/typed-call! g (cir/none) (e/ku g (.address entry)) (slice args) false ty)]
+            r (e/typed-call! g (cir/none) (e/ref! g (.address entry)) (slice args) false ty)]
         (if (.floating entry)
             (do (when (.non-tail entry)
                   (let [success (e/block! g)]
@@ -6412,7 +6924,7 @@
                 ; Boxing may collect; no Scheme roots from this frame are needed after r is computed.
                 (e/st! g (.ctxv g) h/CTX-TOP (e/frame g))
                 (cir/ret1! (.fp g)
-                  (e/c-call! g (e/k g (e/address (primitive/cast (ptr i8) (fnptr-of rt/rt-box-float)))) [(.ctxv g) r] false)))
+                  (e/c-call! g (e/plain-target g (primitive/cast (ptr i8) (fnptr-of rt/rt-box-float))) [(.ctxv g) r] false)))
             (let [success (e/block! g)]
               (e/branch! g (e/ne g r (e/ku g num/RETRY)) success fallback)
               (e/at! g success)
@@ -6461,6 +6973,7 @@
             (for j (range 0 (len args))
               (let [v (get (.kids w) (+ (.first cl) j))]
                 (e/def! gg (cast u32 (get-or (.vars p) v)) (get args j)))))
+          (e/check-interrupt! gg)
           (e/br! gg header)
           (forget-pairs! p facts)
           (free! (mut kids))
@@ -6496,7 +7009,7 @@
                               kl (if (.mutated vr) -1 (.known vr))]
                           (and (>= kl 0)
                                (let [ci (find-inlinable-clause w kl (.count n) false)]
-                                 (and (>= ci 0) (= (inlinable-clause-kind w kl (a/clause w ci) false) 0)
+                                 (and (>= ci 0) (= (inlinable-clause-kind w kl ci false) 0)
                                       (body-has-non-tail-call? w (.body (a/clause w ci)) false))))))))
             (body-inlines-nt-callee? w (.a n) false)
             (block :args
@@ -6605,7 +7118,7 @@
               fallback (if (= cell 0) NO-LOOP (e/block! gg))]
           (when (!= cell 0)
             (let [same (e/block! gg)]
-              (e/branch! gg (e/eq gg (e/ld gg (e/ku gg cell) o/CELL-VALUE) (e/use gg (.self p))) same fallback)
+              (e/branch! gg (e/eq gg (e/ld gg (e/ref! gg cell) o/CELL-VALUE) (e/use gg (.self p))) same fallback)
               (e/at! gg same)))
           (after-push! p (.body cl))
           (mark-live! p)
@@ -6674,7 +7187,7 @@
         (e/br! g slow))
     (e/at! g slow)
     (cir/mark-cold! (.fp g) slow)
-    (e/c-call! g (e/k g (e/address (primitive/cast (ptr i8) (fnptr-of rt/rt-rest))))
+    (e/c-call! g (e/plain-target g (primitive/cast (ptr i8) (fnptr-of rt/rt-rest)))
                [(.ctxv g) (e/frame g) (e/k g slot) (.nv g)] false)
     (e/def! g (.self p) (e/ld g (e/frame g) (* 8 e/SELF-SLOT)))
     (for j (range 0 (len param-cvs))
@@ -6743,14 +7256,14 @@
         delta (.delta (get steps counter))]
     (push! (mut (.prim-fail g)) fallback)
     (when (= (.kind op) a/N-GLOBAL)
-      (e/guard! g (e/eq g (e/ld g (e/ku g (.value op)) o/CELL-VALUE) (e/use g (.self p)))))
+      (e/guard! g (e/eq g (e/ld g (e/value! g (.value op)) o/CELL-VALUE) (e/use g (.self p)))))
     (for j (range 0 (len steps))
       (let [step (get steps j)]
         (when (!= (.cell step) 0)
-          (let [f (e/ld g (e/ku g (.cell step)) o/CELL-VALUE)]
+          (let [f (e/ld g (e/ref! g (.cell step)) o/CELL-VALUE)]
             (e/guard! g (e/object? g f))
             (e/guard! g (e/kind-is g f o/KIND-CLOSURE))
-            (e/guard! g (e/eq g (e/ld g f o/CLOSURE-CODE) (e/ku g (.code step))))))
+            (e/guard! g (e/eq g (e/ld g f o/CLOSURE-CODE) (e/ref! g (.code step))))))
         (when (.numeric step)
           (e/guard! g (e/fixnum? g (raw-var p (get (.kids w) (+ (.first cl) j))))))))
     (let [distance (e/sar g (raw-var p counter-v) (e/k g 1))
@@ -6869,6 +7382,7 @@
                           (expr-may-grow-frame? c (a/kid w n (+ (* j 3) 2)) false depth))
                   (return-from :steps true)))
               false))
+      (and (= k a/N-PRIM) (prims/invokes? (.a n))) true
       (or (= k a/N-PRIM) (= k a/N-RECORD))
         (block :args
           (for j (range 0 (.count n))
@@ -6917,7 +7431,7 @@
                           (match (get (.inlinable c) cur)
                             (Some [gl]
                               (let [ci (find-inlinable-clause w gl (.count n) false)]
-                                (and (>= ci 0) (= (inlinable-clause-kind w gl (a/clause w ci) false) 0)
+                                (and (>= ci 0) (= (inlinable-clause-kind w gl ci false) 0)
                                      (fresh-vector-init? c (.body (a/clause w ci))))))
                             (None [] false))
                           false))))))))
@@ -7124,14 +7638,14 @@
                                   (match (get (.inlinable c) cur)
                                     (Some [gl]
                                       (let [ci (if (!= gl self-lam) (find-inlinable-clause w gl (.count n) false) -1)]
-                                        (and (>= ci 0) (= (inlinable-clause-kind w gl (a/clause w ci) false) 0)
+                                        (and (>= ci 0) (= (inlinable-clause-kind w gl ci false) 0)
                                              (fast-tail-safe-in? c gl (.body (a/clause w ci)) false -1 -1 0 (- depth 1)))))
                                     (None [] false))
                                 (and (o/closure? cur) (contains? (.inlinable-code c) (o/closure-code cur)))
                                   (match (get (.inlinable-code c) (o/closure-code cur))
                                     (Some [gl]
                                       (let [ci (if (!= gl self-lam) (find-inlinable-clause w gl (.count n) false) -1)]
-                                        (and (>= ci 0) (= (inlinable-clause-kind w gl (a/clause w ci) false) 0)
+                                        (and (>= ci 0) (= (inlinable-clause-kind w gl ci false) 0)
                                              (fast-tail-safe-in? c gl (.body (a/clause w ci)) false -1 -1 cur (- depth 1)))))
                                     (None [] false))
                                 :else false))
@@ -7146,7 +7660,7 @@
                                   (match (get (.inlinable c) fv-cl)
                                     (Some [gl]
                                       (let [ci (if (!= gl self-lam) (find-inlinable-clause w gl (.count n) false) -1)]
-                                        (and (>= ci 0) (= (inlinable-clause-kind w gl (a/clause w ci) false) 0)
+                                        (and (>= ci 0) (= (inlinable-clause-kind w gl ci false) 0)
                                              (fast-tail-safe-in? c gl (.body (a/clause w ci)) false -1 -1 0 (- depth 1)))))
                                     (None [] false))
                                   false))
@@ -7181,7 +7695,7 @@
                   (and (>= kl 0) (!= kl self-lam)
                        (let [ci (find-inlinable-clause w kl (.count n) false)]
                          (and (>= ci 0)
-                              (= (inlinable-clause-kind w kl (a/clause w ci) false) 0)
+                              (= (inlinable-clause-kind w kl ci false) 0)
                               (if-has-pure-leaf? c kl (.body (a/clause w ci)) 4)
                               (block :args
                                 (for j (range 0 (.count n))
@@ -7256,7 +7770,8 @@
               (return-from :walk (if (and (!= cur body) (or (>= steps 2) (and (= steps 1) (not (body-has-self-call? w l cur)) (>= (count-non-tail-calls w cur true 3) 3)))) cur -1)))))
       (if (and (!= cur body) (or (>= steps 2) (and (= steps 1) (not (body-has-self-call? w l cur)) (>= (count-non-tail-calls w cur true 3) 3)))) cur -1))))
 
-;;; Whether every non-tail call in `i` is on a `TY-NC-CLOSURE` free var (zero fp growth).
+;;; If every non-tail call is a no-collect free variable, the one-word
+;;; call-site check suffices. No full prologue check is needed.
 (defn all-nt-calls-nc? [(w (ptr a/World)) (i i64) (lam a/Lam) (fv-types (slice u8)) (tail bool)] (-> bool)
   (let [n (a/node w i) k (.kind n)]
     (cond
@@ -7616,6 +8131,9 @@
                 (expr-no-collect? c l (.body cl) 2))))))
 
 (defn proc-cir! [(c (ptr Compiler)) (l i64) (fast NumericEntry) (certificate u64) (bailout-slow u64) (self-sym u32) (fv-types (slice u8)) (nc-fallback u64) (body-override i64) (rec-node i64) (rec-target u64) (entry-guard u64)] (-> bool)
+  (procedure-body! c l fast certificate bailout-slow self-sym fv-types nc-fallback body-override rec-node rec-target entry-guard -1))
+
+(defn procedure-body! [(c (ptr Compiler)) (l i64) (fast NumericEntry) (certificate u64) (bailout-slow u64) (self-sym u32) (fv-types (slice u8)) (nc-fallback u64) (body-override i64) (rec-node i64) (rec-target u64) (entry-guard u64) (arity i64)] (-> bool)
   (let [w (.w c)
         fp (.func c)
         lam (a/lam w l)
@@ -7646,11 +8164,12 @@
                       :after-live (ArrayList::new [i64] (malloc-allocator))
                       :after-ids (ArrayList::new [i64] (malloc-allocator))
                       :pair-locals (ArrayList::new [TypeFact] (malloc-allocator))
+                      :fact-heads (HashMap::new [i64 i64] (malloc-allocator))
                       :pair-pure is-pair-pure
                       :pair-cars (ArrayList::new [PairField] (malloc-allocator))
                       :clause -1 :header NO-LOOP :loop-lam l :loop-self-val 0 :loop-self-is-var false
                       :unchecked-self-loop false :fallback-call 0
-                      :inline-depth 0 :inlined-lams (ArrayList::new [i64] (malloc-allocator))
+                      :inline-depth 0 :inline-location 0 :inlined-lams (ArrayList::new [i64] (malloc-allocator))
                       :loop-vars (ArrayList::new [i64] (malloc-allocator))
                       :param-known (HashMap::new [i64 i64] (malloc-allocator))
                       :param-const-cl (HashMap::new [i64 u64] (malloc-allocator))
@@ -7704,7 +8223,7 @@
           (e/branch! gg (guard-ok gg c) ok bad)
           (e/at! gg bad)
           (cir/mark-cold! fp bad)
-          (e/c-call! gg (e/ku gg (if (!= nc-fallback 0) nc-fallback entry-guard))
+          (e/c-call! gg (e/ref! gg (if (!= nc-fallback 0) nc-fallback entry-guard))
                      [(.ctxv gen) (e/frame gg) (.xv gen) nv-raw (.a0v gen) (.a1v gen) (.a2v gen) (.a3v gen)] true)
           (e/at! gg ok)))
       ; Defer stack-limit check past a leaf base-case `if` arm (e.g. null? base case)
@@ -7725,7 +8244,7 @@
       (when (and check-stack (= defer-stack 0))
         (let [over (e/block! gg)
               fits (e/block! gg)]
-          (e/branch! gg (e/ult gg (e/ld gg (.ctxv gen) h/CTX-STACK-LIMIT) (e/add gg (e/frame gg) (.frame-bytes gen))) over fits)
+          (e/check-stack! gg (e/add gg (e/frame gg) (.frame-bytes gen)) over fits)
           (e/at! gg over)
           (cir/mark-cold! fp over)
           (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow)) [(e/frame gg)])
@@ -7741,23 +8260,30 @@
         (let [ci (get (.clauses lam) cidx)
               cl (a/clause w ci)
               nreq (.count cl)
-              yes (e/block! gg)
-              no (e/block! gg)]
-          (e/branch! gg (if (>= (.rest cl) 0) (e/ge gg (.nv gen) (e/k gg nreq)) (e/eq gg (.nv gen) (e/k gg nreq))) yes no)
-          (e/at! gg yes)
+              yes (if (< arity 0) (e/block! gg) (cir/none))
+              no (if (< arity 0) (e/block! gg) (cir/none))]
+          (when (< arity 0)
+            (e/branch! gg (if (>= (.rest cl) 0) (e/ge gg (.nv gen) (e/k gg nreq)) (e/eq gg (.nv gen) (e/k gg nreq))) yes no)
+            (e/at! gg yes))
           (let [mark (e/scope-mark gg)
                 saved-slots (.slots gen)
                 (mut param-cvs) (ArrayList::new [u32] (malloc-allocator))]
             (set! (.slots gen) (+ e/ARGS (+ nreq (if (>= (.rest cl) 0) 1 0))))
-            ; Bind all parameters into CIR variables before any allocation/boxing so packed-roots protects them.
+            ; Keep the original argument positions for arity, rest and
+            ; retry. A parameter without a live read or assignment needs
+            ; no GC home. The caller still evaluates every argument.
             (for j (range 0 nreq)
               (let [v (get (.kids w) (+ (.first cl) j))
                     cv (bind-param-raw! pp v (+ e/ARGS j) (reg-arg gg j))]
                 (push! (mut param-cvs) cv)))
-            (when (>= (.rest cl) 0)
+            (when (and (>= (.rest cl) 0) (.needed (a/var w (.rest cl))))
               (let [rv (bind-rest! pp nreq (slice param-cvs) (> (.level c) 0))]
                 (bind-param-raw! pp (.rest cl) (+ e/ARGS nreq) rv)))
             (set! (.packed-roots gen) true)
+            (when (and (= bailout-slow 0)
+                       (or (get im/COMPACT)
+                           (and (im/active?) (> (node-count w (.body cl) 1601) 1600))))
+              (e/resident-roots! gg))
             ; A boxed parameter's box is made here: what the body uses is needed after.
             (let [amark (after-mark pp)]
               (after-push! pp (.body cl))
@@ -7872,7 +8398,7 @@
                                    (if (< j nreq)
                                        (e/use gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))))
                                        (e/k gg 0))))
-                          (e/c-call! gg (e/ku gg entry-guard) (slice cargs) true)
+                          (e/c-call! gg (e/ref! gg entry-guard) (slice cargs) true)
                           (free! (mut cargs))
                           (e/at! gg ok)))))
                   (when loops (push! (mut (.after-ids p)) e/SELF))
@@ -7889,7 +8415,7 @@
                         (e/at! gg yes)
                         (when (= defer-stack 2)
                           (let [over (e/block! gg) fits (e/block! gg)]
-                            (e/branch! gg (e/ult gg (e/ld gg (.ctxv gen) h/CTX-STACK-LIMIT) (e/add gg (e/frame gg) (.frame-bytes gen))) over fits)
+                            (e/check-stack! gg (e/add gg (e/frame gg) (.frame-bytes gen)) over fits)
                             (e/at! gg over)
                             (cir/mark-cold! fp over)
                             (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow)) [(e/frame gg)])
@@ -7898,7 +8424,7 @@
                         (e/at! gg no)
                         (when (= defer-stack 1)
                           (let [over (e/block! gg) fits (e/block! gg)]
-                            (e/branch! gg (e/ult gg (e/ld gg (.ctxv gen) h/CTX-STACK-LIMIT) (e/add gg (e/frame gg) (.frame-bytes gen))) over fits)
+                            (e/check-stack! gg (e/add gg (e/frame gg) (.frame-bytes gen)) over fits)
                             (e/at! gg over)
                             (cir/mark-cold! fp over)
                             (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow)) [(e/frame gg)])
@@ -7920,23 +8446,29 @@
                       (push! (mut bargs) (e/k gg nreq))
                       (for j (range 0 nreg)
                         (push! (mut bargs) (e/use gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))))))
-                      (e/c-call! gg (e/ku gg bailout-slow) (slice bargs) true)
+                      (e/c-call! gg (e/ref! gg bailout-slow) (slice bargs) true)
                       (free! (mut bargs))))
                   (when cache (set! (.cached-heap gg) false))
                   (while (> (len (.after-ids p)) amark) (pop! (mut (.after-ids p))))))))
+            (when (.resident gen) (e/finish-resident! gg))
             (set! (.packed-roots gen) false)
             (set! (.entry-roots gen) 0)
             (e/scope-pop! gg mark)
             (set! (.slots gen) (if (> (.slots gen) saved-slots) (.slots gen) saved-slots)))
-          (e/at! gg no)))
+          (when (< arity 0) (e/at! gg no))))
       ; No clause takes this many arguments (or multi-clause fast-tail-entry arity fallback).
-      (cir/mark-cold! fp (.cur fp))
-      (if (and (!= bailout-slow 0) (> (len (.clauses lam)) 1))
-          (e/c-call! gg (e/ku gg bailout-slow)
-                     [(.ctxv gen) (e/frame gg) (.xv gen) (.nv gen) (.a0v gen) (.a1v gen) (.a2v gen) (.a3v gen)] true)
-          (do (set! (.has-mutated gen) true)
-              (spill-reg-args! gg (.xv gen))
-              (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-arity)) [(e/frame gg) (.nv gen)]))))
+      (when (< arity 0)
+        (cir/mark-cold! fp (.cur fp))
+        (if (and (!= bailout-slow 0) (> (len (.clauses lam)) 1))
+            (e/c-call! gg (e/ref! gg bailout-slow)
+                       [(.ctxv gen) (e/frame gg) (.xv gen) (.nv gen) (.a0v gen) (.a1v gen) (.a2v gen) (.a3v gen)] true)
+            (if (get im/COMPACT)
+                (e/error-tail! gg (.arity-error (im/current))
+                               [(.ctxv gen) (e/frame gg) (.xv gen) (.nv gen)
+                                (.a0v gen) (.a1v gen) (.a2v gen) (.a3v gen)])
+                (do (set! (.has-mutated gen) true)
+                    (spill-reg-args! gg (.xv gen))
+                    (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-arity)) [(e/frame gg) (.nv gen)]))))))
       ; Raising what a routine left pending: a tail call of the raise handler.
       (when (.uses-raise gen)
         (e/at! gg (.raise-block gen))
@@ -7944,6 +8476,7 @@
       (let [slots (.slots gen)]
         (when (> slots (- h/STACK-SLACK 64)) (fail "a procedure needs more frame slots than the stack's slack"))
         (set! (.imm (cir/val fp (.frame-bytes gen))) (* 8 slots)))
+      (e/place-cell-addresses! gg)
       (cir/finish! fp)))
     (let [eligible (and (= bailout-slow 0) (not did-list-build)
                         (= (.address fast) 0) (> (.level c) 0)
@@ -7960,6 +8493,7 @@
       (free! (mut (.var-scope-id p)))
       (free! (mut (.after-live p)))
       (free! (mut (.pair-locals p)))
+      (free! (mut (.fact-heads p)))
       (free! (mut (.pair-cars p)))
       (free! (mut (.inlined-lams p)))
       (free! (mut (.loop-vars p)))
@@ -7979,7 +8513,7 @@
 ;;; A tail call of the raise handler with what is pending, from this frame.
 (defn raise-pending! [(gg (ptr e/Gen)) (raise-cell u64)] (-> void)
   (let [fr (e/frame gg)
-        handler (e/ld gg (e/ku gg raise-cell) o/CELL-VALUE)
+        handler (e/ld gg (e/ref! gg raise-cell) o/CELL-VALUE)
         pending (e/ld gg (.ctxv gg) h/CTX-PENDING)]
     (e/c-call! gg (e/ld gg handler o/CLOSURE-CODE)
                [(.ctxv gg) fr handler (e/k gg 1) pending] true)
@@ -8009,69 +8543,381 @@
     (e/gen-free! gg)
     (backend! c "error-trampoline" 0)))
 
+;;; Share cold procedure exits in the prelude. Each receives the original
+;;; Scheme frame. In particular an arity mismatch needs all incoming
+;;; register arguments to make its frame visible to the collector.
+(defn emit-error! [(c (ptr Compiler)) (name (slice u8)) (routine (ptr i8)) (arity bool) (reserved u64)] (-> void)
+  (let [fp (.func c)
+        (mut gen) (e/gen-new (.ctx c) fp (.raise-cell c))
+        gg (primitive/cast (ptr e/Gen) (mut gen))]
+    (cir/reset! fp name)
+    (cir/set-block! fp (cir/new-block! fp))
+    (set! (.ctxv gen) (cir/arg! fp cop/T-I64 false))
+    (set! (.frame gen) (e/var! gg))
+    (e/def! gg (.frame gen) (cir/arg! fp cop/T-I64 false))
+    (set! (.xv gen) (cir/arg! fp cop/T-I64 false))
+    (if arity
+        (do
+          (set! (.nv gen) (cir/arg! fp cop/T-I64 false))
+          (set! (.a0v gen) (cir/arg! fp cop/T-I64 false))
+          (set! (.a1v gen) (cir/arg! fp cop/T-I64 false))
+          (set! (.a2v gen) (cir/arg! fp cop/T-I64 false))
+          (set! (.a3v gen) (cir/arg! fp cop/T-I64 false))
+          (spill-reg-args! gg (.xv gen))
+          (e/error-call! gg routine [(e/frame gg) (.nv gen)]))
+        (e/error-call! gg routine [(.xv gen)]))
+    (cir/finish! fp)
+    (e/gen-free! gg)
+    (let [entry (backend-entry! c name 0 (cir/none) -1 -1 reserved)]
+      (if arity (set! (.arity-error (im/current)) entry)
+          (set! (mut (.errors (im/current))) (primitive/cast u64 routine) entry)))))
+
+;;; Stores of tagged values need a remembered-set barrier. Compact
+;;; procedures share its branches and growth path, including the store
+;;; itself. The slot is an interior address, so this entry cannot collect.
+(defn emit-store! [(c (ptr Compiler))] (-> void)
+  (let [fp (.func c)
+        (mut gen) (e/gen-new (.ctx c) fp (.raise-cell c))
+        gg (primitive/cast (ptr e/Gen) (mut gen))]
+    (cir/reset! fp "store-tagged")
+    (cir/set-block! fp (cir/new-block! fp))
+    (set! (.ctxv gen) (cir/arg! fp cop/T-I64 false))
+    (let [owner (cir/arg! fp cop/T-I64 false)
+          slot (cir/arg! fp cop/T-I64 false)
+          value (cir/arg! fp cop/T-I64 false)]
+      (e/st-wb! gg owner slot 0 value)
+      (cir/ret1! fp value))
+    (cir/finish! fp)
+    (e/gen-free! gg)
+    (set! (.store-slow (im/current)) (backend-entry! c "store-tagged" 0 (cir/none) -1 -1 (.store-slow (im/current))))))
+
+;;; A compact dynamic call can validate the callee and tail-transfer
+;;; all argument registers in a shared entry. The caller already polled
+;;; at a tail edge. Extra arguments stay in the original Scheme frame.
+(defn emit-invoke! [(c (ptr Compiler))] (-> void)
+  (let [fp (.func c)
+        (mut gen) (e/gen-new (.ctx c) fp (.raise-cell c))
+        gg (primitive/cast (ptr e/Gen) (mut gen))]
+    (cir/reset! fp "invoke-checked")
+    (cir/set-block! fp (cir/new-block! fp))
+    (set! (.ctxv gen) (cir/arg! fp cop/T-I64 false))
+    (let [frame (cir/arg! fp cop/T-I64 false) f (cir/arg! fp cop/T-I64 false)
+          n (cir/arg! fp cop/T-I64 false)
+          a0 (cir/arg! fp cop/T-I64 false) a1 (cir/arg! fp cop/T-I64 false)
+          a2 (cir/arg! fp cop/T-I64 false) a3 (cir/arg! fp cop/T-I64 false)
+          check (e/block! gg) call (e/block! gg) bad (e/block! gg)]
+      (e/branch! gg (e/object? gg f) check bad)
+      (e/at! gg check)
+      (e/branch! gg (e/kind-is gg f o/KIND-CLOSURE) call bad)
+      (e/at! gg call)
+      (e/emit-call! gg (cir/none) (e/ld gg f o/CLOSURE-CODE)
+                    [(.ctxv gen) frame f n a0 a1 a2 a3] true cop/T-I64)
+      (e/at! gg bad)
+      (cir/mark-cold! fp bad)
+      (set! (.frame gen) (e/var! gg))
+      (e/def! gg (.frame gen) frame)
+      (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure)) [f]))
+    (cir/finish! fp)
+    (e/gen-free! gg)
+    (set! (.invoke-helper (im/current)) (backend-entry! c "invoke-checked" 0 (cir/none) -1 -1 (.invoke-helper (im/current))))))
+
+;;; Share the fast and collecting paths for mutable captured bindings.
+;;; The caller publishes the live frame. rt-box protects its argument
+;;; before allocating, so a nursery miss needs no extra caller spill.
+(defn emit-box! [(c (ptr Compiler))] (-> void)
+  (let [fp (.func c)
+        (mut gen) (e/gen-new (.ctx c) fp (.raise-cell c))
+        gg (primitive/cast (ptr e/Gen) (mut gen))]
+    (cir/reset! fp "make-box")
+    (cir/set-block! fp (cir/new-block! fp))
+    (set! (.ctxv gen) (cir/arg! fp cop/T-I64 false))
+    (let [x (cir/arg! fp cop/T-I64 false)]
+      (set! (.frame gen) (e/var! gg))
+      (e/def! gg (.frame gen) (e/ld gg (.ctxv gen) h/CTX-TOP))
+      (set! (.frame-bytes gen) (e/k gg 0))
+      (let [box (alloc-box! gg x)]
+        (e/publish-heap! gg)
+        (cir/ret1! fp box)))
+    (when (.uses-raise gen)
+      (e/at! gg (.raise-block gen))
+      (raise-pending! gg (.raise-cell c)))
+    (cir/finish! fp)
+    (e/gen-free! gg)
+    (set! (.box-helper (im/current)) (backend-entry! c "make-box" 0 (cir/none) -1 -1 (.box-helper (im/current))))))
+
+;;; In compact code the nursery check, fallback allocation, and barriers
+;;; used to appear at every closure site. Share them for each register
+;;; arity. Only the slow branch roots the captures. The code pointer is
+;;; a native address and must never be scanned by the Scheme collector.
+(defn emit-closure! [(c (ptr Compiler)) (n i64)] (-> void)
+  (let [fp (.func c)
+        (mut gen) (e/gen-new (.ctx c) fp (.raise-cell c))
+        gg (primitive/cast (ptr e/Gen) (mut gen))]
+    (cir/reset! fp "capture")
+    (cir/set-block! fp (cir/new-block! fp))
+    (set! (.ctxv gen) (cir/arg! fp cop/T-I64 false))
+    (let [code (cir/arg! fp cop/T-I64 false)
+          (mut args) (zeroed (array u32 6)) (mut temps) (zeroed (array u32 6))
+          slow (e/block! gg)]
+      (for i (range 0 n) (set! args i (cir/arg! fp cop/T-I64 false)))
+      (let [mem (e/reserve! gg (e/k gg (* 8 (o/words-of o/KIND-CLOSURE n))) slow)]
+        (e/st! gg mem 0 (e/ku gg (o/header o/KIND-CLOSURE n 0)))
+        (e/st! gg mem 8 code)
+        (for i (range 0 n) (e/st! gg mem (* 8 (+ 2 i)) (get args i)))
+        (cir/ret1! fp (e/add gg mem (e/ku gg o/OBJECT-TAG))))
+      (e/at! gg slow)
+      (cir/mark-cold! fp slow)
+      (set! (.frame gen) (e/var! gg))
+      (e/def! gg (.frame gen) (e/ld gg (.ctxv gen) h/CTX-TOP))
+      ; There is no Scheme self slot in a native helper. Let spill! use
+      ; the exact capture prefix, from slot zero through the last capture.
+      (set! (.packed-roots gen) true)
+      (for i (range 0 n) (set! temps i (e/temp! gg (get args i))))
+      (let [cl (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-closure)) [code (e/k gg n)])]
+        (for i (range 0 n)
+          (e/st-wb! gg cl cl (+ o/CLOSURE-DATA (* 8 i)) (e/use gg (get temps i))))
+        (cir/ret1! fp cl)))
+    (when (.uses-raise gen)
+      (e/at! gg (.raise-block gen))
+      (raise-pending! gg (.raise-cell c)))
+    (cir/finish! fp)
+    (e/gen-free! gg)
+    (let [im (im/current) at (if (< n (len (.closure-helpers im))) (get (.closure-helpers im) n) 0)
+          entry (backend-entry! c "capture" 0 (cir/none) -1 -1 at)]
+      (when (= at 0) (push! (mut (.closure-helpers im)) entry)))) 0)
+
+;;; Standalone images have no other caller of these helper labels.
+;;; Reserve identities up front. The backend only assigns a symbol
+;;; when it actually emits a reference to one of them.
+(defn reserve-helpers! [] (-> void)
+  (let [im (im/current)]
+    (set! (.store-slow im) (im/token!))
+    (set! (.box-helper im) (im/token!))
+    (set! (.invoke-helper im) (im/token!))
+    (set! (.arity-error im) (im/token!))
+    (for n (range 0 7) (push! (mut (.closure-helpers im)) (im/token!)))
+    (for fn [(primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow))
+             (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure))
+             (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound))]
+      (set! (mut (.errors im)) (primitive/cast u64 fn) (im/token!)))) 0)
+
+(defn emit-exit! [(c (ptr Compiler)) (name (slice u8)) (routine (ptr i8))] (-> void)
+  (let [token (match (get (.errors (im/current)) (primitive/cast u64 routine))
+                 (Some [v] v) (None [] 0))]
+    (when (im/requested? token) (emit-error! c name routine false token))) 0)
+
+;;; The shared prelude emits the full set for independently compiled
+;;; components. In a standalone image only emit referenced routines.
+(defn emit-helpers! [(c (ptr Compiler))] (-> void)
+  (let [im (im/current)]
+    (when (im/requested? (.store-slow im)) (emit-store! c))
+    (when (im/requested? (.box-helper im)) (emit-box! c))
+    (when (im/requested? (.invoke-helper im)) (emit-invoke! c))
+    (for n (range 0 7)
+      (when (or (>= n (len (.closure-helpers im))) (im/requested? (get (.closure-helpers im) n)))
+        (emit-closure! c n)))
+    (when (im/requested? (.arity-error im))
+      (emit-error! c "arity-error" (primitive/cast (ptr i8) (fnptr-of rt/rt-arity)) true (.arity-error im))))
+  (emit-exit! c "stack-overflow" (primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow)))
+  (emit-exit! c "not-procedure" (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure)))
+  (emit-exit! c "unbound" (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound)))
+  (for i (range 0 prims/COUNT)
+    (when (and (prims/outline? i) (or (not (im/standalone?)) (!= (im/reserved-helper i) 0)))
+      (let [fp (.func c)
+            (mut gen) (e/gen-new (.ctx c) fp (.raise-cell c))
+            gg (primitive/cast (ptr e/Gen) (mut gen))
+            (mut args) (ArrayList::new [u32] (malloc-allocator))]
+        (cir/reset! fp (prims/name i))
+        (cir/set-block! fp (cir/new-block! fp))
+        (set! (.ctxv gen) (cir/arg! fp cop/T-I64 false))
+        (for j (range 0 7) (push! (mut args) (cir/arg! fp cop/T-I64 false)))
+        (set! (.frame gen) (e/var! gg))
+        (e/def! gg (.frame gen) (e/ld gg (.ctxv gen) h/CTX-TOP))
+        (set! (.frame-bytes gen) (e/k gg 0))
+        (let [r (pc/emit! gg i (slice args))]
+          (e/publish-heap! gg)
+          (cir/ret1! fp r))
+        (when (.uses-raise gen)
+          (e/at! gg (.raise-block gen))
+          (raise-pending! gg (.raise-cell c)))
+        (cir/finish! fp)
+        (free! (mut args))
+        (e/gen-free! gg)
+        (unless (im/standalone?) (im/reserve-helper! i))
+        (let [entry (backend-entry! c (prims/name i) 0 (cir/none) i -1 (im/reserved-helper i))]
+          (set! (mut (.helpers (im/current))) (+ (* 8 i) 7) (im/symbol! entry)))))))
+
 (defn bind-param-raw! [(p (ptr Proc)) (v i64) (slot i64) (x u32)] (-> u32)
   (let [gg (g p)
         cv (e/var! gg)]
-    (e/def! gg cv x)
-    (set! (mut (.vars p)) v (cast i64 cv))
-    (set! (mut (.slots p)) v slot)
-    (remove! (mut (.var-alias p)) v)
-    (e/scope-push! gg cv slot v)
+    (let [used (.needed (a/var (world p) v))]
+      (e/def! gg cv (if used x (e/k gg 0)))
+      (set! (mut (.vars p)) v (cast i64 cv))
+      (set! (mut (.slots p)) v slot)
+      (remove! (mut (.var-alias p)) v)
+      (when used (e/scope-push! gg cv slot v)))
     cv))
 
 ;;; ---- the backend ----
 
+;;; Use ordinary local labels throughout. Mach-O temporary labels fold to
+;;; section-relative addends, which overflow on text sections above 8 MiB.
+(defn place! [(c (ptr Compiler)) (out (ptr machine/Compiled)) (cert u64) (self u32) (helper i64) (arity i64) (reserved u64)] (-> u64)
+  (if (not (im/active?)) (code/place! (.arena c) (.code out) cert)
+      (let [token (if (!= reserved 0) reserved (primitive/cast u64 (alloc/box! (malloc-allocator) u64 cert)))
+            id (im/symbol! token)]
+        (when (im/emitting?) (write-code! out id cert self helper arity))
+        token)))
+
+(defn write-code! [(out (ptr machine/Compiled)) (id u32) (cert u64) (self u32) (helper i64) (arity i64)] (-> void)
+  (target/machine-pick (when (get im/COMPACT) (calls/share! out self)) (do))
+  (im/entry! id cert helper)
+  (let [prefix (im/arity-prefix! arity)]
+    (if (mo/active?)
+        (let [start (mo/offset mo/TEXT)]
+          (mo/instructions! (slice (.code out)))
+          (for r (range 0 (len (.reloc-at out)))
+            (let [sym (cast u32 (get (.reloc-symbol out) r))]
+              (mo/code-ref! (+ start (get (.reloc-at out) r))
+                            (cast i64 (if (= sym self) id sym)) (get (.reloc-kind out) r)))))
+        (let [(mut r) 0 nr (len (.reloc-at out)) (mut run) 0
+              (mut lines) (str/StringBuilder::new (malloc-allocator))]
+          (unless (= (% (len (.code out)) 4) 0) (fail "unaligned AArch64 procedure"))
+          (for j (range 0 (/ (len (.code out)) 4))
+            (let [(mut word) (: 0 u32)]
+              (for b (range 0 4)
+                (set! word (| word (<< (cast u32 (get (.code out) (+ (* j 4) b))) (cast u32 (* 8 b))))))
+              (if (and (< r nr) (= (get (.reloc-at out) r) (* j 4)))
+                  (let [sym (cast u32 (get (.reloc-symbol out) r))]
+                    (when (> run 0) (push-str! (mut lines) "\n") (set! run 0))
+                    (im/instruction! (mut lines) word (get (.reloc-kind out) r) (if (= sym self) id sym))
+                    (set! r (+ r 1)))
+                  (do
+                    (push-str! (mut lines) (if (= run 0) ".long " ","))
+                    (str/format! (mut lines) "{}" word)
+                    (set! run (+ run 1))
+                    (when (= run 32) (push-str! (mut lines) "\n") (set! run 0))))))
+          (println "{}" (as-str lines))
+          (free! (mut lines))
+          (unless (= r nr) (fail "unconsumed AArch64 relocation"))))
+    ; Each entry covers one contiguous PC range. At runtime only
+    ; stack inspection reads this table. Executing a call site costs
+    ; no extra stores, dispatches or shadow stack maintenance.
+    (when (> (len (.rows out)) 0)
+      (let [rows (slice (.rows out)) length (cast u64 (len (.code out)))]
+        (if (mo/active?) (im/line-table! (cast i64 id) rows length prefix)
+            (do
+              (println ".section __DATA,__sc_frames,regular,no_dead_strip\n.p2align 3")
+              (for j (range 0 (/ (len rows) 2))
+                (let [i (* 2 j) at (get rows i) location (get rows (+ i 1)) end (im/row-end rows i length)]
+                  (when (and (> end at) (!= location o/FALSE))
+                    (println ".quad scs{}+{}, {}, scs{}" id (+ prefix at) (- end at) (mo/assembly-ref! (im/symbol! location))))))))))))
+
+(defn start-pipeline! [(c (ptr Compiler))] (-> void)
+  (set! (.pipeline c) (pipe/start! (field c ta))))
+
+(defn write-next! [(c (ptr Compiler))] (-> void)
+  (let [job (pipe/take! (.pipeline c)) out (field job out)]
+    (write-code! out (.id job) (.cert job) (.self job) -1 (.arity job))
+    (dump-code! c (cast (slice u8) (.name (.func job))) (.token job) (slice (.code out)))))
+
+(defn finish-pipeline! [(c (ptr Compiler))] (-> void)
+  (let [q (.pipeline c)]
+    (when (!= (primitive/cast u64 q) 0)
+      (while (> (pipe/pending q) 0) (write-next! c))
+      (pipe/close! q)
+      (set! (.pipeline c) (primitive/cast (ptr pipe/Pipeline) 0)))))
+
+;;; Reserve the function's identity before publishing its IR so subsequent
+;;; callers can refer to its symbol while the body is still being lowered.
+(defn enqueue! [(c (ptr Compiler)) (cert u64) (self u32) (arity i64)] (-> u64)
+  (let [q (.pipeline c) fp (.func c)
+        token (primitive/cast u64 (alloc/box! (malloc-allocator) u64 cert))]
+    (when (= (pipe/pending q) pipe/CAPACITY) (write-next! c))
+    (set! (.cir-insts c) (+ (.cir-insts c) (len (.insts fp))))
+    (set! (.func c) (pipe/submit! q fp token (im/symbol! token) cert self arity (prepare-locations! fp)))
+    token))
+
 ;;; The function in `(.func c)` through the backend and into the code arena; its address.
 ;;; With SCHEME_DUMP_CODE set to a directory, each procedure's machine code is
 ;;; also written there, as `N-NAME.bin`, to be read with a disassembler.
+(defn prepare-locations! [(fp (ptr cir/Func))] (-> bool)
+  (block :found
+    (when (im/active?)
+      (for v (.locs fp)
+        (unless (= v 0)
+          ; The backend skips zero places, extending the previous row.
+          ; Give unattributed operations an explicit boundary instead.
+          (for i (range 0 (len (.locs fp)))
+            (when (= (get (.locs fp) i) 0) (set! (mut (.locs fp)) i o/FALSE)))
+          (return-from :found true))))
+    false))
+
 (defn backend-sym! [(c (ptr Compiler)) (name (slice u8)) (certificate u64) (self-sym u32)] (-> u64)
-  (let [fp (.func c)
-        out (if (or (< (.level c) 2) (.in-oneshot c))
-                (do (machine/compile-quick! (.work c) fp (field c ta) false) (field (.work c) out))
+  (backend-entry! c name certificate self-sym -1 -1 0))
+
+(defn backend-entry! [(c (ptr Compiler)) (name (slice u8)) (certificate u64) (self-sym u32) (helper i64) (arity i64) (reserved u64)] (-> u64)
+  ; A component needs the same prelude identities as the base, but
+  ; neither register allocation nor code emission can affect those.
+  (cond
+    (not (im/emitting?))
+      (let [token (primitive/cast u64 (alloc/box! (malloc-allocator) u64 certificate))]
+        (im/symbol! token)
+        token)
+    (!= (primitive/cast u64 (.pipeline c)) 0) (enqueue! c certificate self-sym arity)
+    :else
+      (let [fp (.func c)
+        ; Very large generated procedures have already been specialized
+        ; by the Scheme compiler. Bound the cost of graph construction and
+        ; register allocation for these even in a fully optimized unit.
+        direct (if (im/active?) (or (get im/COMPACT) (get im/DIRECT-PRELUDE) (> (len (.insts fp)) 131072))
+                   (or (< (.level c) 2) (.in-oneshot c)))
+        out (if direct
+                (do (machine/compile-quick! (.work c) fp (field c ta) (prepare-locations! fp)) (field (.work c) out))
                 (do (let [(mut settings) (.settings (.work c))]
                       (set! (.near settings) 0)
                       (machine/compile-to! (primitive/cast (ptr machine/Module) 0) settings fp
                                            (field c ta) (if (= self-sym (cir/none)) 0 self-sym)
-                                           (cast i32 (.level c)) -1 false (field c fresh)))
+                                           (cast i32 (.level c)) -1 (prepare-locations! fp) (field c fresh)))
                     (field c fresh)))]
-    (when (> (len (.reloc-at out)) 0)
+    (when (and (not (im/active?)) (> (len (.reloc-at out)) 0))
       (if (= self-sym (cir/none))
           (fail "the backend's code for a procedure has relocations; this compiler places only code that needs none")
           (link-self! out self-sym)))
     (set! (.cir-insts c) (+ (.cir-insts c) (len (.insts fp))))
-    (let [at (code/place! (.arena c) (.code out) certificate)]
+    (let [at (place! c out certificate self-sym helper arity reserved)]
       (dump-code! c name at (slice (.code out)))
-      at)))
+      at))))
 
 (defn backend! [(c (ptr Compiler)) (name (slice u8)) (certificate u64)] (-> u64)
   (backend-sym! c name certificate (cir/none)))
 
-(def DUMPED (var-static i64 0))
-(def DUMP-INDEX (var-static i32 -1))
-(extern write :cc (cc/C) [i32 (ptr u8) u64] (-> i64))
+(defn tls-dumped [] (-> (ptr i64)) (primitive/alloc-thread-local i64 0))
+(defn tls-dump-index [] (-> (ptr i32)) (primitive/alloc-thread-local i32 -1))
+(extern write :cc (cc/NativeCc::C) [i32 (ptr u8) u64] (-> i64))
 
 ;;; Also appends `N address size name` to DIR/index, to find a procedure from an address in it.
 (defn dump-code! [(c (ptr Compiler)) (name (slice u8)) (at u64) (bytes (slice u8))] (-> void)
   (let [dir (libc/getenv c"SCHEME_DUMP_CODE")]
     (unless (= (primitive/cast u64 dir) 0)
-      (when (< (get DUMP-INDEX) 0)
+      (when (< (load (tls-dump-index)) 0)
         (let [(mut ip) (str/StringBuilder::new (malloc-allocator))]
           (str/format! (mut ip) "{}/index" (str/from-cstr dir))
           (let [ipath (str/to-cstr (malloc-allocator) (finish! (mut ip)))
                 ; O_WRONLY | O_CREAT | O_TRUNC
                 fd (libc/open ipath (os/os-pick (: 577 i32) (: 1537 i32) (: 577 i32)) (: 420 i32))]
             (when (< fd 0) (panic "scheme: cannot write {}/index" (str/from-cstr dir)))
-            (set DUMP-INDEX fd))))
+            (store! (tls-dump-index) fd))))
       (let [(mut line) (str/StringBuilder::new (malloc-allocator))]
-        (str/format! (mut line) "{} 0x{:x} {} {}\n" (get DUMPED) at (len bytes) name)
+        (str/format! (mut line) "{} 0x{:x} {} {}\n" (load (tls-dumped)) at (len bytes) name)
         (let [text (finish! (mut line))]
           (let [(mut buf) (ArrayList::new [u8] (malloc-allocator))]
             (for b text (push! (mut buf) b))
-            (write (get DUMP-INDEX) (primitive/cast (ptr u8) (.data buf)) (cast u64 (len buf)))
+            (write (load (tls-dump-index)) (primitive/cast (ptr u8) (.data buf)) (cast u64 (len buf)))
             (free! (mut buf)))))
       (let [(mut path) (str/StringBuilder::new (malloc-allocator))]
-        (str/format! (mut path) "{}/{}-" (str/from-cstr dir) (get DUMPED))
-        (set DUMPED (+ (get DUMPED) 1))
+        (str/format! (mut path) "{}/{}-" (str/from-cstr dir) (load (tls-dumped)))
+        (store! (tls-dumped) (+ (load (tls-dumped)) 1))
         ; The name, with what a file name cannot hold made `_`.
         (for b name
           (push! (mut path) (if (or (= b #\/) (= b 0)) #\_ b)))
@@ -8129,9 +8975,9 @@
             (free! (mut (.locals candidate)))
             (machine/compile-to! (primitive/cast (ptr machine/Module) 0) settings
                                  (.func c) (field c ta) symbol 2 -1 false out)
-            (link-self! out symbol)
+            (unless (im/active?) (link-self! out symbol))
             (set! (.cir-insts c) (+ (.cir-insts c) (len (.insts (.func c)))))
-            (let [entry (code/place! (.arena c) (.code out) 0)]
+            (let [entry (place! c out 0 symbol -1 -1 0)]
               (dump-code! c "numeric-entry" entry (slice (.code out)))
               (NumericEntry :address entry :cell (.cell candidate)
                             :floating (.floating candidate) :non-tail (.non-tail candidate) :explicit-stack explicit-stack))))))))
@@ -8186,9 +9032,11 @@
 (defn compile-proc-variants! [(c (ptr Compiler)) (l i64)] (-> void)
   (let [started (clock/now)
         fast (numeric-entry! c l)
-        certificate (if (> (.level c) 0) (certificate-of c l) 0)
+        ;; No continuation marker can enter a closed image without
+        ;; call/cc. Omit its certificates and cold forwarding paths too.
+        certificate (if (and (> (.level c) 0) (!= (.callcc-code c) 0)) (certificate-of c l) 0)
         lam (a/lam (.w c) l)
-        raw-base-rec (if (and (> (.level c) 0) (= (.address fast) 0) (not (is-list-builder? c l certificate))
+        raw-base-rec (if (and (not (get im/COMPACT)) (> (.level c) 0) (= (.address fast) 0) (not (is-list-builder? c l certificate))
                               (= (len (.clauses lam)) 1)
                               (let [cl0 (a/clause (.w c) (get (.clauses lam) 0))]
                                 (and (< (.rest cl0) 0) (<= (.count cl0) 4) (loopable? (.w c) cl0))))
@@ -8206,7 +9054,23 @@
         self-sym (if (and (>= (.level c) 2) (< base-rec 0)) (asm/runtime-sym! (field c ta) "scheme-self") (cir/none))
         (mut no-fvt) (ArrayList::new [u8] (malloc-allocator))
         checks-before (.guard-checks c)
-        want-fast-tail (proc-cir! c l fast certificate 0 self-sym (slice no-fvt) 0 -1 -1 0 0)
+        ; Only ordinary Scheme entries have the incoming argument count
+        ; in x3. Numeric variants also carry a result slot there.
+        arity (if (and (not (.startup lam)) (get im/COMPACT) (im/active?) (= (.address fast) 0)
+                       (= (len (.clauses lam)) 1) (!= (.arity-error (im/current)) 0))
+                  (let [cl (a/clause (.w c) (get (.clauses lam) 0))]
+                    (if (> (.count cl) 4095) -1
+                        (+ (* 2 (.count cl)) (if (>= (.rest cl) 0) 1 0))))
+                  -1)
+        ;; The image's private initializer is called with exactly zero
+        ;; arguments. It needs neither a body guard nor a compact prefix.
+        tail-candidate (procedure-body! c l fast certificate 0 self-sym (slice no-fvt) 0 -1 -1 0 0
+                                        (if (.startup lam) 0 arity))
+        ; Avoid duplicating very large initializers to hoist a guard or
+        ; accelerate a tail call. The generic entry implements both paths.
+        specialize (and (not (get im/COMPACT))
+                        (or (not (im/active?)) (<= (len (.insts (.func c))) 8192)))
+        want-fast-tail (and tail-candidate specialize)
         generic-checks (- (.guard-checks c) checks-before)]
     (when (!= (.address fast) 0)
       (set! (mut (.has-numeric c)) l true))
@@ -8216,8 +9080,8 @@
           (set! (mut (.has-fast-tail c)) l true))))
     (let [name (.name lam)
           sname (if (o/symbol? name) (d/utf8-of (o/symbol-name name)) "anonymous")
-          slow-code (backend-sym! c sname certificate self-sym)
-          eg (if (entry-guard-eligible? c l fast generic-checks) slow-code 0)
+          slow-code (backend-entry! c sname certificate self-sym -1 arity 0)
+          eg (if (and specialize (entry-guard-eligible? c l fast generic-checks)) slow-code 0)
           code (cond
                  want-fast-tail
                    (do (proc-cir! c l fast certificate slow-code (cir/none) (slice no-fvt) 0 -1 -1 0 eg)
@@ -8234,7 +9098,7 @@
                              (let [rec-code (backend! c sname certificate)]
                                (proc-cir! c l fast certificate slow-code (cir/none) (slice no-fvt) 0 -1 base-rec rec-code 0)
                                (backend! c sname certificate)))))
-                 (and (= (.address fast) 0) (= (lam-pair-pure-kind c l) 2))
+                 (and specialize (= (.address fast) 0) (= (lam-pair-pure-kind c l) 2))
                    (let [pp-self (if (>= (.level c) 2) (asm/runtime-sym! (field c ta) "scheme-self") (cir/none))]
                      (proc-cir! c l fast certificate 0 pp-self (slice no-fvt) slow-code -1 -1 0 0)
                      (backend-sym! c sname certificate pp-self))
@@ -8522,6 +9386,7 @@
   (let [w (.w c)
         count (len lams)]
     (for i (range 0 count)
+      (live/select! w (get lam-nodes i))
       (analyze! w (get lam-nodes i) (get tops i)))
     (while (< (len (.code-of c)) (len (.lams w)))
       (push! (mut (.code-of c)) 0)
@@ -8535,7 +9400,7 @@
     (let [start-var (.checked-vars c)]
       (when (and (> (.level c) 0) (> count 0))
         (prune-immortal-letrec! c (get tops 0) start-var)
-        (analyze-letrec-closures! c lam-nodes (get tops 0) start-var))
+        (unless (get im/COMPACT) (analyze-letrec-closures! c lam-nodes (get tops 0) start-var)))
       (set! (.checked-vars c) (len (.vars w))))
     ; Pass 1: pre-allocate immortal closures, populate cells and inlinable table.
     (for i (range 0 count)
@@ -8548,6 +9413,7 @@
             (set! (mut (.immortal-closure c)) l cl)
             (when (o/flag? cell o/FLAG-WATCHED)
               (rt/invalidate-cell! (.ctx c) cell))
+            (when (im/active?) (im/action! cell cl))
             (o/set-cell-value! cell cl)
             (when (and (> (.level c) 0) (has-inlinable-clause? w l))
               (set! (mut (.inlinable c)) cl l))))))
@@ -8561,15 +9427,43 @@
             (let [(mut cur) (- (get ends i) 1)
                   lo (+ (get tops i) 1)]
               (while (>= cur lo)
-                (when (= (get (.code-of c) cur) 0) (compile-proc! c cur))
+                (when (and (.reachable (a/lam w cur)) (= (get (.code-of c) cur) 0))
+                  (compile-proc! c cur))
                 (set! cur (- cur 1))))))))
     (code/end-batch! (.arena c))))
 
+;;; An opt-in standalone image can execute its top-level thunks without
+;;; a Scheme heap. Check expanded lexical bindings, never surface names.
+;;; A user call, captured variable, implicit allocation, mutable cell or
+;;; any other unknown operation requires the regular runtime. The image
+;;; writer separately checks every actual runtime target after lowering.
+(defn leaf-action? [(w (ptr a/World)) (i i64)] (-> bool)
+  (block :done
+    (let [n (a/node w i) k (.kind n)]
+      (cond
+        (or (= k a/N-CONST) (= k a/N-LOCAL)) true
+        (= k a/N-IF) (and (leaf-action? w (.a n)) (leaf-action? w (.b n)) (leaf-action? w (.c n)))
+        (and (= k a/N-LET) (!= (.a n) a/LET-ESCAPE))
+          (do (for j (range 0 (/ (.count n) 2))
+                (unless (leaf-action? w (a/kid w n (+ (* j 2) 1))) (return-from :done false)))
+              (leaf-action? w (.b n)))
+        (or (= k a/N-SEQ)
+            (and (= k a/N-PRIM)
+                 (or (prims/word-only? (.a n)) (and (im/direct-values?) (= (prims/name (.a n)) "%host")))))
+          (do (for j (range 0 (.count n))
+                (unless (leaf-action? w (a/kid w n j)) (return-from :done false)))
+              true)
+        :else false))))
+
 ;;; Compiles a top-level form, the body of procedure `top`, and every
-;;; procedure in it; returns the address of `top`'s code.
+;;; reachable procedure in it. It returns the address of `top`'s code.
 (defn compile-top! [(c (ptr Compiler)) (top i64) (body i64)] (-> u64)
   (let [w (.w c)]
+    (live/select! w body)
     (analyze! w body top)
+    (when (and (im/standalone?) (!= (.launch (im/current)) "") (.leaf (im/current))
+               (not (leaf-action? w body)))
+      (set! (.leaf (im/current)) false))
     (while (< (len (.code-of c)) (len (.lams w)))
       (push! (mut (.code-of c)) 0)
       (push! (mut (.fast-code-of c)) 0)
@@ -8582,15 +9476,15 @@
     (let [start-var (.checked-vars c)]
       (when (> (.level c) 0)
         (prune-immortal-letrec! c top start-var)
-        (let [roots [body]]
-          (analyze-letrec-closures! c roots top start-var)))
+        (unless (get im/COMPACT)
+          (let [roots [body]] (analyze-letrec-closures! c roots top start-var))))
       (set! (.checked-vars c) (len (.vars w))))
     (code/begin-batch! (.arena c))
     ; Innermost first: a procedure's inner procedures were made after it.
     (let [(mut l) (- (len (.lams w)) 1)
           top-oneshot (and (> (.level c) 0) (not (has-loop-node? w body)))]
       (while (>= l top)
-        (when (= (get (.code-of c) l) 0)
+        (when (and (or (= l top) (.reachable (a/lam w l))) (= (get (.code-of c) l) 0))
           (if (and top-oneshot (= l top))
               (do (set! (.in-oneshot c) true)
                   (compile-proc! c l)
@@ -8609,6 +9503,7 @@
 (const STUB-TAIL-TOKEN 4)
 (const STUB-TAIL-FORWARD 5)
 (const STUB-VECTOR 6)
+(const STUB-APPLY-VECTOR 7)
 
 ;;; The capture returns twice: once with the continuation for the callback,
 ;;; and again with the value delivered to the caller. A certified callback
@@ -8679,21 +9574,24 @@
       (set! (.live-all gen) true)
       (e/def! gg (.frame gen) (.fpv gen))
       (cond
-        (= which STUB-APPLY)
-          (let [sa-chk (e/block! gg)
-                sa-go (e/block! gg)
-                general (e/block! gg)]
-            (e/branch! gg (e/eq gg (.nv gen) (e/k gg 2)) sa-chk general)
-            (e/at! gg sa-chk)
-            (let [sa (e/ld gg (e/ku gg (primitive/cast u64 (.sa-slot c))) 0)]
-              (e/branch! gg (e/eq gg (.a0v gen) sa) sa-go general))
-            (e/at! gg sa-go)
-            (let [res (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-string-append-list)) [(.a1v gen)])]
-              (e/raise-if-error! gg res)
-              (cir/ret1! fp res))
-            (e/at! gg general)
+        (or (= which STUB-APPLY) (= which STUB-APPLY-VECTOR))
+          (do
+            (when (= which STUB-APPLY)
+              (let [sa-chk (e/block! gg)
+                    sa-go (e/block! gg)
+                    general (e/block! gg)]
+                (e/branch! gg (e/eq gg (.nv gen) (e/k gg 2)) sa-chk general)
+                (e/at! gg sa-chk)
+                (let [sa (e/ld gg (e/ref! gg (primitive/cast u64 (.sa-slot c))) 0)]
+                  (e/branch! gg (e/eq gg (.a0v gen) sa) sa-go general))
+                (e/at! gg sa-go)
+                (let [res (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-string-append-list)) [(.a1v gen)])]
+                  (e/raise-if-error! gg res)
+                  (cir/ret1! fp res))
+                (e/at! gg general)))
             (spill-reg-args! gg (.xv gen))
-            (let [count (e/plain-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-spread)) [(e/frame gg) (.nv gen)])]
+            (let [spread (if (= which STUB-APPLY) (fnptr-of rt/rt-spread) (fnptr-of rt/rt-spread-vector))
+                  count (e/plain-call! gg (primitive/cast (ptr i8) spread) [(e/frame gg) (.nv gen)])]
               (e/raise-if-error! gg count)
               (let [fr (e/frame gg)
                     f (e/ld gg fr (* 8 e/SELF-SLOT))
@@ -8745,7 +9643,8 @@
         (raise-pending! gg (.raise-cell c)))
       (cir/finish! fp))
     (e/gen-free! gg)
-    (backend! c (cond (= which STUB-APPLY) "stub-apply" (= which STUB-CALLCC) "stub-call/cc"
+    (backend! c (cond (= which STUB-APPLY-VECTOR) "stub-apply-vector"
+                     (= which STUB-APPLY) "stub-apply" (= which STUB-CALLCC) "stub-call/cc"
                       (= which STUB-REINSTATE) "stub-reinstate" (= which STUB-TAIL-TOKEN) "stub-tail-token"
                      (= which STUB-TAIL-FORWARD) "stub-tail-forward" (= which STUB-VECTOR) "stub-vector"
                      :else "stub-uncaught") 0)))

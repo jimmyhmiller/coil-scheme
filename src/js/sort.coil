@@ -1,0 +1,199 @@
+;;; Prove a comparison is a lexicographic ordering. The sort primitive
+;;; verifies the actual method, iterator (for dynamic selectors), dense
+;;; array, own data properties and comparable values before committing.
+;;; Mixed values, accessors and user comparators keep the original call.
+(module js.sort)
+(import "coil.string" :as str)
+(import "coil.arraylist" :use [ArrayList])
+(import "scheme.escape" :as esc)
+(import "js.grammar" :use [Node])
+(import "js.bind" :as b :use [Unit Scope fresh])
+(import "js.text" :use [kind kid fmt lit decoded unwrap absent? strings])
+(import "js.functions" :as fn)
+(import "js.emit" :use [U h3 h6 vector-of])
+(import "js.intrinsics" :as fast)
+(import "js.numeric" :use [require miss literal num])
+(import "js.ops" :as op)
+(import "js.expr" :as x)
+
+(defstruct Pair [(a String) (b String) (selector String)])
+(defstruct Column [(name String) (mode i64)])
+(defstruct Plan [(key String) (order String) (input Node) (factory String)])
+
+(defn ident? [(arg Node) (name String)] (-> bool)
+  (let [n (unwrap arg)] (and (= (kind n) "Ident") (= (.text n) name))))
+(defn function? [(n Node)] (-> bool)
+  (or (= (kind n) "Arrow") (= (kind n) "FuncExpr") (= (kind n) "FuncDecl")))
+(defn param [(n Node) (i i64) (count i64)] (-> String)
+  (require (function? n))
+  (let [params (fn/params n)]
+    (require (= (len params) count))
+    (let [v (get params i)]
+      (require (fn/simple? v))
+      (.text (if (= (kind v) "BindName") v (kid v 0))))))
+(defn pair [(fn Node) (key String)] (-> Pair)
+  (let [a (param fn 0 2) b (param fn 1 2)]
+    (require (and (!= a b) (!= a key) (!= b key)))
+    (Pair :a a :b b :selector key)))
+(defn returned [(n Node)] (-> Node)
+  (let [body (b/fun-body n)]
+    (if (= (kind body) "ExprBody") (unwrap (kid body 0))
+        (let [stmts (.kids (kid body 0))]
+          (require (and (= (len stmts) 1) (= (kind (get stmts 0)) "Return")))
+          (unwrap (kid (get stmts 0) 0))))))
+(defn key [(n Node)] (-> String)
+  (case (kind n)
+    "Str" (match (decoded n) (Some [s] (lit s)) (None [] (miss)))
+    "PropName" (lit (.text n))
+    (miss)))
+(defn number? [(arg Node) (i i64)] (-> bool)
+  (let [n (unwrap arg)] (and (= (kind n) "Num") (= (literal (.text n)) i))))
+(defn unit [(arg Node)] (-> i64)
+  (let [n (unwrap arg)]
+    (cond (number? n 1) 1 (and (= (kind n) "Neg") (number? (kid n 0) 1)) -1 :else (miss))))
+
+(defn operand [(n Node) (numbers bool)] (-> Node)
+  (let [expr (unwrap n)]
+    (if (and numbers (or (= (kind expr) "Pos") (= (kind expr) "Coalesce")))
+        (operand (kid expr 0) numbers) expr)))
+(defn field [(x Node) (selector String)] (-> String)
+  (case (kind x)
+    "Ident" "#f"
+    "Member" (key (kid x 1))
+    "Index" (if (and (!= selector "") (ident? (kid x 1) selector)) "#t" (key (kid x 1)))
+    (miss)))
+(defn base [(x Node)] (-> Node)
+  (if (= (kind x) "Ident") x (unwrap (kid x 0))))
+(defn term [(args Pair) (compare Node) (mode i64)] (-> Column)
+  (let [lhs (operand (kid compare 0) (= (kind compare) "Sub"))
+        rhs (operand (kid compare 1) (= (kind compare) "Sub"))
+        name (field lhs (.selector args))]
+    (require (= name (field rhs (.selector args))))
+    (let [left (base lhs) right (base rhs)
+          sign (cond
+                 (and (ident? left (.a args)) (ident? right (.b args))) mode
+                 (and (ident? left (.b args)) (ident? right (.a args))) (- 0 mode)
+                 :else (miss))]
+      (Column :name name :mode sign))))
+(defn column [(args Pair) (arg Node)] (-> Column)
+  (let [n (unwrap arg)]
+    (case (kind n)
+      "Sub" (term args n 1)
+      "Cond"
+        (let [no (unwrap (kid n 2)) test (unwrap (kid n 0))]
+          (require (and (= (kind no) "Cond") (number? (kid no 2) 0)
+                        (or (= (kind test) "Lt") (= (kind test) "Gt"))))
+          (let [opposite (unwrap (kid no 0))]
+            (require (or (= (kind opposite) "Lt") (= (kind opposite) "Gt")))
+            (let [a (term args test (if (= (kind test) "Gt") 2 -2))
+                  b (term args opposite (if (= (kind opposite) "Gt") 2 -2))]
+              (require (and (= (.name a) (.name b)) (= (.mode a) (- 0 (.mode b)))
+                            (= (unit (kid n 1)) (- 0 (unit (kid no 1))))))
+              (Column :name (.name a) :mode (* (.mode a) (unit (kid n 1)))))))
+      (miss))))
+(defn columns [(args Pair) (arg Node) (out (mut (ArrayList String)))] (-> void)
+  (let [n (unwrap arg)]
+    (require (< (len out) 64))
+    (if (= (kind n) "Or")
+        (do (columns args (kid n 0) (mut out)) (columns args (kid n 1) (mut out)))
+        (let [c (column args n)]
+          (push! (mut out) (.name c)) (push! (mut out) (num (.mode c)))))) 0)
+
+(defn simple [(n Node)] (-> Plan)
+  (let [(mut terms) (strings)]
+    (columns (pair n "") (returned n) (mut terms))
+    (let [single (and (= (len terms) 2) (or (= (get terms 1) "1") (= (get terms 1) "-1")))]
+      (Plan :key (if single (get terms 0) (vector-of terms))
+            :order (if single (get terms 1) "1") :factory "" :input n))))
+(defn single [(n Node)] (-> Node)
+  (if (= (kind n) "Block")
+      (do (require (= (len (.kids (kid n 0))) 1)) (kid (kid n 0) 0))
+      n))
+(defn by-key [(args Pair) (test Node)] (-> String)
+  (let [n (unwrap test)]
+    (require (or (= (kind n) "StrictEq") (= (kind n) "Eq")))
+    (let [left (unwrap (kid n 0)) right (unwrap (kid n 1))]
+      (cond (ident? left (.selector args)) (key right)
+            (ident? right (.selector args)) (key left)
+            :else (miss)))))
+(defn branch [(args Pair) (n Node) (target String)] (-> Node)
+  (let [stmt (single n)]
+    (require (= (kind stmt) "ExprStmt"))
+    (let [op (unwrap (kid stmt 0))]
+      (require (and (= (kind op) "Assignment") (= (.text (kid op 1)) "=") (ident? (kid op 0) target)))
+      (kid op 2))))
+(defn add-case! [(args Pair) (selector String) (value Node) (out (mut (ArrayList String)))] (-> void)
+  (let [c (column args value)]
+    (push! (mut out) selector)
+    (push! (mut out) (.name c))
+    (push! (mut out) (num (.mode c)))) 0)
+(defn choose [(args Pair) (stmt Node) (target String) (out (mut (ArrayList String)))] (-> void)
+  (let [n (single stmt)]
+    (if (= (kind n) "If")
+        (do (add-case! args (by-key args (kid n 0)) (branch args (kid n 1) target) (mut out))
+            (choose args (kid n 2) target (mut out)))
+        (add-case! args "#f" (branch args n target) (mut out)))) 0)
+(defn tie [(n Node) (name String)] (-> void)
+  (require (and (= (kind n) "If") (absent? (kid n 2))))
+  (let [check (unwrap (kid n 0)) ret (single (kid n 1))]
+    (require (and (= (kind ret) "Return") (ident? (kid ret 0) name)
+                  (or (ident? check name)
+                      (and (or (= (kind check) "Ne") (= (kind check) "StrictNe"))
+                           (ident? (kid check 0) name) (number? (kid check 1) 0)))))) 0)
+
+;;; An immutable function returning a comparator can close over the
+;;; requested order. Only a single pass with a return on the first
+;;; nonzero result represents a lexicographic comparison.
+(defn order-plan [(u (ptr Unit)) (factory Node) (fn Node)] (-> String)
+  (let [order (param factory 0 1) parts (b/fun-body fn)]
+    (require (and (= (kind parts) "FuncBody") (= (len (.kids (kid parts 0))) 2)))
+    (let [loop (kid (kid parts 0) 0) last (kid (kid parts 0) 1)]
+      (require (and (= (kind loop) "ForOf") (absent? (kid loop 0))
+                    (or (= (kind (kid loop 1)) "ConstLeft") (= (kind (kid loop 1)) "LetLeft"))
+                    (= (kind (kid (kid loop 1) 0)) "BindName")
+                    (ident? (kid loop 2) order) (= (kind (kid loop 3)) "Block")
+                    (= (kind last) "Return") (number? (kid last 0) 0)))
+      (let [key (.text (kid (kid loop 1) 0)) args (pair fn key)
+            block (.kids (kid (kid loop 3) 0)) size (len block)
+            (mut result) (strings)]
+        (require (and (= (b/lookup (b/scope u loop) order) (b/own (b/scope u factory) order))
+                      (or (= size 2) (= size 3))))
+        (let [head (get block 0)]
+          (require (and (or (= (kind head) "LetDecl") (= (kind head) "ConstDecl"))
+                        (= (len (.kids (kid head 0))) 1)))
+          (let [d (kid (kid head 0) 0) target (kid d 0) id (.text target)]
+            (require (and (= (kind target) "BindName")
+                          (!= id key) (!= id (.a args)) (!= id (.b args))))
+            (tie (get block (- size 1)) id)
+            (if (= size 2)
+              (add-case! args "#f" (kid d 1) (mut result))
+              (do (require (and (= (kind head) "LetDecl")
+                                (or (absent? (kid d 1)) (number? (kid d 1) 0))))
+                  (choose args (get block 1) id (mut result))))
+            (vector-of result)))))))
+
+(defn inspect [(u (ptr Unit)) (s (ptr Scope)) (arg Node)] (-> Plan)
+  (if (= (kind arg) "CallExpr")
+      (let [callee (unwrap (kid arg 0)) args (.kids (kid (kid arg 1) 0))]
+        (require (and (= (kind callee) "Ident") (= (len args) 1) (!= (kind (get args 0)) "Spread")))
+        (let [v (b/lookup s (.text callee))]
+          (require (and (b/found? v) (!= (.worker v) "")))
+          (let [decl (.decl v) fn (returned decl)]
+            (require (function? fn))
+            (Plan :key (order-plan u decl fn) :order (fresh u "keys") :factory (.worker v)
+                  :input (get args 0)))))
+      (do (require (function? arg)) (simple arg))))
+
+(defn sort-call [(u (ptr Unit)) (s (ptr Scope)) (read String) (base String) (arg Node)] (-> String)
+  (let [buf (esc/push!)
+        plan (if (= (esc/_setjmp buf) 0) (inspect u s (unwrap arg)) (zeroed Plan))]
+    (esc/pop!)
+    (if (= (.key plan) "") (h3 op/Call read base (x/expr u s arg))
+        (let [original (fast/original u "Array.prototype" "sort")
+              order (.order plan) key (.key plan) input (x/expr u s (.input plan))
+              method (fresh u "method")]
+          (if (= (.factory plan) "")
+              (h6 op/Sort read base input original key order)
+              (fmt "(let* (({} {})({} {})) {})" method read order input
+                   (h6 op/SortBy method base (fmt "({} js-undefined {})" (.factory plan) order)
+                       original key order)))))))

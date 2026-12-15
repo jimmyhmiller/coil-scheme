@@ -1,0 +1,89 @@
+;;; The string constructors, direct eval and indirect eval all share the
+;;; parser, scope pass and Scheme emitter with file compilation. The caller
+;;; decides whether a known site can be emitted into the static image.
+(module js.evaluate)
+(import "coil.string" :as str)
+(import "js.grammar" :as g :use [Node])
+(import "js.bind" :as b :use [Unit Scope fresh])
+(import "js.source" :as source)
+(import "js.stmt" :as st)
+(import "js.expr" :as x)
+(import "js.resume" :as r)
+(import "js.emit" :use [U GLOBAL bind1 h1 h2 h3 h4 host realm-bindings])
+(import "js.text" :use [kind kid fmt lit strings buffer reject join])
+(import "js.ops" :as op)
+(import "js.pool" :as pool)
+(import "js.capture" :as cap)
+(import "js.locations" :as loc)
+
+(defn function-expression [(syntax String) (params String) (body String) (data (ptr pool/Pool)) (frames bool)] (-> String)
+  (let [u (b/new-unit (fmt "({}({}\n) {{\n{}\n}})" syntax params body) "<Function>" false)
+        tree (.tree (source/parse (.source u) (.file u) "script"))
+        s (b/resolve u tree) stmts (kid tree 1)]
+    (set! (.embedded u) true)
+    (set! (.preserve-frames u) frames)
+    ; A literal nested eval or Function body needs a location dictionary
+    ; independent of the caller's enclosing %source-map.
+    (set! (.indexed-names u) frames)
+    (set! (.literals u) data)
+    (unless (and (= (len (.kids stmts)) 1) (= (kind (kid stmts 0)) "ExprStmt"))
+      (reject "invalid Function constructor source"))
+    (let [expr (kid (kid stmts 0) 0)]
+      (unless (and (= (kind expr) "Paren") (b/function? (kind (kid expr 0))))
+        (reject "invalid Function constructor expression"))
+      (let [code (x/expr u s expr)
+            factory (fmt "(lambda ({}) {}{}{}{})" (pool/formals data) (realm-bindings)
+                         (if (.suspends u) (r/support) "") (b/definitions u) code)]
+        (if frames (loc/mapped u factory) factory)))))
+
+(defn expression [(source String) (strict bool) (layout String) (script bool)
+                  (bundled bool) (data (ptr pool/Pool)) (frames bool)] (-> String)
+  (let [u (b/new-unit source (if bundled (fmt "portable:vm:{}" source) "<eval>") false)
+        tree (.tree (source/parse source (.file u) "script")) list (kid tree 1)
+        frame (b/new-scope u (b/no-scope) tree true)
+        completion (fresh u "completion")]
+    (set! (.embedded u) true)
+    (set! (.preserve-frames u) frames)
+    ; A literal nested eval or Function body needs a location dictionary
+    ; independent of the caller's enclosing %source-map.
+    (set! (.indexed-names u) frames)
+    (set! (.literals u) data)
+    (set! (.strict frame) (or strict (b/strict? list)))
+    (set! (.completion frame) completion)
+    (b/exposure u list true)
+    (set! (.dynamic u) true)
+    (set! (.visible u) script) (set! (.script u) script)
+    (set! (.this frame) GLOBAL)
+    ;; A Script may outlive its caller. Capture the actual import hook
+    ;; of this instantiation in nested functions, even for identical text.
+    (when bundled
+      (set! (.indexed-names u) true)
+      (set! (.referrer u) "js-env"))
+    (cap/unpack u frame layout)
+    (b/vars u frame list)
+    (b/visit-list u frame list)
+    (let [(mut names) (strings) (mut functions) 0
+          env (if (= layout "") GLOBAL (cap/slot 4))]
+      (unless (or script (.strict frame))
+        (for which (range 0 2)
+          (let [storage (if (= which 0) "function" "var")]
+          (for v (.order frame)
+            (when (and (= storage (.storage v)) (cap/redirect frame v env))
+              (when (= storage "function") (set! functions (+ functions 1)))
+              (push! (mut names) (lit (.key v))))))))
+      (let [code (st/region u frame list)
+            worker (fmt "(lambda (receiver) (let (({} js-undefined)) {} {}))" completion code completion)
+            fn (h4 op/Function worker "0" "(vector \"\" js-undefined)" "8")
+            packet (fmt "(vector {} {} {} {})" fn env functions (join names " "))
+            factory (fmt "(lambda ({}) {}{}{}{})" (pool/formals data) (realm-bindings)
+                         (if (.suspends u) (r/support) "") (b/definitions u) (h1 op/EvalScript packet))]
+        (if (.indexed-names u) (loc/mapped u factory) factory)))))
+
+(defn translate-with [(syntax String) (params String) (body String) (layout String)
+                      (data (ptr pool/Pool)) (frames bool)] (-> String)
+  (if (or (= syntax "script") (= syntax "indirect") (= syntax "eval") (= syntax "strict"))
+      (expression body (= syntax "strict") layout (= syntax "script") false data frames)
+      (function-expression syntax params body data frames)))
+
+(defn translate [(syntax String) (params String) (body String) (layout String) (frames bool)] (-> String)
+  (translate-with syntax params body layout (pool/empty) frames))

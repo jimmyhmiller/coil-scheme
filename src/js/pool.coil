@@ -1,0 +1,49 @@
+;;; Dynamically supplied expressions often change only in their literal
+;;; data. Parameterize the generated procedure over that data so an existing
+;;; procedure can be called with fresh literals and fresh lexical cells.
+(module js.pool)
+(import "hl.rt" :use [value-allocator])
+(import "coil.alloc" :use [box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.string" :as str :use [StringBuilder])
+(import "js.text" :use [buffer fmt lit unit!])
+
+(defstruct Surrogate [(at i64) (code i64)])
+(defstruct Pool [(values StringBuilder) (count i64) (units (ArrayList Surrogate))])
+
+(defn empty [] (-> (ptr Pool)) (p/cast (ptr Pool) 0))
+(defn active? [(pool (ptr Pool))] (-> bool) (!= (p/cast u64 pool) 0))
+(defn create [] (-> (ptr Pool))
+  (let [a (value-allocator)]
+    (box! a Pool (Pool :values (buffer) :count 0 :units (ArrayList::new [Surrogate] a)))))
+
+;;; datum must be literal Scheme data, never code to evaluate.
+(defn datum [(pool (ptr Pool)) (data String)] (-> String)
+  (if (not (active? pool)) data
+      (let [i (.count pool)]
+        (set! (.count pool) (+ i 1))
+        (push! (mut (.values pool)) (cast u8 32))
+        (push-str! (mut (.values pool)) data)
+        (fmt "(%vector-ref/u js-literals {})" i))))
+
+(defn formals [(pool (ptr Pool))] (-> String)
+  (if (active? pool) "js-global js-env js-literals" "js-global js-env"))
+
+;;; A JS source string can contain isolated UTF-16 units. The parser sees
+;;; their escape spelling. Raw text such as RegExp.source must distinguish
+;;; those from backslash-u sequences that were actually in the input.
+(defn raw [(pool (ptr Pool)) (start i64) (value String)] (-> String)
+  (if (or (not (active? pool)) (= (len (.units pool)) 0)) (lit value)
+      (let [(mut out) (buffer) (mut i) 0 (mut j) 0]
+        (push! (mut out) #\")
+        (while (and (< j (len (.units pool))) (< (.at (get (.units pool) j)) start))
+          (set! j (+ j 1)))
+        (while (< i (len value))
+          (if (and (< j (len (.units pool))) (= (.at (get (.units pool) j)) (+ start i)))
+              (do (unit! (mut out) (.code (get (.units pool) j)))
+                  (set! i (+ i 6)) (set! j (+ j 1)))
+              (do (unit! (mut out) (cast i64 (.value (rune-at value i))))
+                  (set! i (next-boundary value i)))))
+        (push! (mut out) #\")
+        (finish! (mut out)))))

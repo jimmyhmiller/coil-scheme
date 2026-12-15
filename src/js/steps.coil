@@ -1,0 +1,145 @@
+;;; Integer loops for which a whole-loop range proof is unavailable.
+;;; Stage one straight-line iteration in temporaries. All reads must be
+;;; unobservable. The final guard can perform a single dense array store,
+;;; after which the local commits cannot fail. On any miss, the ordinary
+;;; loop resumes at its test, observing exactly the completed iterations.
+(module js.steps)
+(import "hl.rt" :use [value-allocator])
+(import "coil.alloc" :use [box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "scheme.escape" :as esc)
+(import "js.grammar" :use [Node])
+(import "js.text" :use [kind kid unwrap fmt absent? buffer])
+(import "js.bind" :as b :use [Unit Scope fresh])
+(import "js.kernel" :as k :use [Plan Slot resolve])
+(import "js.numeric" :as q :use [Value require miss])
+(import "js.machine" :as mach)
+
+(defstruct Step
+  [(plan (ptr Plan)) (changed (ArrayList (ptr Slot))) (commit String) (loads i64)])
+
+(defn checked [(step (ptr Step)) (code String)] (-> String)
+  (let [p (.plan step)]
+    (k/prepare p "checked" (fmt "(or {} ({} js-undefined))" code (.exit p)))))
+
+;;; 24 bits leave room for an exact product and subsequent additions.
+;;; Recheck each incoming value on every iteration, including after a
+;;; store to a possibly aliased input. No conversion or callback here.
+(defn small [(step (ptr Step)) (code String)] (-> Value)
+  (let [id (k/prepare (.plan step) "number" code)]
+    (checked step (fmt "(%js-index-in-range? {} 16777216)" id))
+    (q/integer (fmt "(%fixnum/u {})" id) 0 16777215)))
+
+(defn read [(step (ptr Step)) (x (ptr Slot))] (-> Value)
+  (when (= (.type (.value x)) "")
+    (set! (.value x) (small step (.id (.v x)))))
+  (.value x))
+
+(defn write [(step (ptr Step)) (x (ptr Slot)) (v Value)] (-> Value)
+  (let [binding (.v x) p (.plan step)]
+    (require (and (q/int? v) (case (.storage binding) "var" true "let" true "param" true false)))
+    (when (= (.writes x) 0)
+      (when (or (.temporal binding) (= (.storage binding) "let"))
+        (checked step (fmt "(not (eq? {} js-hole))" (.id binding))))
+      (push! (mut (.changed step)) x))
+    (set! (.writes x) (+ (.writes x) 1))
+    (set! (.value x) (q/use-code v (k/prepare p "next" (.code v))))
+    (.value x)))
+
+(defn array [(step (ptr Step)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [x (resolve (.plan step) s n)]
+    (require (= (.writes x) 0))
+    (.id (.v x))))
+
+(defn value [(step (ptr Step)) (s (ptr Scope)) (node Node) (word bool)] (-> Value)
+  (let [n (unwrap node) op (kind n)]
+    (cond
+      (= op "Num") (let [i (q/literal (.text n))] (require (>= i 0)) (q/exact i))
+      (= op "Ident") (read step (resolve (.plan step) s n))
+      (= op "Index")
+        (let [base (array step s (kid n 0)) i (value step s (kid n 1) false)]
+          (require (and (= (.commit step) "") (q/int? i)))
+          (set! (.loads step) (+ (.loads step) 1))
+          (small step (fmt "(%js-step-element {} {})" base (.code i))))
+      (case op "PostInc" true "PostDec" true "PreInc" true "PreDec" true false)
+        (let [x (resolve (.plan step) s (kid n 0)) before (read step x)
+              after (write step x (q/binary (if (ends-with? op "Inc") "Add" "Sub") before (q/exact 1)))]
+          (if (starts-with? op "Post") before after))
+      (and word (= op "Div"))
+        (let [a (value step s (kid n 0) false) b (value step s (kid n 1) false)]
+          (require (and (q/int? a) (q/int? b)))
+          (q/integer (checked step (fmt "(%js-div-int32 {} {})" (.code a) (.code b))) q/MIN-I32 q/MAX-I32))
+      (or (!= (mach/word-op op) "") (!= (mach/exact-op op) "")
+          (!= (mach/real-test op) "") (= op "Mod"))
+        (let [bits (!= (mach/word-op op) "")
+              a (value step s (kid n 0) bits) b (value step s (kid n 1) bits)]
+          (require (and (q/int? a) (q/int? b)))
+          (let [v (q/binary op a b)]
+            (require (or (q/int? v) (q/bool? v)))
+            v))
+      :else (miss))))
+
+(defn effect [(step (ptr Step)) (s (ptr Scope)) (node Node)] (-> void)
+  (let [n (unwrap node)]
+    (case (kind n)
+      "Seq" (do (effect step s (kid n 0)) (effect step s (kid n 1)))
+      "Assignment"
+        (let [target (unwrap (kid n 0)) token (.text (kid n 1)) rhs (kid n 2)]
+          (if (= (kind target) "Index")
+              (let [base (array step s (kid target 0))
+                    i (value step s (kid target 1) false)
+                    v (value step s rhs false)]
+                (require (and (= token "=") (= (.commit step) "") (q/int? i) (q/int? v)))
+                (set! (.commit step) (fmt "(%js-step-store! {} {} {} js-array-guard)" base (.code i) (.code v))))
+              (let [x (resolve (.plan step) s target)]
+                (if (= token "=")
+                    (write step x (value step s rhs false))
+                    (let [op (mach/operator (sub token 0 (- (len token) 1)))
+                          before (read step x) v (value step s rhs false)]
+                      (require (and (q/int? v) (or (!= (mach/word-op op) "") (!= (mach/exact-op op) "") (= op "Mod"))))
+                      (write step x (q/binary op before v))))
+                (do))))
+      "None" (do)
+      (do (value step s n false) (do)))))
+
+(defn statement [(step (ptr Step)) (s (ptr Scope)) (n Node)] (-> void)
+  (case (kind n)
+    "Block"
+      (let [t (b/scope (.u (.plan step)) n)]
+        (require (= (len (.order t)) 0))
+        (for item (.kids (kid n 0)) (statement step t item)) 0)
+    "ExprStmt" (effect step s (kid n 0))
+    "Empty" (do)
+    (miss)))
+
+(defn prefix [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [p (k/new-plan u)
+        step (box! (value-allocator) Step (Step :plan p :changed (ArrayList::new [(ptr Slot)] (value-allocator))
+                          :commit "" :loads 0))
+        (mut stores) (buffer)]
+    (set! (.entry p) s)
+    (set! (.exit p) (fresh u "resume"))
+    (let [test (value step s (kid n 1) false)]
+      (checked step (q/condition test)))
+    (statement step s (kid n 3))
+    (effect step s (kid n 2))
+    (require (and (> (len (.changed step)) 0) (or (> (.loads step) 0) (!= (.commit step) ""))))
+    (when (!= (.commit step) "") (checked step (.commit step)))
+    (for x (.changed step)
+      (str/format! (mut stores) "(set! {} {})" (.id (.v x)) (.code (.value x))))
+    (fmt "(%block {} (do () (#f js-undefined) (let* ({}) {})))"
+         (.exit p) (as-str (.before p)) (as-str stores))))
+
+;;; The ordinary initializer has already run. A captured per-iteration
+;;; binding needs the full loop, as do eval and script completion values.
+(defn optimize [(u (ptr Unit)) (s (ptr Scope)) (n Node) (fallback String)] (-> String)
+  (if (or (not (.optimizing u)) (.dynamic u) (.embedded u)
+          (!= (.completion (b/frame s)) "") (absent? (kid n 1))
+          (ends-with? (kind (kid n 0)) "Init"))
+      fallback
+      (let [buf (esc/push!)]
+        (if (= (esc/_setjmp buf) 0)
+            (let [code (prefix u s n)]
+              (esc/pop!) (fmt "(begin {} {})" code fallback))
+            (do (esc/pop!) fallback)))))

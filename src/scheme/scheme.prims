@@ -131,9 +131,15 @@ prim "%eq" (a b) slow rt-num-eq
   case flonums!(a, b) => bool(f-eq(a, b))
 prim "quotient" (a b) slow rt-quotient
   case both-fixnums?(a, b) eq(b, 4) ge(a, 0) => shl(sar(a, 2), 1)
-  case both-fixnums?(a, b) ne(b, 0) ne(sdiv(a, b), 4611686018427387904) => shl(sdiv(a, b), 1)
+  case both-fixnums?(a, b) gt(b, 0) => shl(sdiv(a, b), 1)
+  case both-fixnums?(a, b) lt(b, 0) ne(sdiv(a, b), 4611686018427387904) => shl(sdiv(a, b), 1)
 prim "remainder" (a b) slow rt-remainder
   case both-fixnums?(a, b) ne(b, 0) => srem(a, b)
+# division.cjs proves the product fits in a nonnegative fixnum and the
+# shifted result equals floor(x/d). Shift away x's tag bit along with
+# the fractional bits and multiply that untagged quotient by tagged d.
+prim "%fx-remainder/u" (x m shift d)
+  case => sub(x, mul(shr(mul(x, sar(m, 1)), add(sar(shift, 1), 1)), d))
 prim "modulo" (a b) slow rt-modulo
   case both-fixnums?(a, b) ne(b, 0) => select(band(ne(srem(a, b), 0), lt(bxor(srem(a, b), b), 0)), add(srem(a, b), b), srem(a, b))
 prim "zero?" (x) slow rt-zero?
@@ -217,6 +223,10 @@ prim "vector-set!" (v i x) error rt-vector-set!
 # index inside it, and for the set a mutable one. What breaks that is not
 # caught. Only for code that has established them, as the Jolt host's adapter
 # does where Chez's is unsafe (sa-uvector-ref, sa-uvector-set!).
+# Communicate a fixnum proof made outside the Scheme type pass. Like
+# the unchecked vector primitives, only valid under a dominating guard.
+prim "%fixnum/u" (x)
+  case => x
 prim "%vector-ref/u" (v i)
   case => ld(add(untag-obj(v), shl(i, 2)), 8)
 prim "%vector-set!/u" (v i x)
@@ -466,6 +476,15 @@ prim "%features" () slow rt-features
 
 # ---- bitwise, flonum bits, and eq-hash ----
 
+# Unlike if, both alternatives have already been evaluated. Select keeps
+# a conditional numeric assignment in the loop's register representation.
+prim "%select" (condition yes no)
+  case => select(ne(condition, FALSE), yes, no)
+# Both operands must be Scheme booleans. TRUE is FALSE with one bit set.
+prim "%boolean-and/u" (a b)
+  case => band(a, b)
+prim "%boolean-or/u" (a b)
+  case => bor(a, b)
 prim "%bit-and" (a b) slow rt-bit-and
   case both-fixnums?(a, b) => band(a, b)
 prim "%bit-ior" (a b) slow rt-bit-ior
@@ -524,3 +543,979 @@ prim "%gc-count" () slow rt-gc-count
 prim "%eq-hash" (x) slow rt-eq-hash
   case object?(x) kind-is(x, KIND-SYMBOL) => shl(band(ld(x, SYMBOL-HASH), 536870911), 1)
   case => shl(band(mul(bxor(shr(x, 3), shr(x, 17)), 2654435761), 536870911), 1)
+
+# A statically linked extension receives ordinary Scheme values. The first
+# argument identifies the operation in the extension, never a code pointer.
+prim "%host" (op a b c d e f) slow rt-host
+
+# Inline cases for the Hop extension. The op word and padded arguments keep
+# the slow ABI identical to %host. Only a data property at the same shape
+# can hit a cache. Prototype hits verify both shapes and reload the slot.
+# Cache operands in these internal primitives are compiler metadata. The
+# adapter verifies that each is the immutable binding initialized by the
+# corresponding cache constructor. Receiver, shape, key, prototype and
+# method guards still run on every access.
+# A validated tag certifies all predicted offsets for this receiver and
+# remains valid across calls and collections. Always use the current
+# backing store. The normal site handles every failed prediction.
+prim "%js-enter-layout" (op x plan c d e f) slow rt-host
+# A layout token uses the shape's low word plus the high word unchanged
+# for inline properties and bit 32 inverted for a backing vector. A given
+# receiver always has the same inline capacity, even after a collection.
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) bor(eq(ld(x, HOST-OBJECT-SHAPE), ld(plan, VECTOR-DATA)), eq(ld(x, HOST-OBJECT-SHAPE), ld(add(plan, 8), VECTOR-DATA))) => select(eq(ld(x, HOST-OBJECT-PROPERTIES), UNSPECIFIED), ld(x, HOST-OBJECT-SHAPE), bxor(ld(x, HOST-OBJECT-SHAPE), 4294967296))
+  cold case object?(x) kind-is(x, KIND-HOST-OBJECT) bor(eq(ld(x, HOST-OBJECT-SHAPE), ld(add(plan, 16), VECTOR-DATA)), eq(ld(x, HOST-OBJECT-SHAPE), ld(add(plan, 24), VECTOR-DATA))) => FALSE
+# Side-effect-free misses leave the original expression intact.
+# The lexical tag is false on a layout miss. A temporal value requests
+# the original loop before any access to an unverified slot.
+# The only unchecked loads are a contiguous batch after the inline
+# shape guard. The lowering verifier checks every ordinal and this
+# exact control flow before emitting the Scheme program.
+prim "%js-inline-layout?" (x tag)
+  case ne(tag, FALSE) eq(ld(x, HOST-OBJECT-SHAPE), tag) => TRUE
+  case => FALSE
+prim "%js-inline-field/u" (x i)
+  case => ld(add(x, shl(i, 2)), HOST-OBJECT-DATA)
+prim "%js-scan-field" (x tag i)
+  case ne(tag, FALSE) eq(ld(x, HOST-OBJECT-SHAPE), tag) => ld(add(x, shl(i, 2)), HOST-OBJECT-DATA)
+  cold case ne(tag, FALSE) eq(bxor(ld(x, HOST-OBJECT-SHAPE), 4294967296), tag) => ld(add(ld(x, HOST-OBJECT-PROPERTIES), shl(i, 2)), VECTOR-DATA)
+  cold case => DEFAULT
+prim "%js-commit-fields" (x tag n ia a ib b ic c id d ie e ifield f)
+  case eq(in-bailout?(), 0) ne(tag, FALSE) eq(band(bxor(ld(x, HOST-OBJECT-SHAPE), tag), -4294967297), 0) => host-commit-fields(n, x, ia, a, ib, b, ic, c, id, d, ie, e, ifield, f)
+  case => FALSE
+# Use the same range guard as %js-add for two ordinary JS values.
+prim "%js-safe-sum" (a b)
+  case both-fixnums?(a, b) ule(add(add(a, b), 18014398509481982), 36028797018963964) => add(a, b)
+  case => FALSE
+# Speculative record updates cannot call JS for conversion. Reject a
+# value outside the exact integer range before any field is committed.
+prim "%js-safe-offset" (x delta)
+  case both-fixnums?(x, delta) ule(add(x, 18014398509481982), 36028797018963964) ule(add(add(x, delta), 18014398509481982), 36028797018963964) => add(x, delta)
+  case => FALSE
+# A read layout is fresh for a single pure traversal. Its shape fixes
+# every data ordinal and its prototype fixes all getter projections.
+# Decline a mismatched receiver or hole before any observable read.
+prim "%js-projection?" (x plan)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(x, HOST-OBJECT-SHAPE), ld(plan, VECTOR-DATA)) eq(ld(x, HOST-OBJECT-PROTO), ld(add(plan, 8), VECTOR-DATA)) => TRUE
+  case => FALSE
+prim "%js-projected-field/u" (x plan i)
+  case => host-slot(x, ld(add(plan, shl(i, 2)), VECTOR-DATA))
+prim "%js-read-projection" (x plan i)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(x, HOST-OBJECT-SHAPE), ld(plan, VECTOR-DATA)) eq(ld(x, HOST-OBJECT-PROTO), ld(add(plan, 8), VECTOR-DATA)) => host-slot(x, ld(add(plan, shl(i, 2)), VECTOR-DATA))
+  case => FALSE
+prim "%js-read-element" (x i)
+  case fixnum?(i) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) ult(i, ld(x, HOST-OBJECT-COUNT)) ne(ld(add(ld(x, HOST-OBJECT-STORAGE), shl(i, 2)), VECTOR-DATA), DEFAULT) => ld(add(ld(x, HOST-OBJECT-STORAGE), shl(i, 2)), VECTOR-DATA)
+  case => FALSE
+prim "%js-step-field" (x tag i delta post)
+  case eq(in-bailout?(), 0) ne(tag, FALSE) eq(band(bxor(ld(x, HOST-OBJECT-SHAPE), tag), -4294967297), 0) => host-step-field(x, i, delta, post)
+  case => FALSE
+prim "%js-field-unit" (x tag si pi offset delta guard)
+  case eq(in-bailout?(), 0) ne(tag, FALSE) eq(band(bxor(ld(x, HOST-OBJECT-SHAPE), tag), -4294967297), 0) eq(ld(guard, VECTOR-DATA), TRUE) => host-field-unit(x, si, pi, offset, delta)
+  case => FALSE
+prim "%js-field-read" (op x site i checked e f) try cold rt-host-cache-read(x site) slow rt-host
+  case ne(checked, FALSE) eq(ld(x, HOST-OBJECT-SHAPE), checked) => ld(add(x, shl(i, 2)), HOST-OBJECT-DATA)
+  cold case ne(checked, FALSE) eq(bxor(ld(x, HOST-OBJECT-SHAPE), 4294967296), checked) => ld(add(ld(x, HOST-OBJECT-PROPERTIES), shl(i, 2)), VECTOR-DATA)
+prim "%js-field-write" (op x site v strict i checked) slow rt-host
+  case ne(checked, FALSE) eq(ld(x, HOST-OBJECT-SHAPE), checked) => do(st-wb!(x, add(x, shl(i, 2)), HOST-OBJECT-DATA, v), v)
+  cold case ne(checked, FALSE) eq(bxor(ld(x, HOST-OBJECT-SHAPE), 4294967296), checked) => do(st-wb!(ld(x, HOST-OBJECT-PROPERTIES), add(ld(x, HOST-OBJECT-PROPERTIES), shl(i, 2)), VECTOR-DATA, v), v)
+  cold case object?(x) kind-is(x, KIND-HOST-OBJECT) => host-write(x, site, v)
+  cold case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(site, HOST-CACHE-CHILD-SHAPE), ld(x, HOST-OBJECT-SHAPE)) => host-transition(x, site, v)
+# Calls of common methods. An immediate prototype hit checks both tags
+# and reads the current slot. Other layouts share the full named-read
+# cache before a miss needs the rooted descriptor lookup.
+prim "%js-method" (op x site c d e f) try cold rt-host-cache-read(x site) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(ld(x, HOST-OBJECT-SHAPE), ld(site, HOST-CACHE-CHILD-SHAPE)) object?(ld(x, HOST-OBJECT-PROTO)) eq(ld(ld(x, HOST-OBJECT-PROTO), HOST-OBJECT-SHAPE), ld(site, HOST-CACHE-PARENT-SHAPE)) ge(ld(site, HOST-CACHE-PARENT-INDEX), 0) => host-slot(ld(x, HOST-OBJECT-PROTO), ld(site, HOST-CACHE-PARENT-INDEX))
+  case object?(x) bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) eq(ld(site, HOST-CACHE-CHILD-SHAPE), DEFAULT) eq(ld(site, HOST-CACHE-PARENT-SHAPE), ld(ld(site, HOST-CACHE-PARENT), HOST-OBJECT-SHAPE)) => host-slot(ld(site, HOST-CACHE-PARENT), ld(site, HOST-CACHE-PARENT-INDEX))
+  cold case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(ld(x, HOST-OBJECT-SHAPE), ld(site, HOST-CACHE-SHAPE)) => host-slot(x, ld(site, HOST-CACHE-INDEX))
+# The matcher metadata is private to a genuine RegExp instance. The
+# receiver, method, inherited hooks and initial index are checked before
+# entering a nonmutating recognizer. All other calls retain the full ABI.
+prim "%js-new-regexp" (op ctor source site d e f) slow rt-host
+  case eq(ctor, ld(site, VECTOR-DATA)) object?(source) kind-is(source, KIND-STRING) object?(ld(add(site, 8), VECTOR-DATA)) string-equal-fast(source, ld(ld(add(site, 8), VECTOR-DATA), HOST-OBJECT-STORAGE)) => host-regexp-literal(ld(add(site, 8), VECTOR-DATA))
+prim "%js-regexp-literal" (op rx a b c d e) slow rt-host
+  case object?(rx) kind-is(rx, KIND-HOST-OBJECT) eq(host-class(rx), 12) => host-regexp-literal(rx)
+# A single 128-byte row only certifies impossible ASCII initial units.
+# exec is already the captured native method. A primitive lastIndex
+# rules out observable coercion even on non-global/non-sticky patterns.
+prim "%js-reject-prefixes" (op x s plan guard layout n) slow rt-host
+  case object?(s) kind-is(s, KIND-STRING) ne(length(s), 0) ult(ld32(s, VECTOR-DATA), 128) => host-reject-prefixes(x, s, plan, guard, layout, n)
+# A speculative predicate can only continue after proving a miss.
+# A successful match, override or coercion needs normal evaluation.
+prim "%js-reject-pattern" (rx s guard test)
+  case object?(s) bor(kind-is(s, KIND-STRING), kind-is(s, KIND-HOST-SLICE)) ne(length(s), 0) object?(rx) kind-is(rx, KIND-HOST-OBJECT) eq(host-class(rx), 12) object?(ld(rx, HOST-OBJECT-COUNT)) kind-is(ld(rx, HOST-OBJECT-COUNT), KIND-BYTEVECTOR) ge(length(ld(rx, HOST-OBJECT-COUNT)), 128) host-regexp-reject?(s, ld(rx, HOST-OBJECT-COUNT)) host-plain-exec?(rx, guard, 0) bor(eq(test, FALSE), eq(host-slot(ld(guard, REGEXP-GUARD-PROTO), ld(guard, REGEXP-GUARD-TEST-INDEX)), ld(guard, REGEXP-GUARD-TEST))) => TRUE
+  case => FALSE
+prim "%js-captures?" (m)
+  case object?(m) => bool(kind-is(m, KIND-HOST-CAPTURES))
+  case => FALSE
+prim "%js-capture-count/u" (m)
+  case => shl(length(m), 1)
+prim "%js-capture/u" (m i)
+  case => ld(add(m, shl(i, 2)), HOST-CAPTURES-DATA)
+prim "%js-exec-member" (op rx s site guard needed d) try rt-host-try slow rt-host
+  case object?(s) bor(kind-is(s, KIND-STRING), kind-is(s, KIND-HOST-SLICE)) ne(length(s), 0) object?(rx) kind-is(rx, KIND-HOST-OBJECT) eq(host-class(rx), 12) object?(ld(rx, HOST-OBJECT-COUNT)) kind-is(ld(rx, HOST-OBJECT-COUNT), KIND-BYTEVECTOR) ge(length(ld(rx, HOST-OBJECT-COUNT)), 128) host-regexp-reject?(s, ld(rx, HOST-OBJECT-COUNT)) fixnum?(host-slot(rx, 0)) eq(band(ld(rx, HOST-OBJECT-SHAPE), -2147483649), ld(guard, REGEXP-GUARD-INSTANCE)) eq(ld(rx, HOST-OBJECT-PROTO), ld(guard, REGEXP-GUARD-PROTO)) eq(ld(ld(guard, REGEXP-GUARD-PROTO), HOST-OBJECT-SHAPE), ld(guard, REGEXP-GUARD-SHAPE)) eq(host-slot(ld(guard, REGEXP-GUARD-PROTO), ld(guard, REGEXP-GUARD-EXEC-INDEX)), ld(guard, REGEXP-GUARD-EXEC)) => NULL
+prim "%js-regexp-exec" (op fn rx s guard c d) try rt-host-try slow rt-host
+  case eq(fn, ld(guard, REGEXP-GUARD-EXEC)) object?(s) bor(kind-is(s, KIND-STRING), kind-is(s, KIND-HOST-SLICE)) ne(length(s), 0) object?(rx) kind-is(rx, KIND-HOST-OBJECT) eq(host-class(rx), 12) object?(ld(rx, HOST-OBJECT-COUNT)) kind-is(ld(rx, HOST-OBJECT-COUNT), KIND-BYTEVECTOR) ge(length(ld(rx, HOST-OBJECT-COUNT)), 128) host-regexp-reject?(s, ld(rx, HOST-OBJECT-COUNT)) fixnum?(host-slot(rx, 0)) => NULL
+prim "%js-regexp-test" (op fn rx s guard c d) try rt-host-try slow rt-host
+  case eq(fn, ld(guard, REGEXP-GUARD-TEST)) fixnum?(s) ule(add(s, 18014398509481982), 36028797018963964) object?(rx) kind-is(rx, KIND-HOST-OBJECT) eq(host-class(rx), 12) object?(ld(rx, HOST-OBJECT-COUNT)) kind-is(ld(rx, HOST-OBJECT-COUNT), KIND-BYTEVECTOR) eq(length(ld(rx, HOST-OBJECT-COUNT)), 128) ne(band(ld8(ld(rx, HOST-OBJECT-COUNT), VECTOR-DATA), 8), 0) host-plain-exec?(rx, guard, 0) => host-regexp-result(guard, rx, s, bool(band(shr(ld8(ld(rx, HOST-OBJECT-COUNT), VECTOR-DATA), select(lt(s, 0), 2, 1)), 1)), FALSE)
+  case eq(fn, ld(guard, REGEXP-GUARD-TEST)) object?(s) kind-is(s, KIND-STRING) object?(rx) kind-is(rx, KIND-HOST-OBJECT) eq(host-class(rx), 12) object?(ld(rx, HOST-OBJECT-COUNT)) kind-is(ld(rx, HOST-OBJECT-COUNT), KIND-BYTEVECTOR) ne(length(ld(rx, HOST-OBJECT-COUNT)), 128) host-plain-exec?(rx, guard, 0) => host-regexp-result(guard, rx, s, host-regexp-test(s, ld(rx, HOST-OBJECT-COUNT)), FALSE)
+  case eq(fn, ld(guard, REGEXP-GUARD-TEST)) object?(s) bor(kind-is(s, KIND-STRING), kind-is(s, KIND-HOST-SLICE)) ne(length(s), 0) object?(rx) kind-is(rx, KIND-HOST-OBJECT) eq(host-class(rx), 12) object?(ld(rx, HOST-OBJECT-COUNT)) kind-is(ld(rx, HOST-OBJECT-COUNT), KIND-BYTEVECTOR) ge(length(ld(rx, HOST-OBJECT-COUNT)), 128) host-regexp-reject?(s, ld(rx, HOST-OBJECT-COUNT)) host-plain-exec?(rx, guard, 0) => FALSE
+# User-defined methods named test still use the closure ABI. The guard
+# occupies a padding slot and must never be passed to a JS parameter.
+  cold case eq(in-bailout?(), 0) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -21), 0) ule(ld(fn, HOST-OBJECT-COUNT), 8) object?(ld(fn, HOST-OBJECT-PAYLOAD)) => host-invoke(fn, rx, s, UNSPECIFIED, c, d, op)
+prim "%js-regexp-search" (op fn s rx guard c d) try rt-host-try slow rt-host
+  case eq(fn, ld(guard, REGEXP-GUARD-SEARCH)) object?(s) kind-is(s, KIND-STRING) object?(rx) kind-is(rx, KIND-HOST-OBJECT) eq(host-class(rx), 12) fixnum?(ld(rx, HOST-OBJECT-COUNT)) ge(ld(rx, HOST-OBJECT-COUNT), 0) host-plain-exec?(rx, guard, 1) => host-regexp-result(guard, rx, s, host-regexp-search(s, ld(rx, HOST-OBJECT-COUNT)), -2)
+# SameValueZero accepts identity and canonical exact integer keys.
+# Guard both the method and the receiver brand. Packed misses, resizing
+# and comparisons by string, BigInt or fractional value use the VM.
+prim "%js-map-get" (op fn self key val get set) try rt-host-try slow rt-host
+  case eq(fn, get) object?(self) kind-is(self, KIND-HOST-OBJECT) eq(host-class(self), 18) => host-map-access(self, key, val, set, 0)
+  cold case eq(in-bailout?(), 0) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -21), 0) ule(ld(fn, HOST-OBJECT-COUNT), 8) object?(ld(fn, HOST-OBJECT-PAYLOAD)) => host-invoke(fn, self, key, val, UNSPECIFIED, UNSPECIFIED, op)
+prim "%js-map-set" (op fn self key val put counter) try rt-host-try slow rt-host
+  case eq(fn, put) object?(self) kind-is(self, KIND-HOST-OBJECT) eq(host-class(self), 18) => host-map-access(self, key, val, counter, 1)
+  cold case eq(in-bailout?(), 0) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -21), 0) ule(ld(fn, HOST-OBJECT-COUNT), 8) object?(ld(fn, HOST-OBJECT-PAYLOAD)) => host-invoke(fn, self, key, val, UNSPECIFIED, UNSPECIFIED, op)
+prim "%js-map-add" (op fn self key val put counter) try rt-host-try slow rt-host
+  case eq(fn, put) object?(self) kind-is(self, KIND-HOST-OBJECT) eq(host-class(self), 20) => host-map-access(self, key, val, counter, 3)
+  cold case eq(in-bailout?(), 0) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -21), 0) ule(ld(fn, HOST-OBJECT-COUNT), 8) object?(ld(fn, HOST-OBJECT-PAYLOAD)) => host-invoke(fn, self, key, val, UNSPECIFIED, UNSPECIFIED, op)
+prim "%js-map-has" (op fn self key val map set) try rt-host-try slow rt-host
+  case object?(self) kind-is(self, KIND-HOST-OBJECT) bor(band(eq(fn, map), eq(host-class(self), 18)), band(eq(fn, set), eq(host-class(self), 20))) => host-map-access(self, key, val, set, 2)
+  cold case eq(in-bailout?(), 0) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -21), 0) ule(ld(fn, HOST-OBJECT-COUNT), 8) object?(ld(fn, HOST-OBJECT-PAYLOAD)) => host-invoke(fn, self, key, val, UNSPECIFIED, UNSPECIFIED, op)
+prim "%js-builtin-call" (op fn self a b c d) try rt-host-try slow rt-host
+# Some method names have both user-defined and native implementations.
+# A guarded closure call wins over entering the C++ adapter in that case.
+prim "%js-method-call" (op fn self a b c d) try rt-host-try slow rt-host
+  cold case eq(in-bailout?(), 0) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -21), 0) ule(ld(fn, HOST-OBJECT-COUNT), 8) object?(ld(fn, HOST-OBJECT-PAYLOAD)) => host-invoke(fn, self, a, b, c, d, op)
+prim "%js-read-path" (op x plan n d e f) slow rt-host
+  case => host-path(x, plan, n)
+# Callable only with the realm's js-global from Op::Global. This is a
+# host object even when globalThis is replaced. A contextified realm may
+# install a host proxy, so require the ordinary class before any cache
+# hit. The shape proves an own data binding, and the lexical epoch
+# excludes later script declarations that shadow it. Ordinary property
+# sites below must still check the receiver's type.
+prim "%js-binding-read" (op x site optional d version f) slow rt-host
+  case eq(host-class(x), 0) eq(ld(site, HOST-CACHE-SHAPE), ld(x, HOST-OBJECT-SHAPE)) eq(ld(site, HOST-CACHE-CHILD-SHAPE), ld(version, VECTOR-DATA)) => host-slot(x, ld(site, HOST-CACHE-INDEX))
+prim "%js-binding-write" (op x site v strict version f) slow rt-host
+  case eq(host-class(x), 0) eq(ld(site, HOST-CACHE-SHAPE), ld(x, HOST-OBJECT-SHAPE)) eq(ld(site, HOST-CACHE-CHILD-SHAPE), ld(version, VECTOR-DATA)) => do(host-slot!(x, ld(site, HOST-CACHE-INDEX), v), v)
+prim "%js-global-read" (op x site c d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(site, HOST-CACHE-SHAPE), ld(x, HOST-OBJECT-SHAPE)) => host-slot(x, ld(site, HOST-CACHE-INDEX))
+prim "%js-probe-name" (x site)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => host-read(x, site)
+  case => DEFAULT
+prim "%js-probe-global" (x site)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(site, HOST-CACHE-SHAPE), ld(x, HOST-OBJECT-SHAPE)) => host-slot(x, ld(site, HOST-CACHE-INDEX))
+  case => DEFAULT
+prim "%js-global-write" (op x site v strict e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(site, HOST-CACHE-SHAPE), ld(x, HOST-OBJECT-SHAPE)) => do(host-slot!(x, ld(site, HOST-CACHE-INDEX), v), v)
+prim "%js-get-name" (op x site c d e f) try cold rt-host-cache-read(x site) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(ld(site, HOST-CACHE-SHAPE), ld(x, HOST-OBJECT-SHAPE)) => host-slot(x, ld(site, HOST-CACHE-INDEX))
+  # The object's shape bit for this key must be clear or already
+  # known to miss. Use the current parent even if its layout matches
+  # another one, and leave negative entries to the shared cache probe.
+  cold case object?(x) kind-is(x, KIND-HOST-OBJECT) bor(eq(ld(x, HOST-OBJECT-SHAPE), ld(site, HOST-CACHE-CHILD-SHAPE)), eq(band(ld(x, HOST-OBJECT-SHAPE), ld(site, HOST-CACHE-MASK)), 0)) object?(ld(x, HOST-OBJECT-PROTO)) eq(ld(ld(x, HOST-OBJECT-PROTO), HOST-OBJECT-SHAPE), ld(site, HOST-CACHE-PARENT-SHAPE)) ge(ld(site, HOST-CACHE-PARENT-INDEX), 0) => host-slot(ld(x, HOST-OBJECT-PROTO), ld(site, HOST-CACHE-PARENT-INDEX))
+# Intrinsics on primitive strings use just the prototype data case.
+# A boxed receiver or an accessor goes through the original GetName.
+prim "%js-original-string-method" (op x site original guard e f) slow rt-host
+  case object?(x) bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) eq(ld(guard, VECTOR-DATA), TRUE) => original
+prim "%js-string-method" (op x site c d e f) slow rt-host
+  case object?(x) bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) eq(ld(site, HOST-CACHE-CHILD-SHAPE), DEFAULT) eq(ld(site, HOST-CACHE-PARENT-SHAPE), ld(ld(site, HOST-CACHE-PARENT), HOST-OBJECT-SHAPE)) => host-slot(ld(site, HOST-CACHE-PARENT), ld(site, HOST-CACHE-PARENT-INDEX))
+prim "%js-put-length" (op x site v d e f) slow rt-host
+  case fixnum?(v) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) ule(v, shl(length(ld(x, HOST-OBJECT-STORAGE)), 1)) => host-resize-array(x, v)
+  cold case object?(x) kind-is(x, KIND-HOST-OBJECT) => host-write(x, site, v)
+  cold case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(site, HOST-CACHE-CHILD-SHAPE), ld(x, HOST-OBJECT-SHAPE)) => host-transition(x, site, v)
+prim "%js-copy-record" (op x cache proto d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(x, HOST-OBJECT-SHAPE), ld(cache, VECTOR-DATA)) => host-copy-record(x, ld(add(cache, 8), VECTOR-DATA), proto)
+prim "%js-define-name" (op x site v d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(site, HOST-CACHE-SHAPE), ld(x, HOST-OBJECT-SHAPE)) => do(host-slot!(x, ld(site, HOST-CACHE-INDEX), v), v)
+prim "%js-put-name" (op x site v d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => host-write(x, site, v)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(site, HOST-CACHE-CHILD-SHAPE), ld(x, HOST-OBJECT-SHAPE)) => host-transition(x, site, v)
+
+# Host class numbers in js.hh, as tagged fixnums. Array holes use DEFAULT.
+# A lexical property key often remains the same across calls. Guard
+# identity against an actual string observed by GetMember, then reload
+# the value from the current object. Descriptor changes change its shape.
+prim "%js-probe-member" (x i site)
+  case eq(ld(add(site, 8), VECTOR-DATA), i) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(x, HOST-OBJECT-SHAPE), ld(site, VECTOR-DATA)) => host-slot(x, ld(add(site, 16), VECTOR-DATA))
+  case => DEFAULT
+prim "%js-get-member" (op x i site d e f) slow rt-host
+  case eq(ld(add(site, 8), VECTOR-DATA), i) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(x, HOST-OBJECT-SHAPE), ld(site, VECTOR-DATA)) => host-slot(x, ld(add(site, 16), VECTOR-DATA))
+  case fixnum?(i) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) ult(i, ld(x, HOST-OBJECT-COUNT)) => host-index-load(x, i)
+  cold case fixnum?(i) object?(x) kind-is(x, KIND-STRING) in-bounds?(x, i) ult(ld32(add(untag-obj(x), shl(i, 1)), 8), length(d)) => ld(add(untag-obj(d), shl(ld32(add(untag-obj(x), shl(i, 1)), 8), 3)), 8)
+# A clear specialArrayBit guarantees no numeric names, push override
+# or shape restrictions. An unsigned out-of-bounds index includes
+# negative fixnums. Both prototypes must retain their original shape.
+prim "%js-descriptor" (op fn self x name cache layout) slow rt-host
+  case bor(eq(fn, ld(add(layout, 16), VECTOR-DATA)), eq(fn, ld(add(layout, 24), VECTOR-DATA))) object?(name) kind-is(name, KIND-STRING) ne(length(name), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-computed(x, name, cache, 6, layout)
+prim "%js-get" (op x i c d guard f) slow rt-host
+  case fixnum?(i) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) ult(i, ld(x, HOST-OBJECT-COUNT)) => host-index-load(x, i)
+  case object?(i) kind-is(i, KIND-STRING) ne(length(i), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-computed(x, i, c, 0, 0)
+  cold case fixnum?(i) object?(x) kind-is(x, KIND-STRING) in-bounds?(x, i) ult(ld32(add(untag-obj(x), shl(i, 1)), 8), length(d)) => ld(add(untag-obj(d), shl(ld32(add(untag-obj(x), shl(i, 1)), 8), 3)), 8)
+  cold case fixnum?(i) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) ule(ld(x, HOST-OBJECT-COUNT), i) eq(band(ld(x, HOST-OBJECT-SHAPE), 1073741824), 0) host-array-chain?(x, guard) => UNSPECIFIED
+# An internal miss marker also covers accessors, inherited properties
+# and coercions. No JavaScript operation is performed on a miss.
+prim "%js-try-own" (x i c)
+  case object?(i) kind-is(i, KIND-STRING) ne(length(i), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-computed(x, i, c, 4, 0)
+  cold case => DEFAULT
+prim "%js-string?" (x)
+  case object?(x) => bool(bor(bor(kind-is(x, KIND-HOST-EXTERNAL-STRING), kind-is(x, KIND-HOST-ROPE)), bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE))))
+  case => FALSE
+prim "%js-string-ref" (s i) slow rt-js-string-ref
+  case object?(s) bor(kind-is(s, KIND-STRING), kind-is(s, KIND-HOST-SLICE)) fixnum?(i) in-bounds?(s, i) => bor(shl(ld32(add(untag-obj(host-units(s)), shl(i, 1)), 8), 8), CHAR-BITS)
+  cold case object?(s) kind-is(s, KIND-HOST-EXTERNAL-STRING) fixnum?(i) in-bounds?(s, i) eq(ld(s, HOST-EXTERNAL-STRING-WIDTH), 1) => bor(shl(ld8(add(ld(s, HOST-EXTERNAL-STRING-BYTES), sar(i, 1)), 0), 8), CHAR-BITS)
+  cold case object?(s) kind-is(s, KIND-HOST-EXTERNAL-STRING) fixnum?(i) in-bounds?(s, i) => bor(shl(ld16(add(ld(s, HOST-EXTERNAL-STRING-BYTES), i), 0), 8), CHAR-BITS)
+prim "%js-length" (op x b c d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) bor(eq(host-class(x), 4), eq(host-class(x), 70)) => ld(x, HOST-OBJECT-COUNT)
+  case object?(x) bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) => shl(length(x), 1)
+  cold case object?(x) bor(kind-is(x, KIND-HOST-EXTERNAL-STRING), kind-is(x, KIND-HOST-ROPE)) => shl(length(x), 1)
+prim "%js-array?" (x)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => bool(bor(eq(host-class(x), 4), eq(host-class(x), 70)))
+  case => FALSE
+prim "%js-function?" (x)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => bool(bor(eq(host-class(x), 2), eq(host-class(x), 54)))
+  case => FALSE
+prim "%js-object?" (x)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => bool(band(ne(host-class(x), 24), ne(host-class(x), 26)))
+  case => FALSE
+prim "%js-symbol?" (x)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => bool(eq(host-class(x), 24))
+  case => FALSE
+prim "%js-bigint?" (x)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => bool(eq(host-class(x), 26))
+  case => FALSE
+prim "%js-to-object" (op x b c d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) ne(host-class(x), 24) ne(host-class(x), 26) => x
+prim "%js-to-key" (op x b c d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-STRING) => x
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 24) => x
+# Only ordinary objects have no virtual own properties. Deleting a
+# missing string key never consults a prototype, even in strict mode.
+prim "%js-delete" (op x key strict cache e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(x, HOST-OBJECT-SHAPE), 0) object?(key) kind-is(key, KIND-STRING) => TRUE
+  case object?(key) kind-is(key, KIND-STRING) ne(length(key), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-computed(x, key, cache, 5, 0)
+prim "%js-in" (op x i c d e f) slow rt-host
+  case object?(i) kind-is(i, KIND-STRING) ne(length(i), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-computed(x, i, c, 2, 0)
+# Both inputs carry one tag bit. The low 32 bits of the product
+# start at bit two. Extract them with sign extension and restore one tag.
+prim "%js-math-imul" (op fn receiver a b original f) slow rt-host
+  case eq(fn, original) both-fixnums?(a, b) => sar(shl(mul(a, b), 30), 31)
+prim "%js-math-floor" (op fn receiver x original e f) slow rt-host
+  case eq(fn, original) fixnum?(x) => x
+  case eq(fn, original) object?(x) kind-is(x, KIND-FLONUM) => f-floor-js(x)
+prim "%js-math-sqrt" (op fn receiver x original e f) slow rt-host
+  case eq(fn, original) object?(x) kind-is(x, KIND-FLONUM) => f-sqrt(x)
+# Guarded numeric regions already resolved the original function and
+# converted both operands. Preserve NaN and signed zero on either path.
+prim "%js-fmin/u" (a b)
+  case => js-extreme(a, b, 0, 0)
+prim "%js-fmax/u" (a b)
+  case => js-extreme(a, b, 1, 0)
+prim "%js-math-min" (op fn receiver a b original f) slow rt-host
+  case eq(fn, original) both-fixnums?(a, b) => select(lt(a, b), a, b)
+  case eq(fn, original) flonums!(a, b) => js-extreme(a, b, 0, 0)
+  case eq(fn, original) fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => js-extreme(a, b, 0, 1)
+  case eq(fn, original) object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => js-extreme(a, b, 0, 2)
+prim "%js-math-max" (op fn receiver a b original f) slow rt-host
+  case eq(fn, original) both-fixnums?(a, b) => select(gt(a, b), a, b)
+  case eq(fn, original) flonums!(a, b) => js-extreme(a, b, 1, 0)
+  case eq(fn, original) fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => js-extreme(a, b, 1, 1)
+  case eq(fn, original) object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => js-extreme(a, b, 1, 2)
+prim "%js-number-nan" (op fn receiver x original e f) slow rt-host
+  case eq(fn, original) object?(x) kind-is(x, KIND-FLONUM) => bool(eq(f-eq(x, x), 0))
+  case eq(fn, original) => FALSE
+prim "%js-number-integer" (op fn receiver x original e f) slow rt-host
+  case eq(fn, original) fixnum?(x) => TRUE
+prim "%js-le-nan" (op x y c d e f) slow rt-host
+  case both-fixnums?(x, y) => bool(le(x, y))
+  case flonums!(x, y) => bool(js-float-cmp(x, y, 4, 0))
+  case fixnum?(x) object?(y) kind-is(y, KIND-FLONUM) => bool(js-float-cmp(x, y, 4, 1))
+  case object?(x) kind-is(x, KIND-FLONUM) fixnum?(y) => bool(js-float-cmp(x, y, 4, 2))
+prim "%js-ge-nan" (op x y c d e f) slow rt-host
+  case both-fixnums?(x, y) => bool(ge(x, y))
+  case flonums!(x, y) => bool(js-float-cmp(x, y, 5, 0))
+  case fixnum?(x) object?(y) kind-is(y, KIND-FLONUM) => bool(js-float-cmp(x, y, 5, 1))
+  case object?(x) kind-is(x, KIND-FLONUM) fixnum?(y) => bool(js-float-cmp(x, y, 5, 2))
+prim "%js-truthy" (op x b c d e f) slow rt-host
+  case fixnum?(x) => bool(ne(x, 0))
+  case ne(band(x, OBJECT-MASK), OBJECT-TAG) => bool(eq(x, TRUE))
+  case kind-is(x, KIND-HOST-OBJECT) ne(host-class(x), 26) => TRUE
+  case bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) => bool(ne(length(x), 0))
+  cold case bor(kind-is(x, KIND-HOST-EXTERNAL-STRING), kind-is(x, KIND-HOST-ROPE)) => bool(ne(length(x), 0))
+  case kind-is(x, KIND-FLONUM) => bool(bor(f-lt-zero(x), f-gt-zero(x)))
+# A literal safe integer can only be strictly equal to a Number.
+# Convert the literal to double for the mixed case, including -0.
+prim "%js-number-eq?" (x literal)
+  case fixnum?(x) => bool(eq(x, literal))
+  case object?(x) kind-is(x, KIND-FLONUM) => bool(f-eq-if(literal, x))
+  case => FALSE
+# A set of up to 62 consecutive integers fits in one positive fixnum.
+# Range-check the shift and require exact equality for a double input.
+prim "%js-int-set?" (x lower mask)
+  case fixnum?(x) ult(sub(x, lower), 124) => bool(ne(band(shr(mask, shr(sub(x, lower), 1)), 2), 0))
+  case object?(x) kind-is(x, KIND-FLONUM) ult(sub(f-trunc-bits(x), lower), 124) f-eq-if(f-trunc-bits(x), x) => bool(ne(band(shr(mask, shr(sub(f-trunc-bits(x), lower), 1)), 2), 0))
+  case => FALSE
+# Short-string switch keys pack the length and up to three UTF-16
+# units into a single fixnum. A non-string never matches a key.
+prim "%js-string-key" (s)
+  case object?(s) kind-is(s, KIND-STRING) eq(length(s), 0) => 0
+  case object?(s) kind-is(s, KIND-STRING) eq(length(s), 1) => bor(2, shl(ld32(untag-obj(s), 8), 5))
+  case object?(s) kind-is(s, KIND-STRING) eq(length(s), 2) => bor(4, bor(shl(ld32(untag-obj(s), 8), 5), shl(ld32(untag-obj(s), 12), 21)))
+  case object?(s) kind-is(s, KIND-STRING) ge(length(s), 3) ule(length(s), 15) => bor(shl(length(s), 1), bor(shl(ld32(untag-obj(s), 8), 5), bor(shl(ld32(untag-obj(s), 12), 21), shl(ld32(untag-obj(s), 16), 37))))
+  case => FALSE
+prim "%js-strict-equal" (op x y c d e f) slow rt-host
+  case both-fixnums?(x, y) => bool(eq(x, y))
+  case eq(band(x, OBJECT-MASK), IMMEDIATE-TAG) => bool(eq(x, y))
+  case eq(band(y, OBJECT-MASK), IMMEDIATE-TAG) => bool(eq(x, y))
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) ne(host-class(x), 26) => bool(eq(x, y))
+  case flonums!(x, y) => bool(f-eq(x, y))
+  case object?(x) kind-is(x, KIND-STRING) object?(y) kind-is(y, KIND-STRING) => bool(string-equal-fast(x, y))
+# parseInt of a nonempty all-decimal string is exact through 15
+# digits. Prefixes, trailing input, other bases and coercion use JS.
+prim "%js-parse-int" (op x radix c d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-STRING) ult(sub(length(x), 1), 15) bor(eq(radix, UNSPECIFIED), bor(eq(radix, 0), eq(radix, 20))) => host-decimal(x)
+prim "%js-to-number" (op x b c d e f) slow rt-host
+  case fixnum?(x) => x
+  case object?(x) kind-is(x, KIND-FLONUM) => x
+  case eq(x, TRUE) => 2
+  case bor(eq(x, FALSE), eq(x, NULL)) => 0
+  case object?(x) kind-is(x, KIND-STRING) eq(length(x), 1) ult(sub(ld32(untag-obj(x), 8), 48), 10) => shl(sub(ld32(untag-obj(x), 8), 48), 1)
+  case object?(x) kind-is(x, KIND-STRING) ule(length(x), 15) => host-decimal(x)
+prim "%js-to-string" (op x chars c d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-STRING) => x
+  case fixnum?(x) ult(x, 20) object?(chars) kind-is(chars, KIND-VECTOR) ule(58, length(chars)) => ld(add(untag-obj(chars), shl(x, 2)), 392)
+prim "%js-string-call" (op fn self x original chars f) slow rt-host
+  case eq(fn, original) object?(x) kind-is(x, KIND-STRING) => x
+  case eq(fn, original) fixnum?(x) ult(x, 20) object?(chars) kind-is(chars, KIND-VECTOR) ule(58, length(chars)) => ld(add(untag-obj(chars), shl(x, 2)), 392)
+
+# JS Number fast paths. Keep integers only in the exactly representable range.
+# Zero times a negative operand and exact negative remainders need -0.0.
+prim "%js-concat" (op a b c d e f) slow rt-host
+  case => host-concat(op, a, b, c, d, e, f)
+prim "%js-add" (op a b c d e f) slow rt-host
+  case both-fixnums?(a, b) ule(add(add(a, b), 18014398509481982), 36028797018963964) => add(a, b)
+  case flonums!(a, b) => f-add(a, b)
+  case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => f-add-if(a, b)
+  case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => f-add-fi(a, b)
+  case object?(a) kind-is(a, KIND-STRING) object?(b) kind-is(b, KIND-STRING) eq(length(a), 0) => b
+  case object?(a) kind-is(a, KIND-STRING) object?(b) kind-is(b, KIND-STRING) eq(length(b), 0) => a
+  case object?(a) kind-is(a, KIND-STRING) object?(b) kind-is(b, KIND-STRING) => append-strings(a, b)
+prim "%js-sub" (op a b c d e f) slow rt-host
+  case both-fixnums?(a, b) ule(add(sub(a, b), 18014398509481982), 36028797018963964) => sub(a, b)
+  case flonums!(a, b) => f-sub(a, b)
+  case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => f-sub-if(a, b)
+  case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => f-sub-fi(a, b)
+prim "%js-mul" (op a b c d e f) slow rt-host
+  case both-fixnums?(a, b) ule(bor(a, b), 134217726) => mul(sar(a, 1), b)
+  # Signed 26-bit magnitudes have an exact product. A zero operand
+  # with a negative partner must produce a floating negative zero.
+  case both-fixnums?(a, b) ne(a, 0) ne(b, 0) ule(bor(add(a, 134217728), add(b, 134217728)), 268435455) => mul(sar(a, 1), b)
+  case flonums!(a, b) => f-mul(a, b)
+  case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => f-mul-if(a, b)
+  case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => f-mul-fi(a, b)
+prim "%js-div" (op a b c d e f) slow rt-host
+  case both-fixnums?(a, b) => f-div-ii(a, b)
+  case flonums!(a, b) => f-div(a, b)
+  case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => f-div-if(a, b)
+  case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => f-div-fi(a, b)
+prim "%js-sqrt" (op a b c d e f) slow rt-host
+  case object?(a) kind-is(a, KIND-FLONUM) => f-sqrt(a)
+prim "%js-mod" (op a b c d e f) slow rt-host
+  # Negative dividends need signed zero only for an exact multiple.
+  case both-fixnums?(a, b) ne(b, 0) bor(ge(a, 0), ne(srem(a, b), 0)) => srem(a, b)
+prim "%js-lt" (op a b c d e f) slow rt-host
+  case both-fixnums?(a, b) => bool(lt(a, b))
+  case flonums!(a, b) => bool(f-lt(a, b))
+  case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => bool(js-float-cmp(a, b, 0, 1))
+  case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => bool(js-float-cmp(a, b, 0, 2))
+  case object?(a) kind-is(a, KIND-STRING) object?(b) kind-is(b, KIND-STRING) => bool(lt(string-cmp-fast(a, b), 0))
+prim "%js-le" (op a b c d e f) slow rt-host
+  case both-fixnums?(a, b) => bool(le(a, b))
+  case flonums!(a, b) => bool(f-le(a, b))
+  case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => bool(js-float-cmp(a, b, 1, 1))
+  case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => bool(js-float-cmp(a, b, 1, 2))
+  case object?(a) kind-is(a, KIND-STRING) object?(b) kind-is(b, KIND-STRING) => bool(le(string-cmp-fast(a, b), 0))
+prim "%js-gt" (op a b c d e f) slow rt-host
+  case both-fixnums?(a, b) => bool(gt(a, b))
+  case flonums!(a, b) => bool(f-gt(a, b))
+  case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => bool(js-float-cmp(a, b, 2, 1))
+  case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => bool(js-float-cmp(a, b, 2, 2))
+  case object?(a) kind-is(a, KIND-STRING) object?(b) kind-is(b, KIND-STRING) => bool(gt(string-cmp-fast(a, b), 0))
+prim "%js-ge" (op a b c d e f) slow rt-host
+  case both-fixnums?(a, b) => bool(ge(a, b))
+  case flonums!(a, b) => bool(f-ge(a, b))
+  case fixnum?(a) object?(b) kind-is(b, KIND-FLONUM) => bool(js-float-cmp(a, b, 3, 1))
+  case object?(a) kind-is(a, KIND-FLONUM) fixnum?(b) => bool(js-float-cmp(a, b, 3, 2))
+  case object?(a) kind-is(a, KIND-STRING) object?(b) kind-is(b, KIND-STRING) => bool(ge(string-cmp-fast(a, b), 0))
+
+prim "%js-put" (op x i v d guard f) slow rt-host
+  case object?(i) kind-is(i, KIND-STRING) ne(length(i), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-computed(x, i, f, 3, v)
+  case fixnum?(i) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) ult(i, ld(x, HOST-OBJECT-COUNT)) ne(ld(add(ld(x, HOST-OBJECT-STORAGE), shl(i, 2)), VECTOR-DATA), DEFAULT) => do(st-wb!(ld(x, HOST-OBJECT-STORAGE), add(ld(x, HOST-OBJECT-STORAGE), shl(i, 2)), VECTOR-DATA, v), v)
+  case fixnum?(i) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(band(ld(x, HOST-OBJECT-SHAPE), 1073741824), 0) host-array-chain?(x, guard) => host-index-store(x, i, v)
+# A fixed-arity JS closure sees its declared parameters. The adapter
+# initializes all unused argument registers to JS undefined.
+# Only fixed-arity Scheme functions may carry an immutable inline
+# descriptor. Other protocols use Storage for bound arguments or state.
+prim "%js-attach-info" (fn info)
+  case object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -17), 0) eq(ld(fn, HOST-OBJECT-STORAGE), UNSPECIFIED) object?(ld(fn, HOST-OBJECT-PAYLOAD)) kind-is(ld(fn, HOST-OBJECT-PAYLOAD), KIND-CLOSURE) => do(st-wb!(fn, fn, HOST-OBJECT-STORAGE, info), fn)
+  case => fn
+# Method versions are unique to the current contents of one ordinary
+# prototype. Its first mutation revokes the version before changing data.
+prim "%js-probe-method" (x site id)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(x, HOST-OBJECT-SHAPE), ld(site, HOST-CACHE-METHOD-CHILD)) object?(ld(x, HOST-OBJECT-PROTO)) eq(host-class(ld(x, HOST-OBJECT-PROTO)), 0) eq(ld(ld(x, HOST-OBJECT-PROTO), HOST-OBJECT-EXTRA), ld(site, HOST-CACHE-METHOD-VERSION)) eq(ld(ld(site, HOST-CACHE-METHOD-INFO), VECTOR-DATA), id) => ld(site, HOST-CACHE-METHOD-INFO)
+  cold case => FALSE
+prim "%js-callback-info" (fn id count)
+  case object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -17), 0) object?(ld(fn, HOST-OBJECT-STORAGE)) kind-is(ld(fn, HOST-OBJECT-STORAGE), KIND-VECTOR) eq(shl(length(ld(fn, HOST-OBJECT-STORAGE)), 1), count) ne(count, 0) eq(ld(ld(fn, HOST-OBJECT-STORAGE), VECTOR-DATA), id) => ld(fn, HOST-OBJECT-STORAGE)
+  case => FALSE
+# An own method published by WarmMethod always uses the fixed-arity
+# closure ABI. The key includes the number of arguments at this call.
+prim "%js-cached-worker" (x site n)
+  case eq(in-bailout?(), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(x, HOST-OBJECT-EXTRA), sub(-2, add(shl(ld(site, HOST-CACHE-NAME), 3), n))) => ld(x, HOST-OBJECT-STORAGE)
+  cold case => FALSE
+# A fixed-arity derived constructor receives uninitialized this and
+# the explicit new.target. The caller checks the result after return.
+prim "%js-derived-worker" (fn n)
+  case eq(in-bailout?(), 0) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(ld(fn, HOST-OBJECT-EXTRA), 224) eq(ld(fn, HOST-OBJECT-COUNT), n) object?(ld(fn, HOST-OBJECT-PAYLOAD)) kind-is(ld(fn, HOST-OBJECT-PAYLOAD), KIND-CLOSURE) => ld(fn, HOST-OBJECT-PAYLOAD)
+  case => FALSE
+prim "%js-class-parent" (op home b c d e f) slow rt-host
+  case object?(home) kind-is(home, KIND-HOST-OBJECT) => ld(home, HOST-OBJECT-PROTO)
+prim "%js-worker" (fn n)
+  case object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -17), 0) eq(ld(fn, HOST-OBJECT-COUNT), n) object?(ld(fn, HOST-OBJECT-PAYLOAD)) kind-is(ld(fn, HOST-OBJECT-PAYLOAD), KIND-CLOSURE) => ld(fn, HOST-OBJECT-PAYLOAD)
+  case => FALSE
+prim "%js-call" (op fn self a b c d) slow rt-host
+  case eq(in-bailout?(), 0) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -21), 0) ule(ld(fn, HOST-OBJECT-COUNT), 8) object?(ld(fn, HOST-OBJECT-PAYLOAD)) => host-invoke(fn, self, a, b, c, d, op)
+# Only [[Construct]] may enter a class body with a preallocated receiver.
+prim "%js-initialize" (op fn self a b c d) slow rt-host
+  case eq(in-bailout?(), 0) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(band(ld(fn, HOST-OBJECT-EXTRA), -69), 0) ule(ld(fn, HOST-OBJECT-COUNT), 8) object?(ld(fn, HOST-OBJECT-PAYLOAD)) => host-invoke(fn, self, a, b, c, d, op)
+prim "%js-check-let" (op x b c d e f) slow rt-host
+  case ne(x, DEFAULT) => x
+# A thrown JS value can itself be undefined or false. The private
+# exception wrapper is allocated only on the exceptional path.
+prim "%js-exception?" (x)
+  case object?(x) kind-is(x, KIND-HOST-EXCEPTION) => TRUE
+  case => FALSE
+prim "%js-caught" (x)
+  case object?(x) kind-is(x, KIND-HOST-EXCEPTION) => ld(x, HOST-EXCEPTION-VALUE)
+  case => DEFAULT
+prim "%js-temporal" ()
+  case => DEFAULT
+prim "%js-int32" (op x b c d e f) slow rt-host
+  case fixnum?(x) => sar(shl(x, 31), 31)
+  case object?(x) kind-is(x, KIND-FLONUM) => sar(shl(f-trunc-bits(x), 31), 31)
+prim "%js-neg" (op x b c d e f) slow rt-host
+  case fixnum?(x) ne(x, 0) ule(add(x, 18014398509481982), 36028797018963964) => sub(0, x)
+  case object?(x) kind-is(x, KIND-FLONUM) => f-neg(x)
+prim "%js-bit-not" (op x b c d e f) slow rt-host
+  case fixnum?(x) => sar(shl(sub(-2, x), 31), 31)
+  case object?(x) kind-is(x, KIND-FLONUM) => sar(shl(sub(-2, f-trunc-bits(x)), 31), 31)
+# For exact integers |a| < 2^53, the distance of a nonintegral
+# quotient from the next integer is at least 1/|b|, greater than
+# half an ulp. Rounded division cannot cross a truncation boundary.
+# The common tag factor cancels. A false result asks for full JS
+# conversion, including side effects and BigInt exceptions.
+prim "%js-div-int32" (a b)
+  case both-fixnums?(a, b) ule(add(a, 18014398509481982), 36028797018963964) ule(add(b, 18014398509481982), 36028797018963964) ne(b, 0) => sar(shl(sdiv(a, b), 32), 31)
+  case => FALSE
+# Shift counts are reduced modulo 32 after ToUint32. A right shift
+# can move a value bit into the fixnum tag position. Clear it last.
+prim "%js-shr" (op x y c d e f) slow rt-host
+  case both-fixnums?(x, y) => band(sar(sar(shl(x, 31), 31), band(shr(y, 1), 31)), -2)
+prim "%js-lshr" (op x y c d e f) slow rt-host
+  case both-fixnums?(x, y) => band(shr(band(x, 8589934590), band(shr(y, 1), 31)), -2)
+  case fixnum?(y) object?(x) kind-is(x, KIND-FLONUM) => band(shr(band(f-trunc-bits(x), 8589934590), band(shr(y, 1), 31)), -2)
+prim "%js-shl" (op x y c d e f) slow rt-host
+  case both-fixnums?(x, y) => sar(shl(shl(x, band(shr(y, 1), 31)), 31), 31)
+prim "%js-bit-xor" (op x y c d e f) slow rt-host
+  case both-fixnums?(x, y) => sar(shl(bxor(x, y), 31), 31)
+prim "%js-bit-and" (op x y c d e f) slow rt-host
+  case both-fixnums?(x, y) => sar(shl(band(x, y), 31), 31)
+prim "%js-or" (op x y c d e f) slow rt-host
+  case eq(x, UNSPECIFIED) eq(y, UNSPECIFIED) => 0
+  case both-fixnums?(x, y) => sar(shl(bor(x, y), 31), 31)
+  case fixnum?(y) object?(x) kind-is(x, KIND-FLONUM) => sar(shl(bor(f-trunc-bits(x), y), 31), 31)
+  case fixnum?(x) object?(y) kind-is(y, KIND-FLONUM) => sar(shl(bor(x, f-trunc-bits(y)), 31), 31)
+  case flonums!(x, y) => sar(shl(bor(f-trunc-bits(x), f-trunc-bits(y)), 31), 31)
+  case object?(x) kind-is(x, KIND-STRING) eq(length(x), 1) fixnum?(y) => sar(shl(bor(select(ult(sub(ld32(untag-obj(x), 8), 48), 10), shl(sub(ld32(untag-obj(x), 8), 48), 1), 0), y), 31), 31)
+
+# The adapter supplies the original intrinsic in a padding word. Identity
+# makes monkey-patching (including per-object method overrides) observable.
+prim "%js-string-slice" (op fn x a b original empty) try rt-host-try slow rt-host
+  case eq(fn, original) object?(x) kind-is(x, KIND-STRING) bor(fixnum?(a), eq(a, UNSPECIFIED)) bor(fixnum?(b), eq(b, UNSPECIFIED)) => host-extract(x, a, b, empty, 0)
+prim "%js-string-substring" (op fn x a b original empty) try rt-host-try slow rt-host
+  case eq(fn, original) object?(x) kind-is(x, KIND-STRING) bor(fixnum?(a), eq(a, UNSPECIFIED)) bor(fixnum?(b), eq(b, UNSPECIFIED)) => host-extract(x, a, b, empty, 1)
+prim "%js-string-substr" (op fn x a b original empty) try rt-host-try slow rt-host
+  case eq(fn, original) object?(x) kind-is(x, KIND-STRING) bor(fixnum?(a), eq(a, UNSPECIFIED)) bor(fixnum?(b), eq(b, UNSPECIFIED)) => host-extract(x, a, b, empty, 2)
+prim "%js-replace-unit" (op fn x needle replacement original f) slow rt-host
+  case eq(fn, original) object?(x) kind-is(x, KIND-STRING) object?(needle) kind-is(needle, KIND-STRING) eq(length(needle), 1) object?(replacement) kind-is(replacement, KIND-STRING) ule(length(replacement), 1) => host-replace-unit(x, needle, replacement)
+prim "%js-index-of" (op fn x needle array-method string-method f) slow rt-host
+  case eq(fn, string-method) object?(x) kind-is(x, KIND-STRING) object?(needle) kind-is(needle, KIND-STRING) eq(length(needle), 1) => host-search(x, needle, 0, 0)
+  case eq(fn, array-method) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) object?(needle) kind-is(needle, KIND-STRING) => host-search(x, needle, 1, 0)
+prim "%js-includes" (op fn x needle array-method string-method f) slow rt-host
+  case eq(fn, array-method) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) object?(needle) kind-is(needle, KIND-STRING) => host-search(x, needle, 1, 1)
+  case eq(fn, string-method) object?(x) kind-is(x, KIND-STRING) object?(needle) kind-is(needle, KIND-STRING) eq(length(needle), 1) => host-search(x, needle, 0, 1)
+# A strict comparison with a single UTF-16 unit never needs the result
+# string. For a bad index both "" and NaN compare unequal to the literal.
+prim "%js-char-equal" (op fn s i original expected code) slow rt-host
+  case eq(fn, original) object?(s) kind-is(s, KIND-STRING) fixnum?(i) in-bounds?(s, i) => bool(eq(shl(ld32(add(untag-obj(s), shl(i, 1)), 8), 1), code))
+  case eq(fn, original) object?(s) kind-is(s, KIND-STRING) fixnum?(i) => FALSE
+prim "%js-code-point-at" (op fn s i original e f) slow rt-host
+  case eq(fn, original) object?(s) bor(kind-is(s, KIND-STRING), kind-is(s, KIND-HOST-SLICE)) fixnum?(i) in-bounds?(s, i) => host-code-point(s, i)
+  case eq(fn, original) object?(s) bor(kind-is(s, KIND-STRING), kind-is(s, KIND-HOST-SLICE)) fixnum?(i) => UNSPECIFIED
+prim "%js-char-code-at" (op fn s i original e f) slow rt-host
+  case eq(fn, original) object?(s) bor(kind-is(s, KIND-STRING), kind-is(s, KIND-HOST-SLICE)) fixnum?(i) in-bounds?(s, i) => shl(ld32(add(untag-obj(host-units(s)), shl(i, 1)), 8), 1)
+prim "%js-char-at" (op fn s i original chars f) slow rt-host
+  case eq(fn, original) object?(s) kind-is(s, KIND-STRING) fixnum?(i) in-bounds?(s, i) object?(chars) kind-is(chars, KIND-VECTOR) ult(ld32(add(untag-obj(s), shl(i, 1)), 8), length(chars)) => ld(add(untag-obj(chars), shl(ld32(add(untag-obj(s), shl(i, 1)), 8), 3)), 8)
+prim "%js-stringify" (op fn receiver value original e f) slow rt-host
+  case eq(fn, original) object?(value) kind-is(value, KIND-STRING) => host-quote(value)
+prim "%js-is-array" (op fn receiver x original e f) slow rt-host
+  case eq(fn, original) object?(x) kind-is(x, KIND-HOST-OBJECT) ne(host-class(x), 52) ne(host-class(x), 54) => bool(bor(eq(host-class(x), 4), eq(host-class(x), 70)))
+  case eq(fn, original) eq(object?(x), 0) => FALSE
+  case eq(fn, original) object?(x) ne(kind-is(x, KIND-HOST-OBJECT), 1) => FALSE
+prim "%js-equal" (op a b c d e f) slow rt-host
+  case both-fixnums?(a, b) => bool(eq(a, b))
+  case eq(a, NULL) => bool(bor(eq(b, NULL), eq(b, UNSPECIFIED)))
+  case eq(b, NULL) => bool(bor(eq(a, NULL), eq(a, UNSPECIFIED)))
+  case eq(a, UNSPECIFIED) => bool(eq(b, UNSPECIFIED))
+  case eq(b, UNSPECIFIED) => bool(eq(a, UNSPECIFIED))
+  case flonums!(a, b) => bool(f-eq(a, b))
+  case object?(a) kind-is(a, KIND-STRING) object?(b) kind-is(b, KIND-STRING) => bool(string-equal-fast(a, b))
+
+# Extending the length also needs a guard against an indexed setter
+# anywhere in the original Array.prototype -> Object.prototype chain.
+# The guarded integer-loop path operates on ordinary dense storage.
+# The mask checks both the tag and the unsigned 24-bit payload.
+prim "%js-try-field" (op x site c d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) eq(ld(x, HOST-OBJECT-SHAPE), ld(site, HOST-CACHE-SHAPE)) => host-slot(x, ld(site, HOST-CACHE-INDEX))
+prim "%js-check-string-method" (op x site original d e f) slow rt-host
+  case object?(x) bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) eq(ld(site, HOST-CACHE-CHILD-SHAPE), DEFAULT) eq(ld(site, HOST-CACHE-PARENT-SHAPE), ld(ld(site, HOST-CACHE-PARENT), HOST-OBJECT-SHAPE)) => bool(eq(host-slot(ld(site, HOST-CACHE-PARENT), ld(site, HOST-CACHE-PARENT-INDEX)), original))
+# Counted stores have a preflighted input span, a writable vector with
+# sufficient capacity, immediate values and no calls until commit.
+# Keep the ArrayBuffer owner in a traced slot and the view offset in a
+# fixnum. The owner keeps both managed and external stores live, and is
+# also the identity used to exclude aliasing. Reject shared, resizable
+# and detached buffers before taking any unchecked path.
+# Extract the tagged bytevector or immediate external address once for
+# an entire guarded region. %keep-live pins its owner in Scheme liveness
+# through the last access. No machine instruction is required after root
+# spills have been emitted. The collector may still move a bytevector.
+prim "%keep-live" (owner)
+  case => UNSPECIFIED
+prim "%js-vector-map!/u" (plan n dst di a ai b bi c ci x y)
+  case => host-vector-map(plan, n, dst, di, a, ai, b, bi, c, ci, x, y)
+prim "%js-view-storage/u" (owner)
+  case kind-is(owner, KIND-BYTEVECTOR) => owner
+  case => ld(owner, HOST-OBJECT-STORAGE)
+prim "%js-f64-elements" (x end)
+  case eq(in-bailout?(), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 42) eq(ld(x, HOST-OBJECT-EXTRA), 16) fixnum?(end) ule(end, ld(x, HOST-OBJECT-COUNT)) kind-is(ld(x, HOST-OBJECT-STORAGE), KIND-BYTEVECTOR) => ld(x, HOST-OBJECT-STORAGE)
+  case eq(in-bailout?(), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 42) eq(ld(x, HOST-OBJECT-EXTRA), 16) fixnum?(end) ule(end, ld(x, HOST-OBJECT-COUNT)) eq(host-class(ld(x, HOST-OBJECT-STORAGE)), 40) eq(ld(ld(x, HOST-OBJECT-STORAGE), HOST-OBJECT-EXTRA), NULL) ne(ld(ld(x, HOST-OBJECT-STORAGE), HOST-OBJECT-STORAGE), UNSPECIFIED) => ld(x, HOST-OBJECT-STORAGE)
+  case => FALSE
+prim "%js-f64-start/u" (x)
+  case => sar(ld(x, HOST-OBJECT-PAYLOAD), 3)
+prim "%js-f64-ref/u" (v i) slow rt-host-f64-ref
+  case => host-f64-box(v, i)
+prim "%js-f64-set!/u" (v i value)
+  case => do(st!(add(host-view-data(v), shl(i, 2)), 0, ld(value, FLONUM-BITS)), UNSPECIFIED)
+prim "%js-f32-elements" (x end)
+  case eq(in-bailout?(), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 42) eq(ld(x, HOST-OBJECT-EXTRA), 14) fixnum?(end) ule(end, ld(x, HOST-OBJECT-COUNT)) kind-is(ld(x, HOST-OBJECT-STORAGE), KIND-BYTEVECTOR) => ld(x, HOST-OBJECT-STORAGE)
+  case eq(in-bailout?(), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 42) eq(ld(x, HOST-OBJECT-EXTRA), 14) fixnum?(end) ule(end, ld(x, HOST-OBJECT-COUNT)) eq(host-class(ld(x, HOST-OBJECT-STORAGE)), 40) eq(ld(ld(x, HOST-OBJECT-STORAGE), HOST-OBJECT-EXTRA), NULL) ne(ld(ld(x, HOST-OBJECT-STORAGE), HOST-OBJECT-STORAGE), UNSPECIFIED) => ld(x, HOST-OBJECT-STORAGE)
+  case => FALSE
+prim "%js-f32-start/u" (x)
+  case => sar(ld(x, HOST-OBJECT-PAYLOAD), 2)
+prim "%js-f32-ref/u" (v i) slow rt-host-f32-ref
+  case => host-f32-box(v, i)
+prim "%js-f32-set!/u" (v i value)
+  case => host-f32-write(v, i, value)
+# Raw typed-array accesses. The caller proves the element kind and the
+# whole index span once, before executing any stores. Only fixed views
+# over attached, non-shared, non-resizable buffers are eligible.
+prim "%js-view-elements" (x kind)
+  case eq(in-bailout?(), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 42) eq(ld(x, HOST-OBJECT-EXTRA), kind) ge(ld(x, HOST-OBJECT-COUNT), 0) kind-is(ld(x, HOST-OBJECT-STORAGE), KIND-BYTEVECTOR) => ld(x, HOST-OBJECT-STORAGE)
+  case eq(in-bailout?(), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 42) eq(ld(x, HOST-OBJECT-EXTRA), kind) ge(ld(x, HOST-OBJECT-COUNT), 0) eq(host-class(ld(x, HOST-OBJECT-STORAGE)), 40) eq(ld(ld(x, HOST-OBJECT-STORAGE), HOST-OBJECT-EXTRA), NULL) ne(ld(ld(x, HOST-OBJECT-STORAGE), HOST-OBJECT-STORAGE), UNSPECIFIED) => ld(x, HOST-OBJECT-STORAGE)
+  case => FALSE
+prim "%js-view-size/u" (x)
+  case => ld(x, HOST-OBJECT-COUNT)
+prim "%js-view-offset/u" (x)
+  case => ld(x, HOST-OBJECT-PAYLOAD)
+# Keep the invariant base offset separate from the dynamic index so
+# the compiler can lift address arithmetic out of typed access loops.
+prim "%js-u8-ref/u" (v base i)
+  case => shl(ld8(add(add(host-view-data(v), sar(base, 1)), sar(i, 1)), 0), 1)
+prim "%js-i8-ref/u" (v base i)
+  case => shl(ld8s(add(add(host-view-data(v), sar(base, 1)), sar(i, 1)), 0), 1)
+prim "%js-u8-set!/u" (v i value)
+  case => do(st8!(add(host-view-data(v), sar(i, 1)), 0, sar(value, 1)), UNSPECIFIED)
+prim "%js-u16-ref/u" (v base i)
+  case => shl(ld16(add(add(host-view-data(v), base), i), 0), 1)
+prim "%js-i16-ref/u" (v base i)
+  case => shl(ld16s(add(add(host-view-data(v), base), i), 0), 1)
+prim "%js-u16-set!/u" (v i value)
+  case => do(st16!(add(host-view-data(v), i), 0, sar(value, 1)), UNSPECIFIED)
+prim "%js-u32-ref/u" (v base i)
+  case => shl(ld32(add(add(host-view-data(v), shl(base, 1)), shl(i, 1)), 0), 1)
+prim "%js-i32-ref/u" (v base i)
+  case => shl(ld32s(add(add(host-view-data(v), shl(base, 1)), shl(i, 1)), 0), 1)
+# Leaves the word scaled by two. In that representation a tagged
+# index is exactly the byte displacement of a 32-bit element.
+prim "%js-u32-offset/u" (v base bytes)
+  case => shl(ld32(add(add(host-view-data(v), shl(base, 1)), bytes), 0), 2)
+prim "%js-u32-set!/u" (v i value)
+  case => do(st32!(add(host-view-data(v), shl(i, 1)), 0, sar(value, 1)), UNSPECIFIED)
+prim "%js-clamp-f64/u" (x)
+  case => f-clamp-u8(x)
+prim "%js-unit/u" (s i)
+  case => shl(ld32(add(untag-obj(s), shl(i, 1)), 8), 1)
+# A checked string kernel accepts flat UTF-16 data or an immutable slice.
+# The private -1 result stands for charCodeAt's NaN. It is decoded before
+# arithmetic or escape and is never used as a JavaScript Number directly.
+prim "%js-unit-count" (s)
+  case object?(s) bor(kind-is(s, KIND-STRING), kind-is(s, KIND-HOST-SLICE)) => shl(length(s), 1)
+  case => FALSE
+prim "%js-unit-or-nan/u" (s i)
+  case in-bounds?(s, i) => shl(ld32(add(untag-obj(host-units(s)), shl(i, 1)), 8), 1)
+  case => -2
+prim "%js-string-unit/u" (s i)
+  case => shl(ld32(add(untag-obj(host-units(s)), shl(i, 1)), 8), 1)
+prim "%js-output" (x first end guard)
+  case eq(in-bailout?(), 0) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) host-array-chain?(x, guard) both-fixnums?(first, end) ule(first, ld(x, HOST-OBJECT-COUNT)) ult(first, end) ule(end, 131072) => host-output(x, end)
+  case => FALSE
+# A speculative iteration reads only an existing dense own element.
+# The store is its last guard and first effect. Even a hole can be
+# filled if the pristine prototype chain cannot intercept the write.
+prim "%js-step-element" (x i)
+  case fixnum?(i) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) ult(i, ld(x, HOST-OBJECT-COUNT)) => ld(add(ld(x, HOST-OBJECT-STORAGE), shl(i, 2)), VECTOR-DATA)
+  case => DEFAULT
+prim "%js-step-store!" (x i v guard)
+  case fixnum?(i) fixnum?(v) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) ult(i, ld(x, HOST-OBJECT-COUNT)) ne(ld(add(ld(x, HOST-OBJECT-STORAGE), shl(i, 2)), VECTOR-DATA), DEFAULT) => do(st!(add(ld(x, HOST-OBJECT-STORAGE), shl(i, 2)), VECTOR-DATA, v), TRUE)
+  case fixnum?(i) fixnum?(v) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) ult(i, ld(x, HOST-OBJECT-COUNT)) eq(band(ld(x, HOST-OBJECT-SHAPE), 1073741824), 0) host-array-chain?(x, guard) => do(st!(add(ld(x, HOST-OBJECT-STORAGE), shl(i, 2)), VECTOR-DATA, v), TRUE)
+  case => FALSE
+# These stores need no barrier. Checked loops write only immediate
+# fixnums and booleans into the mutable backing vector.
+prim "%js-store-immediate!/u" (v i x)
+  case => do(st!(add(untag-obj(v), shl(i, 2)), 8, x), UNSPECIFIED)
+prim "%js-commit-output!/u" (x stop)
+  case => do(st!(x, HOST-OBJECT-COUNT, select(ult(ld(x, HOST-OBJECT-COUNT), stop), stop, ld(x, HOST-OBJECT-COUNT))), UNSPECIFIED)
+prim "%js-unit-at" (x i)
+  case object?(x) bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) fixnum?(i) in-bounds?(x, i) => shl(ld32(add(untag-obj(host-units(x)), shl(i, 1)), 8), 1)
+  case => FALSE
+# The loop has validated the prototype chain, method identities and all
+# values. No callback or conversion is possible until the loop exits.
+prim "%js-store-index?" (x i v)
+  case object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) fixnum?(i) ult(i, 33554432) fixnum?(v) => do(host-index-store(x, i, v), TRUE)
+  case => FALSE
+prim "%js-byte-elements?" (v n)
+  case object?(v) kind-is(v, KIND-VECTOR) fixnum?(n) ule(n, 8192) ule(n, shl(length(v), 1)) => bool(host-integer-vector?(v, n, -511))
+  case => FALSE
+# An ordinary array can feed a typed numeric loop only if every slot
+# in its logical extent is an unsigned word. Never scan spare capacity.
+prim "%js-index-elements?" (v n limit)
+  case object?(v) kind-is(v, KIND-VECTOR) both-fixnums?(n, limit) ule(n, 33554432) ule(n, shl(length(v), 1)) ule(limit, 8589934592) => bool(host-index-vector?(v, n, limit))
+  case => FALSE
+prim "%js-word-elements?" (v n)
+  case object?(v) kind-is(v, KIND-VECTOR) fixnum?(n) ule(n, 33554432) ule(n, shl(length(v), 1)) => bool(host-integer-vector?(v, n, -8589934591))
+  case => FALSE
+prim "%js-boolean-elements?" (v n)
+  case object?(v) kind-is(v, KIND-VECTOR) fixnum?(n) ule(n, 33554432) ule(n, shl(length(v), 1)) => bool(host-boolean-vector?(v, n))
+  case => FALSE
+prim "%js-number-elements?" (v n)
+  case object?(v) kind-is(v, KIND-VECTOR) fixnum?(n) ule(n, 33554432) ule(n, shl(length(v), 1)) => bool(host-dense-elements?(v, n, 0))
+  case => FALSE
+prim "%js-string-elements?" (v n)
+  case object?(v) kind-is(v, KIND-VECTOR) fixnum?(n) ule(n, 33554432) ule(n, shl(length(v), 1)) => bool(host-dense-elements?(v, n, 1048576))
+  case => FALSE
+prim "%js-small-elements?" (v n)
+  case object?(v) kind-is(v, KIND-VECTOR) fixnum?(n) ule(n, 8192) ule(n, shl(length(v), 1)) => bool(host-integer-vector?(v, n, -33554431))
+  case => FALSE
+prim "%js-small-index?" (x)
+  case => bool(eq(band(x, -33554431), 0))
+# A double can be the bound of an integer loop. Only convert exactly
+# representable indices. Leave -0 on the original path if reused in
+# the body (e.g. division by the bound).
+prim "%js-loop-index" (x)
+  case fixnum?(x) ule(x, 8589934590) => x
+  case object?(x) kind-is(x, KIND-FLONUM) f-gt-zero(x) ule(f-trunc-bits(x), 8589934590) f-eq-if(f-trunc-bits(x), x) => f-trunc-bits(x)
+  case => FALSE
+prim "%js-index-in-range?" (i n)
+  case both-fixnums?(i, n) => bool(ult(i, n))
+  case => FALSE
+# Opening and closing a fresh dense literal is unobservable only if the
+# iterator method, next and the whole inherited return lookup are intact.
+prim "%js-plain-pattern?" (guard)
+  case eq(ld(guard, ARRAY-GUARD-CHAIN), ld(guard, ARRAY-GUARD-ARRAY)) host-array-iterator?(guard) eq(ld(ld(guard, ARRAY-GUARD-ITERATOR-PROTOTYPE), HOST-OBJECT-PROTO), ld(guard, ARRAY-GUARD-ITERATOR-BASE)) eq(ld(ld(guard, ARRAY-GUARD-ITERATOR-BASE), HOST-OBJECT-SHAPE), ld(guard, ARRAY-GUARD-BASE-SHAPE)) eq(ld(ld(guard, ARRAY-GUARD-ITERATOR-BASE), HOST-OBJECT-PROTO), ld(ld(guard, ARRAY-GUARD-ARRAY), HOST-OBJECT-PROTO)) => TRUE
+  case => FALSE
+prim "%js-open-iterator" (op x close guard stack e f) slow rt-host
+  case object?(x) bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) eq(length(x), 0) host-string-iterator?(guard) => FALSE
+  case object?(x) bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) host-string-iterator?(guard) => host-open-iterator(x, close, stack)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-COUNT), 0) eq(ld(x, HOST-OBJECT-SHAPE), 0) host-array-chain?(x, guard) host-array-iterator?(guard) => FALSE
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) host-array-chain?(x, guard) host-array-iterator?(guard) => host-open-iterator(x, close, stack)
+prim "%js-close-iterator" (op v depth stack guard e f) slow rt-host
+  case eq(in-bailout?(), 0) eq(depth, 2) eq(ld(guard, ARRAY-GUARD-CHAIN), ld(guard, ARRAY-GUARD-ARRAY)) => host-close-iterator(v, stack, guard)
+# A private generator cursor has a traced result object in position.
+# Only synchronous non-delegating bodies can enter this path. The next
+# method was captured and checked by openIterator before the first step.
+prim "%js-generator-enter" (cursor stack)
+  case eq(in-bailout?(), 0) object?(cursor) kind-is(cursor, KIND-HOST-ITERATION) eq(ld(cursor, HOST-ITERATION-CLOSE), TRUE) object?(ld(cursor, HOST-ITERATION-POSITION)) eq(ld(ld(cursor, HOST-ITERATION-ITERATOR), HOST-OBJECT-STORAGE), TRUE) eq(ld(ld(cursor, HOST-ITERATION-ITERATOR), HOST-OBJECT-EXTRA), 4) => host-generator-enter(cursor, stack)
+  case => FALSE
+prim "%js-generator-object" (cursor)
+  case => ld(cursor, HOST-ITERATION-ITERATOR)
+prim "%js-generator-result" (cursor)
+  case => ld(cursor, HOST-ITERATION-POSITION)
+prim "%js-generator-leave" (cursor stack suspended)
+  case => host-generator-leave(cursor, stack, suspended)
+prim "%js-yield" (op gen record value done cont f) slow rt-host
+  case eq(done, FALSE) object?(gen) kind-is(gen, KIND-HOST-OBJECT) eq(host-class(gen), 36) eq(ld(gen, HOST-OBJECT-EXTRA), 2) object?(record) kind-is(record, KIND-HOST-OBJECT) ule(2, length(record)) => do(st-wb!(gen, gen, HOST-OBJECT-PAYLOAD, cont), st!(gen, HOST-OBJECT-EXTRA, 4), st-wb!(record, record, HOST-OBJECT-DATA, value), st!(add(record, 8), HOST-OBJECT-DATA, FALSE), record)
+prim "%js-iterator-step" (op cursor stack units d e f) slow rt-host
+  case eq(in-bailout?(), 0) object?(cursor) kind-is(cursor, KIND-HOST-ITERATION) ne(ld(cursor, HOST-ITERATION-SOURCE), UNSPECIFIED) => host-iterator-step(cursor, stack, units)
+prim "%js-append-spread" (fn x src tail original guard)
+  case eq(in-bailout?(), 0) eq(fn, original) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) host-array-chain?(x, guard) object?(src) kind-is(src, KIND-HOST-OBJECT) eq(host-class(src), 4) eq(ld(src, HOST-OBJECT-SHAPE), 0) host-array-chain?(src, guard) host-array-iterator?(guard) => host-append-spread(x, src, tail, 0)
+  case => FALSE
+prim "%js-append-item" (fn x src tail original guard)
+  case eq(in-bailout?(), 0) eq(fn, original) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) host-array-chain?(x, guard) object?(src) kind-is(src, KIND-HOST-OBJECT) eq(host-class(src), 4) eq(ld(src, HOST-OBJECT-SHAPE), 0) host-array-chain?(src, guard) ne(tail, DEFAULT) host-array-iterator?(guard) => host-append-spread(x, src, tail, 1)
+  case => FALSE
+prim "%js-append-pair" (fn x src tail original guard)
+  case eq(in-bailout?(), 0) eq(fn, original) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) host-array-chain?(x, guard) object?(src) kind-is(src, KIND-HOST-OBJECT) eq(host-class(src), 4) eq(ld(src, HOST-OBJECT-SHAPE), 0) host-array-chain?(src, guard) object?(tail) kind-is(tail, KIND-HOST-OBJECT) eq(host-class(tail), 4) eq(ld(tail, HOST-OBJECT-SHAPE), 0) host-array-chain?(tail, guard) host-array-iterator?(guard) => host-append-spread(x, src, tail, 2)
+  case => FALSE
+# A spread temporary only used for a length or index read can disappear
+# when iteration is effect-free. Empty first-element reads must still
+# check the result array's prototype, so take the normal path there.
+prim "%js-spread-length" (x guard)
+  case object?(x) bor(kind-is(x, KIND-STRING), kind-is(x, KIND-HOST-SLICE)) ule(length(x), 4096) host-string-iterator?(guard) => host-spread-length(x)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) host-array-chain?(x, guard) host-array-iterator?(guard) => ld(x, HOST-OBJECT-COUNT)
+  case => FALSE
+prim "%js-spread-first" (x guard units)
+  case object?(x) kind-is(x, KIND-STRING) ne(length(x), 0) ult(ld32(x, VECTOR-DATA), length(units)) host-string-iterator?(guard) => ld(add(units, shl(ld32(x, VECTOR-DATA), 3)), VECTOR-DATA)
+  case => FALSE
+prim "%js-iterator-array" (op x limit guard d e f) slow rt-host
+  case eq(limit, UNSPECIFIED) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) ule(ld(x, HOST-OBJECT-COUNT), 2048) host-array-chain?(x, guard) host-array-iterator?(guard) => host-spread-array(x, guard)
+# The receiver may be changed by any prior callback. Read the current
+# backing store for each index, falling back to HasProperty then Get
+# when the index is absent or has become a descriptor.
+prim "%js-visit-get" (op x i c d e f) slow rt-host
+  case fixnum?(i) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) ult(i, ld(x, HOST-OBJECT-COUNT)) => host-index-load(x, i)
+# Only emitted for a fresh Array with the default species. Creating own
+# elements bypasses prototype setters even if a callback installed one.
+prim "%js-visit-store" (op x i v d e f) slow rt-host
+  case fixnum?(i) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) ult(i, ld(x, HOST-OBJECT-COUNT)) => do(st-wb!(ld(x, HOST-OBJECT-STORAGE), add(ld(x, HOST-OBJECT-STORAGE), shl(i, 2)), VECTOR-DATA, v), v)
+prim "%js-default-species?" (x guard)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) host-array-chain?(x, guard) host-array-species?(guard) => TRUE
+  case => FALSE
+# Holes in the storage are still possible. A hole cannot satisfy a
+# cached-worker test and must resume the ordinary element lookup.
+prim "%js-dense-prefix" (x n)
+  case fixnum?(n) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) ule(n, ld(x, HOST-OBJECT-COUNT)) => ld(x, HOST-OBJECT-STORAGE)
+  case => FALSE
+prim "%js-elements" (x guard)
+  case object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(ld(x, HOST-OBJECT-SHAPE), 0) host-array-chain?(x, guard) => ld(x, HOST-OBJECT-STORAGE)
+  case => FALSE
+prim "%js-push" (op fn x v original guard f) slow rt-host
+  case eq(fn, original) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(band(ld(x, HOST-OBJECT-SHAPE), 1073741824), 0) host-array-chain?(x, guard) => host-push(x, v)
+prim "%js-try-push" (x v original guard)
+  case eq(in-bailout?(), 0) object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(band(ld(x, HOST-OBJECT-SHAPE), 1073741824), 0) host-array-chain?(x, guard) eq(host-slot(ld(guard, ARRAY-GUARD-ARRAY), ld(guard, ARRAY-GUARD-PUSH-SLOT)), original) => host-push(x, v)
+  case => FALSE
+prim "%js-push-one" (op x v original guard e f) slow rt-host
+  case object?(x) mutable-kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 4) eq(band(ld(x, HOST-OBJECT-SHAPE), 1073741824), 0) host-array-chain?(x, guard) eq(host-slot(ld(guard, ARRAY-GUARD-ARRAY), ld(guard, ARRAY-GUARD-PUSH-SLOT)), original) => host-push(x, v)
+
+prim "%js-has-own" (op x i c d e f) slow rt-host
+  case object?(i) kind-is(i, KIND-STRING) ne(length(i), 0) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-computed(x, i, c, 1, 0)
+
+# The arity is in the low three bits of the operation before fixnum tagging.
+# ReserveAppend passes the same size hint to the collector for batches
+# of at least 65536 objects. Failure leaves the old generation intact.
+prim "%js-try-old-literal" (trips n shape proto a b c d)
+  case fixnum?(trips) ge(trips, 131072) => host-old-literal(n, shape, proto, a, b, c, d)
+  case => FALSE
+prim "%js-object" (op shape a b c d proto) slow rt-host
+  case eq(band(op, 14), 2) => host-literal(0, shape, proto, a, b, c, d)
+  case eq(band(op, 14), 4) => host-literal(1, shape, proto, a, b, c, d)
+  case eq(band(op, 14), 6) => host-literal(2, shape, proto, a, b, c, d)
+  case eq(band(op, 14), 8) => host-literal(3, shape, proto, a, b, c, d)
+  case eq(band(op, 14), 10) => host-literal(4, shape, proto, a, b, c, d)
+prim "%js-wide-literal" (n shape proto a b c d e f g h i j k l)
+  case => host-wide-literal(n, shape, proto, UNSPECIFIED, a, b, c, d, e, f, g, h, i, j, k, l)
+prim "%js-class-literal" (n shape plan a b c d e f g h i j k l)
+  case => host-wide-literal(n, shape, ld(plan, CLASS-PLAN-PROTOTYPE), ld(plan, CLASS-PLAN-CONSTRUCTOR), a, b, c, d, e, f, g, h, i, j, k, l)
+  case => FALSE
+prim "%js-filled-array" (n proto value guard)
+  case fixnum?(n) ule(n, 131072) fixnum?(value) host-array-protos?(proto, guard) => host-filled-array(proto, n, value)
+  case => FALSE
+prim "%js-new-array" (op n proto c d e f) slow rt-host
+  case fixnum?(n) ule(n, 2048) => host-empty-array(proto, n)
+prim "%js-array-of" (op a b c d e proto) slow rt-host
+  case eq(band(op, 14), 0) => host-array(0, proto, a, b, c, d)
+  case eq(band(op, 14), 2) => host-array(1, proto, a, b, c, d)
+  case eq(band(op, 14), 4) => host-array(2, proto, a, b, c, d)
+  case eq(band(op, 14), 6) => host-array(3, proto, a, b, c, d)
+  case eq(band(op, 14), 8) => host-array(4, proto, a, b, c, d)
+# The compiler keeps the callee on the root stack during the body.
+prim "%js-frame" (callee body)
+  case => body
+# Preserve the native caller for hosts exposing stack inspection.
+prim "%js-trace-frame" (callee body)
+  case => body
+prim "%js-function" (op fn argc info mode proto shape) slow rt-host
+  case fixnum?(shape) object?(fn) kind-is(fn, KIND-CLOSURE) object?(info) kind-is(info, KIND-VECTOR) eq(length(info), 2) => host-function(fn, argc, info, mode, proto, shape)
+
+# A null prototype or the original, intact Object.prototype cannot
+# contribute enumerable properties. The shared array guard also
+# watches writes and prototype changes to Object.prototype.
+prim "%js-for-in-keys" (op x table guard d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) bor(eq(ld(x, HOST-OBJECT-PROTO), NULL), band(eq(ld(guard, ARRAY-GUARD-CHAIN), ld(guard, ARRAY-GUARD-ARRAY)), eq(ld(x, HOST-OBJECT-PROTO), ld(ld(guard, ARRAY-GUARD-ARRAY), HOST-OBJECT-PROTO)))) => host-keys(x, table, 0, 2)
+prim "%js-for-in-tag" (x)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => ld(x, HOST-OBJECT-SHAPE)
+  case => FALSE
+# A false step ends the loop. A deleted property returns the hole
+# sentinel and consumes its ordinal in the original snapshot.
+prim "%js-for-in-next" (op x src i tag e f) slow rt-host
+  case object?(src) kind-is(src, KIND-VECTOR) fixnum?(i) in-bounds?(src, i) object?(x) kind-is(x, KIND-HOST-OBJECT) eq(ld(x, HOST-OBJECT-SHAPE), tag) => ld(add(src, shl(i, 2)), VECTOR-DATA)
+  case object?(src) kind-is(src, KIND-VECTOR) fixnum?(i) ule(shl(length(src), 1), i) => FALSE
+
+prim "%js-keys" (op x table proto d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-keys(x, table, proto, 0)
+# A nonescaping Object.keys list can borrow immutable shape metadata.
+# A false index result requests materialization in the caller before
+# arbitrary JS (such as a prototype getter) can see the array.
+prim "%js-key-vector" (op x table proto d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-keys(x, table, proto, 2)
+prim "%js-get-enumerated" (op x key src i table f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-enumerated(x, key, src, i, table, 1)
+prim "%js-has-enumerated" (op x key src i table f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-enumerated(x, key, src, i, table, 0)
+prim "%js-key-at" (keys i)
+  case fixnum?(i) object?(keys) kind-is(keys, KIND-VECTOR) in-bounds?(keys, i) => ld(add(keys, shl(i, 2)), VECTOR-DATA)
+  case => FALSE
+prim "%js-key-count" (op x table proto d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 0) => host-keys(x, table, proto, 1)
+
+# The compiler passes a literal vector with the eight typeof result
+# strings. The host fallback retains the same guest operand count.
+prim "%js-typeof" (op x names c d e f) slow rt-host
+  case fixnum?(x) => ld(names, VECTOR-DATA)
+  case eq(x, UNSPECIFIED) => ld(add(names, 16), VECTOR-DATA)
+  case bor(eq(x, TRUE), eq(x, FALSE)) => ld(add(names, 24), VECTOR-DATA)
+  case eq(x, NULL) => ld(add(names, 56), VECTOR-DATA)
+  case object?(x) bor(kind-is(x, KIND-STRING), bor(kind-is(x, KIND-HOST-SLICE), bor(kind-is(x, KIND-HOST-EXTERNAL-STRING), kind-is(x, KIND-HOST-ROPE)))) => ld(add(names, 8), VECTOR-DATA)
+  case object?(x) kind-is(x, KIND-FLONUM) => ld(names, VECTOR-DATA)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) bor(eq(host-class(x), 2), eq(host-class(x), 54)) => ld(add(names, 32), VECTOR-DATA)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 24) => ld(add(names, 40), VECTOR-DATA)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 26) => ld(add(names, 48), VECTOR-DATA)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => ld(add(names, 56), VECTOR-DATA)
+# The typeof object category includes null. Bits 1, 12, 13, and 27
+# exclude Function, Symbol, BigInt and CallableProxy. host-class is a
+# tagged fixnum. js.hh checks the mask and the 64-class limit.
+prim "%js-type-object?" (x)
+  case eq(x, NULL) => TRUE
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => bool(eq(band(shr(134230018, shr(host-class(x), 1)), 1), 0))
+  case => FALSE
+prim "%js-nonnull-object?" (x)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) => bool(eq(band(shr(134230018, shr(host-class(x), 1)), 1), 0))
+  case => FALSE
+
+prim "%js-reflexive?" (x)
+  case object?(x) kind-is(x, KIND-FLONUM) => bool(f-eq(x, x))
+  case => TRUE
+
+# Receiver allocation here uses the primary realm. Reject functions
+# from every other realm as well as derived and new.target functions.
+prim "%js-scheme-function?" (x)
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) eq(host-class(x), 2) eq(band(ld(x, HOST-OBJECT-EXTRA), -79), 0) object?(ld(x, HOST-OBJECT-PAYLOAD)) kind-is(ld(x, HOST-OBJECT-PAYLOAD), KIND-CLOSURE) => TRUE
+  case => FALSE
+
+# A successful constructor can teach the next allocation that its
+# receivers need more inline property space. Keep callback descriptors
+# intact and never treat this sizing hint as a field layout guarantee.
+prim "%js-reserve-capacity" (fn n)
+  case object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) eq(ld(fn, HOST-OBJECT-STORAGE), UNSPECIFIED) fixnum?(n) => do(st!(fn, HOST-OBJECT-STORAGE, n), fn)
+  case => fn
+# A failed bump allocation may fall through to a smaller size class.
+# Do not let that transient result shrink an existing allocation hint.
+prim "%js-note-capacity" (obj fn)
+  case object?(obj) kind-is(obj, KIND-HOST-OBJECT) object?(ld(obj, HOST-OBJECT-PROPERTIES)) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) bor(eq(ld(fn, HOST-OBJECT-STORAGE), UNSPECIFIED), band(fixnum?(ld(fn, HOST-OBJECT-STORAGE)), ult(ld(fn, HOST-OBJECT-STORAGE), shl(length(ld(obj, HOST-OBJECT-PROPERTIES)), 1)))) => do(st!(fn, HOST-OBJECT-STORAGE, shl(select(ult(length(ld(obj, HOST-OBJECT-PROPERTIES)), 32), length(ld(obj, HOST-OBJECT-PROPERTIES)), 32), 1)), UNSPECIFIED)
+  case => UNSPECIFIED
+# An eligible base class owns a permanent, read-only prototype. Its
+# worker accepts either the private allocation plan for ordinary new or
+# an already allocated receiver for super and Reflect.construct.
+prim "%js-class-plan" (fn)
+  case object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) object?(ld(fn, HOST-OBJECT-STORAGE)) kind-is(ld(fn, HOST-OBJECT-STORAGE), KIND-CLASS-PLAN) => ld(fn, HOST-OBJECT-STORAGE)
+  case => FALSE
+prim "%js-plan-origin?" (plan id)
+  case object?(plan) kind-is(plan, KIND-CLASS-PLAN) => bool(eq(ld(plan, CLASS-PLAN-ORIGIN), id))
+  case => FALSE
+prim "%js-plan-prototype" (plan)
+  case object?(plan) kind-is(plan, KIND-CLASS-PLAN) => ld(plan, CLASS-PLAN-PROTOTYPE)
+  case => FALSE
+prim "%js-probe-shape" (op proto descriptor c d e f) slow rt-host
+  case object?(proto) kind-is(proto, KIND-HOST-OBJECT) eq(host-class(proto), 0) eq(ld(proto, HOST-OBJECT-SHAPE), ld(add(descriptor, 8), VECTOR-DATA)) object?(ld(proto, HOST-OBJECT-PROTO)) kind-is(ld(proto, HOST-OBJECT-PROTO), KIND-HOST-OBJECT) eq(host-class(ld(proto, HOST-OBJECT-PROTO)), 0) eq(ld(ld(proto, HOST-OBJECT-PROTO), HOST-OBJECT-SHAPE), ld(add(descriptor, 16), VECTOR-DATA)) eq(ld(ld(proto, HOST-OBJECT-PROTO), HOST-OBJECT-PROTO), NULL) => ld(descriptor, VECTOR-DATA)
+prim "%js-initial-shape" (descriptor)
+  case => ld(descriptor, VECTOR-DATA)
+prim "%js-class-receiver" (op plan size c d e f) slow rt-host
+  case object?(plan) kind-is(plan, KIND-HOST-OBJECT) => plan
+  case eq(size, 2) object?(plan) kind-is(plan, KIND-CLASS-PLAN) => host-blank(ld(plan, CLASS-PLAN-PROTOTYPE), ld(plan, CLASS-PLAN-CONSTRUCTOR), 1)
+  case eq(size, 8) object?(plan) kind-is(plan, KIND-CLASS-PLAN) => host-blank(ld(plan, CLASS-PLAN-PROTOTYPE), ld(plan, CLASS-PLAN-CONSTRUCTOR), 4)
+  case eq(size, 16) object?(plan) kind-is(plan, KIND-CLASS-PLAN) => host-blank(ld(plan, CLASS-PLAN-PROTOTYPE), ld(plan, CLASS-PLAN-CONSTRUCTOR), 8)
+  case eq(size, 32) object?(plan) kind-is(plan, KIND-CLASS-PLAN) => host-blank(ld(plan, CLASS-PLAN-PROTOTYPE), ld(plan, CLASS-PLAN-CONSTRUCTOR), 16)
+  case eq(size, 64) object?(plan) kind-is(plan, KIND-CLASS-PLAN) => host-blank(ld(plan, CLASS-PLAN-PROTOTYPE), ld(plan, CLASS-PLAN-CONSTRUCTOR), 32)
+prim "%js-receiver" (op proto default fn d e f) slow rt-host
+  case object?(proto) kind-is(proto, KIND-HOST-OBJECT) ne(host-class(proto), 24) ne(host-class(proto), 26) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(ld(fn, HOST-OBJECT-STORAGE), 2) => host-blank(proto, fn, 1)
+  case object?(proto) kind-is(proto, KIND-HOST-OBJECT) ne(host-class(proto), 24) ne(host-class(proto), 26) object?(fn) kind-is(fn, KIND-HOST-OBJECT) fixnum?(ld(fn, HOST-OBJECT-STORAGE)) gt(ld(fn, HOST-OBJECT-STORAGE), 8) ule(ld(fn, HOST-OBJECT-STORAGE), 16) => host-blank(proto, fn, 8)
+  case object?(proto) kind-is(proto, KIND-HOST-OBJECT) ne(host-class(proto), 24) ne(host-class(proto), 26) object?(fn) kind-is(fn, KIND-HOST-OBJECT) fixnum?(ld(fn, HOST-OBJECT-STORAGE)) ule(sub(ld(fn, HOST-OBJECT-STORAGE), 18), 14) => host-blank(proto, fn, 16)
+  case object?(proto) kind-is(proto, KIND-HOST-OBJECT) ne(host-class(proto), 24) ne(host-class(proto), 26) object?(fn) kind-is(fn, KIND-HOST-OBJECT) fixnum?(ld(fn, HOST-OBJECT-STORAGE)) ule(sub(ld(fn, HOST-OBJECT-STORAGE), 34), 30) => host-blank(proto, fn, 32)
+  case object?(proto) kind-is(proto, KIND-HOST-OBJECT) ne(host-class(proto), 24) ne(host-class(proto), 26) => host-blank(proto, fn, 4)
+  case => host-blank(default, fn, 4)
+
+prim "%js-default-instance?" (fn guard)
+  case eq(ld(guard, VECTOR-DATA), TRUE) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(host-class(fn), 2) ne(ld(fn, HOST-OBJECT-EXTRA), 6) => TRUE
+  case => FALSE
+
+# The default-instance guard excludes @@hasInstance and bound functions.
+# A class plan has a permanent prototype. A normal constructor may write
+# its prototype without changing shape, so reload its cached data slot.
+prim "%js-inherits" (op x fn site d e f) slow rt-host
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) object?(fn) kind-is(fn, KIND-HOST-OBJECT) object?(ld(fn, HOST-OBJECT-STORAGE)) kind-is(ld(fn, HOST-OBJECT-STORAGE), KIND-CLASS-PLAN) => host-inherits(x, ld(ld(fn, HOST-OBJECT-STORAGE), CLASS-PLAN-PROTOTYPE))
+  case object?(x) kind-is(x, KIND-HOST-OBJECT) object?(fn) kind-is(fn, KIND-HOST-OBJECT) eq(ld(fn, HOST-OBJECT-SHAPE), ld(site, HOST-CACHE-SHAPE)) => host-checked-inherits(x, host-slot(fn, ld(site, HOST-CACHE-INDEX)))
+
+prim "%js-create" (op fn receiver proto original e f) slow rt-host
+  case eq(fn, original) eq(proto, NULL) => host-literal(0, 0, proto, 0, 0, 0, 0)
+  case eq(fn, original) object?(proto) kind-is(proto, KIND-HOST-OBJECT) ne(host-class(proto), 24) ne(host-class(proto), 26) => host-literal(0, 0, proto, 0, 0, 0, 0)
+
+# Arithmetic on proven fixnums. The caller must establish that the result
+# also fits, for every iteration, before taking the unchecked branch.
+prim "%fx-add/u" (a b)
+  case => add(a, b)
+prim "%fx-sub/u" (a b)
+  case => sub(a, b)
+prim "%fx-mul/u" (a b)
+  case => mul(sar(a, 1), b)
+prim "%fx-lt/u" (a b)
+  case => bool(lt(a, b))
+prim "%fx-le/u" (a b)
+  case => bool(le(a, b))
+
+# ECMAScript word operators after proving the representation. The
+# tagged low bit is never shifted into the returned integer.
+prim "%js-int32-f64/u" (x)
+  case => f-js-int32(x)
+prim "%js-band/u" (x y)
+  case => sar(shl(band(x, y), 31), 31)
+prim "%js-bor/u" (x y)
+  case => sar(shl(bor(x, y), 31), 31)
+prim "%js-bxor/u" (x y)
+  case => sar(shl(bxor(x, y), 31), 31)
+prim "%js-shl/u" (x y)
+  case => sar(shl(shl(x, band(shr(y, 1), 31)), 31), 31)
+prim "%js-shr/u" (x y)
+  case => band(sar(sar(shl(x, 31), 31), band(shr(y, 1), 31)), -2)
+prim "%js-lshr/u" (x y)
+  case => band(shr(band(x, 8589934590), band(shr(y, 1), 31)), -2)
+prim "%js-imul/u" (x y)
+  case => sar(shl(mul(sar(x, 1), y), 31), 31)
+
+# When a consumer only needs low bits, use plain logical instructions on
+# tagged fixnums. mask is a fixnum and n is in [0,31], so the bit shifted
+# into the tag is always cleared. A word held at byte-offset scale is
+# signed at bit 33 instead of 32. Decode it only at a full-value use.
+prim "%fx-band/u" (x y)
+  case => band(x, y)
+prim "%fx-bor/u" (x y)
+  case => bor(x, y)
+prim "%fx-bxor/u" (x y)
+  case => bxor(x, y)
+prim "%fx-shr-mask/u" (x n mask)
+  case => band(shr(x, sar(n, 1)), mask)
+prim "%js-signed-offset/u" (x)
+  case => band(sar(shl(x, 30), 31), -2)

@@ -2,6 +2,10 @@
 ;;; written straight in CIR (the end of the stack, the raise handler until the
 ;;; library sets one), every primitive made a procedure, and the prelude run.
 (module scheme.boot)
+(import "scheme.image" :as im)
+(import "scheme.prim-code" :as pc)
+(import "scheme.syntax-rules" :as sr)
+(import "coil.string" :as str)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.hashmap" :use [HashMap])
@@ -19,6 +23,7 @@
 (import "scheme.prims" :as prims)
 (import "scheme.runtime" :as rt)
 (import "scheme.prelude" :as prelude)
+(import "scheme.base-reach" :as reach)
 (import "scheme.code" :as code)
 (import "scheme.escape" :as esc)
 (import "scheme.errors" :as err)
@@ -33,7 +38,8 @@
    (w (ptr a/World))
    (x (ptr ex/Expander))
    (compiler (ptr comp/Compiler))
-   (unused u64)])
+   (vector-apply u64)
+   (metadata u64)])
 
 (defn closure! [(ctx (ptr h/Ctx)) (code u64)] (-> u64)
   (let [c (h/immortal-object! ctx o/KIND-CLOSURE 0 0)]
@@ -54,11 +60,14 @@
     ; Continuations copy the native stack from where they are captured up to here.
     (primitive/volatile-store! (primitive/cast (ptr u64) (mut marker)) 1)
     (when (= saved-native 0) (set! (.native-base ctx) (primitive/cast u64 (primitive/cast (ptr u64) (mut marker)))))
-    (let [code (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))
+    (let [code (primitive/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64 u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (o/closure-code closure)))
           v (call-ptr code (primitive/cast u64 ctx) (primitive/cast u64 base) closure 0 0 0 0 0)]
       (set! (.top ctx) base)
       (set! (.native-base ctx) saved-native)
       v)))
+
+(defn initialize! [(vm (ptr Vm)) (cl u64)] (-> u64)
+  (if (im/active?) (do (im/action! 0 cl) o/UNSPECIFIED) (call-closure vm cl)))
 
 ;;; Compiles and runs a top-level form in the environment `globals`; a
 ;;; syntax error is reported and the form skipped.
@@ -71,17 +80,40 @@
           v)
         (do (esc/pop!)
             (h/release! (.ctx vm) mark)
+            (when (im/active?) (esc/fail! (esc/message)))
             (fmt (io/stderr) "{}\n  in: {}\n" (esc/message) (clip (wr/text-of datum wr/MODE-WRITE)))
             o/UNSPECIFIED))))
 
-(defn run-top-unguarded! [(vm (ptr Vm)) (datum u64) (globals i64)] (-> u64)
+;;; The image executes top-level actions in order. An unconditional
+;;; definition dominates the code compiled for all subsequent actions.
+;;; Record it only after compiling its body, including nested lambdas,
+;;; since the initializer itself can read the still unbound variable.
+(defn initialize-top! [(vm (ptr Vm)) (code u64) (body i64)] (-> u64)
+  (let [v (initialize! vm (closure! (.ctx vm) code)) n (a/node (.w vm) body)]
+    (when (and (im/active?) (= (.kind n) a/N-DEFINE))
+      (set! (mut (.initialized-cells (.compiler vm))) (.value n) true))
+    v))
+
+(defn expand-top! [(vm (ptr Vm)) (datum u64) (globals i64)] (-> i64)
   (let [w (.w vm)
         top (a/lam! w -1 (d/intern! (.ctx vm) "top"))
         clause (a/clause! w top [] -1 -1)
         body (ex/expand-top (.x vm) datum globals top)]
     (a/set-body! w clause body)
-    (let [code (comp/compile-top! (.compiler vm) top body)]
-      (call-closure vm (closure! (.ctx vm) code)))))
+    top))
+
+(defn run-top-unguarded! [(vm (ptr Vm)) (datum u64) (globals i64)] (-> u64)
+  (let [top (expand-top! vm datum globals)
+        body (.body (a/clause (.w vm) (get (.clauses (a/lam (.w vm) top)) 0)))]
+    (compile-action! vm top body)))
+
+(defn compile-action! [(vm (ptr Vm)) (top i64) (body i64)] (-> u64)
+  ;; The runner ignores top-level results. Expansion has already
+  ;; performed all syntax checks and installed constant bindings.
+  (if (and (im/active?) (= (.kind (a/node (.w vm) body)) a/N-CONST))
+      o/UNSPECIFIED
+      (do (when (im/active?) (set! (.startup (a/lam (.w vm) top)) true))
+          (initialize-top! vm (comp/compile-top! (.compiler vm) top body) body))))
 
 (defn pure-define-form? [(w (ptr a/World)) (globals i64) (d u64) (def-sym u64) (lam-sym u64) (clam-sym u64)] (-> bool)
   (and (o/pair? d) (= (o/car d) def-sym) (o/pair? (o/cdr d))
@@ -95,7 +127,8 @@
                   (let [rhs (o/car rest)]
                     (and (o/pair? rhs) (or (= (o/car rhs) lam-sym) (= (o/car rhs) clam-sym)))))))))
 
-(defn scan-mutated-datum! [(c (ptr comp/Compiler)) (d u64) (set-sym u64) (quote-sym u64)] (-> void)
+(defn scan-mutated-datum! [(c (ptr comp/Compiler)) (d u64) (set-sym u64) (quote-sym u64)
+                           (visited (mut (HashMap u64 bool)))] (-> void)
   (cond
     (o/pair? d)
       (let [head (o/car d) tail (o/cdr d)]
@@ -104,12 +137,16 @@
             (set! (mut (.mutated-syms c)) (o/car tail) true))
           (let [(mut p) d]
             (while (o/pair? p)
-              (scan-mutated-datum! c (o/car p) set-sym quote-sym)
+              (when (contains? visited p) (break))
+              (set! (mut visited) p true)
+              (scan-mutated-datum! c (o/car p) set-sym quote-sym (mut visited))
               (set! p (o/cdr p)))
-            (when (!= p o/NULL) (scan-mutated-datum! c p set-sym quote-sym)))))
-    (o/vector? d)
-      (for j (range 0 (o/vector-length d))
-        (scan-mutated-datum! c (o/vector-ref d j) set-sym quote-sym))
+            (when (and (not (o/pair? p)) (!= p o/NULL))
+              (scan-mutated-datum! c p set-sym quote-sym (mut visited))))))
+    (and (o/vector? d) (not (contains? visited d)))
+      (do (set! (mut visited) d true)
+          (for j (range 0 (o/vector-length d))
+            (scan-mutated-datum! c (o/vector-ref d j) set-sym quote-sym (mut visited))))
     :else (do)))
 
 ;;; Pre-scan top-level forms so globals that are mutated via `set!` or defined
@@ -121,6 +158,7 @@
         def-sym (d/intern! ctx "define")
         set-sym (d/intern! ctx "set!")
         quote-sym (d/intern! ctx "quote")
+        (mut visited) (HashMap::new [u64 bool] (malloc-allocator))
         (mut seen) (HashMap::new [u64 bool] (malloc-allocator))]
     (for d forms
       (when (and (o/pair? d) (= (o/car d) def-sym) (o/pair? (o/cdr d)))
@@ -130,7 +168,8 @@
             (if (contains? seen sym)
                 (set! (mut (.mutated-syms c)) sym true)
                 (set! (mut seen) sym true)))))
-      (scan-mutated-datum! c d set-sym quote-sym))
+      (scan-mutated-datum! c d set-sym quote-sym (mut visited)))
+    (free! (mut visited))
     (free! (mut seen))))
 
 ;;; Runs a list of top-level forms. At -O1/-O2, contiguous pure procedure
@@ -141,7 +180,9 @@
   (let [c (.compiler vm)
         w (.w vm)
         ctx (.ctx vm)]
-    (when (> (.level c) 0) (mark-mutated-globals! vm forms))
+    ; Compact code checks the value directly, so does not need the
+    ; conservative mutation pre-scan for validity-word guards.
+    (when (and (> (.level c) 0) (not (get im/COMPACT))) (mark-mutated-globals! vm forms))
     (if (= (.level c) 0)
         (for d forms (run-top! vm d globals))
         (let [def-sym (d/intern! ctx "define")
@@ -190,14 +231,14 @@
                                       (set! stop true)))))
                           (do (esc/pop!)
                               (h/release! ctx mark)
+                              (when (im/active?) (esc/fail! (esc/message)))
                               (fmt (io/stderr) "{}\n  in: {}\n" (esc/message) (clip (wr/text-of datum wr/MODE-WRITE)))
                               (set! i (+ i 1))
                               (set! stop true)))))
                   (when (> (len lams) 0)
                     (comp/compile-define-batch! c (slice cells) (slice lam-nodes) (slice lams) (slice tops) (slice ends)))
                   (when (>= deferred-top 0)
-                    (let [code (comp/compile-top! c deferred-top deferred-body)]
-                      (call-closure vm (closure! ctx code))))
+                    (compile-action! vm deferred-top deferred-body))
                   (free! (mut cells))
                   (free! (mut lam-nodes))
                   (free! (mut lams))
@@ -205,35 +246,36 @@
                   (free! (mut ends)))))))))
 
 ;;; A library's body form, run as the expander defines the library.
-(defn run-form :cc (cc/C) [(env (ptr i8)) (datum u64) (globals i64)] (-> u64)
+(defn run-form :cc (cc/NativeCc::C) [(env (ptr i8)) (datum u64) (globals i64)] (-> u64)
   (run-top! (primitive/cast (ptr Vm) env) datum globals))
 
 ;;; Each primitive as a procedure, in its cell: (lambda (a …) (prim a …)).
-(defn primitive-procedures! [(vm (ptr Vm))] (-> void)
+(defn primitive-procedures! [(vm (ptr Vm)) (all bool)] (-> void)
   (let [w (.w vm)
         x (.x vm)]
     (for p (range 0 prims/COUNT)
-      (let [n (prims/arity p)
-            l (a/lam! w -1 (d/intern! (.ctx vm) (prims/name p)))
-            (mut params) (ArrayList::new [i64] (malloc-allocator))
-            (mut refs) (ArrayList::new [i64] (malloc-allocator))]
-        (for i (range 0 n)
-          (let [v (a/var! w (d/intern! (.ctx vm) "arg") l)]
-            (push! (mut params) v)
-            (push! (mut refs) (a/add-node! w (a/simple a/N-LOCAL v 0 0 0)))))
-        (let [body (a/with-kids! w a/N-PRIM p 0 (slice refs))
-              clause (a/clause! w l (slice params) -1 body)
-              code (comp/compile-top! (.compiler vm) l body)
-              cl (let [ic (get (.immortal-closure (.compiler vm)) l)]
-                   (if (!= ic 0) ic (closure! (.ctx vm) code)))]
-          (match (a/lookup-global w (.base x) (d/intern! (.ctx vm) (prims/name p)))
-            (Some [b] (o/set-cell-value! (.value b) cl))
-            (None [] (panic "scheme: the primitive {} has no binding" (prims/name p)))))))))
+      (when (or all (contains? (.primitive-values x) p))
+        (let [n (prims/arity p)
+              l (a/lam! w -1 (d/intern! (.ctx vm) (prims/name p)))
+              (mut params) (ArrayList::new [i64] (malloc-allocator))
+              (mut refs) (ArrayList::new [i64] (malloc-allocator))]
+          (for i (range 0 n)
+            (let [v (a/var! w (d/intern! (.ctx vm) "arg") l)]
+              (push! (mut params) v)
+              (push! (mut refs) (a/add-node! w (a/simple a/N-LOCAL v 0 0 0)))))
+          (let [body (a/with-kids! w a/N-PRIM p 0 (slice refs))
+                clause (a/clause! w l (slice params) -1 body)
+                code (comp/compile-top! (.compiler vm) l body)
+                cl (let [ic (get (.immortal-closure (.compiler vm)) l)]
+                     (if (!= ic 0) ic (closure! (.ctx vm) code)))]
+            (match (a/lookup-global w (.base x) (d/intern! (.ctx vm) (prims/name p)))
+              (Some [b] (o/set-cell-value! (.value b) cl))
+              (None [] (panic "scheme: the primitive {} has no binding" (prims/name p))))))))))
 
 ;;; ---- eval ----
 
-(def VM (var-static u64 0))
-(defn the-vm [] (-> (ptr Vm)) (primitive/cast (ptr Vm) (get VM)))
+(defn tls-vm [] (-> (ptr u64)) (primitive/alloc-thread-local u64 0))
+(defn the-vm [] (-> (ptr Vm)) (primitive/cast (ptr Vm) (load (tls-vm))))
 
 (defn environment-object! [(ctx (ptr h/Ctx)) (globals i64)] (-> u64)
   (let [e (h/immortal-object! ctx o/KIND-ENVIRONMENT 0 0)]
@@ -242,7 +284,7 @@
 
 ;;; `datum` compiled in environment `env` as a procedure of no arguments; a
 ;;; syntax error raised as an error.
-(defn compile-datum :cc (cc/C) [(ctx (ptr h/Ctx)) (datum u64) (env u64)] (-> u64)
+(defn compile-datum :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (datum u64) (env u64)] (-> u64)
   (let [vm (the-vm)
         frozen (d/freeze! ctx datum)
         buffer (esc/push!)
@@ -261,7 +303,7 @@
             (err/raise! ctx (err/message ctx (esc/message)))))))
 
 ;;; An environment importing `specs`, a list of import sets.
-(defn make-environment :cc (cc/C) [(ctx (ptr h/Ctx)) (specs u64)] (-> u64)
+(defn make-environment :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (specs u64)] (-> u64)
   (let [vm (the-vm)
         frozen (d/freeze! ctx specs)
         buffer (esc/push!)]
@@ -285,30 +327,70 @@
                        (environment-object! (.ctx vm) g))
     g))
 
-(defn boot [(level i64)] (-> (ptr Vm))
+;;; Shared components need identical bootstrap symbols, even for a
+;;; procedure supplied by a different component. A standalone closed
+;;; image knows the full set after its base-library walk.
+(defn install-uncaught! [(vm (ptr Vm))] (-> void)
+  (let [c (.compiler vm)]
+    (o/set-cell-value! (.raise-cell c) (closure! (.ctx vm) (comp/stub! c comp/STUB-UNCAUGHT)))))
+
+;;; Finalize the cold error path after compiling the last procedure.
+;;; Open images can compile additional error paths at runtime.
+(defn finish-entries! [(vm (ptr Vm)) (open bool)] (-> void)
+  (when (im/standalone?)
+    (let [c (.compiler vm) image (im/current)]
+      (when (or open (.needs-trampoline image))
+        (store! (.rt-table (.ctx vm)) (comp/emit-error-trampoline! c)))
+      (when (and (contains? (.ids image) (.raise-cell c)) (= (o/cell-value (.raise-cell c)) o/UNDEFINED))
+        (install-uncaught! vm)))) 0)
+
+;;; A wide call may appear only after hygiene and macro expansion.
+;;; Resolve its procedure when the expander actually reads the constant,
+;;; keeping one identity even for first-class references from macros.
+(defn vector-apply! :cc (cc/NativeCc::C) [(env (ptr i8))] (-> u64)
+  (let [vm (primitive/cast (ptr Vm) env)]
+    (when (= (.vector-apply vm) 0)
+      (set! (.vector-apply vm) (closure! (.ctx vm) (comp/stub! (.compiler vm) comp/STUB-APPLY-VECTOR))))
+    (.vector-apply vm)))
+
+(defn install-entries! [(vm (ptr Vm)) (control bool) (apply bool) (vector bool) (closed bool)] (-> void)
+  (let [ctx (.ctx vm) x (.x vm) w (.w vm) c (.compiler vm)]
+    (code/begin-batch! (.arena c))
+    (when control
+      (set! (.winders-cell c) (ex/global-cell! x (d/intern! ctx "%winders") 0))
+      (set! (.tail-return c) (comp/stub! c comp/STUB-TAIL-TOKEN))
+      (set! (.tail-forward c) (comp/stub! c comp/STUB-TAIL-FORWARD)))
+    (unless closed (install-uncaught! vm))
+    (when apply
+      (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "apply") 0) (closure! ctx (comp/stub! c comp/STUB-APPLY))))
+    (a/bind-global! w (.base x) (d/intern! ctx "%apply-vector")
+      (if closed
+          (a/Binding :kind a/B-DEFERRED :a (.base x) :value (primitive/cast u64 (primitive/cast (ptr i8) (fnptr-of vector-apply!))))
+          (a/Binding :kind a/B-CONSTANT :a (.base x) :value (closure! ctx (comp/stub! c comp/STUB-APPLY-VECTOR)))))
+    (when control
+      (set! (.callcc-code c) (comp/stub! c comp/STUB-CALLCC))
+      (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "%call/cc") 0) (closure! ctx (.callcc-code c))))
+    (when vector
+      (set! (.vector-code c) (comp/stub! c comp/STUB-VECTOR))
+      (let [vcl (closure! ctx (.vector-code c))]
+        (set! (.vector-closure c) vcl)
+        (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "vector") 0) vcl)))
+    (if control
+        (rt/set-continuation-entries! (comp/stub! c comp/STUB-REINSTATE)
+          (.winders-cell c) (ex/global-cell! x (d/intern! ctx "%wind-to") 0))
+        (rt/set-continuation-entries! 0 0 0))
+    (code/end-batch! (.arena c))))
+
+(defn prepare [(level i64)] (-> (ptr Vm))
   (let [ctx (h/ctx-new 2097152 67108864)
         w (a/world-new ctx)
         x (ex/expander-new w)
         raise-cell (ex/global-cell! x (d/intern! ctx "%raise") 0)
         c (comp/compiler-new w level raise-cell)
-        vm (alloc/box! (malloc-allocator) Vm (Vm :ctx ctx :w w :x x :compiler c :unused 0))]
-    (set VM (primitive/cast u64 vm))
-    (set! (.winders-cell c) (ex/global-cell! x (d/intern! ctx "%winders") 0))
-    (code/begin-batch! (.arena c))
-    (set! (.tail-return c) (comp/stub! c comp/STUB-TAIL-TOKEN))
-    (set! (.tail-forward c) (comp/stub! c comp/STUB-TAIL-FORWARD))
-    (o/set-cell-value! raise-cell (closure! ctx (comp/stub! c comp/STUB-UNCAUGHT)))
-    (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "apply") 0) (closure! ctx (comp/stub! c comp/STUB-APPLY)))
-    (set! (.callcc-code c) (comp/stub! c comp/STUB-CALLCC))
-    (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "%call/cc") 0) (closure! ctx (.callcc-code c)))
-    (set! (.vector-code c) (comp/stub! c comp/STUB-VECTOR))
-    (let [vcl (closure! ctx (.vector-code c))]
-      (set! (.vector-closure c) vcl)
-      (o/set-cell-value! (ex/global-cell! x (d/intern! ctx "vector") 0) vcl))
-    (rt/set-continuation-entries! (comp/stub! c comp/STUB-REINSTATE)
-      (.winders-cell c)
-      (ex/global-cell! x (d/intern! ctx "%wind-to") 0))
-    (code/end-batch! (.arena c))
+        vm (alloc/box! (malloc-allocator) Vm (Vm :ctx ctx :w w :x x :compiler c :vector-apply 0 :metadata 0))]
+    (when (im/active?) (pc/register! ctx))
+    (store! (tls-vm) (primitive/cast u64 vm))
+    (unless (im/standalone?) (install-entries! vm true true true false))
     (set! (.runner x) (primitive/cast (ptr i8) vm))
     (set! (.run x) (fnptr-of run-form))
     (rt/set-features! (let [(mut l) o/NULL]
@@ -316,11 +398,95 @@
                         l))
     (push! (mut (.bundled-names x)) "(chibi test)")
     (push! (mut (.bundled-sources x)) chibi-test/SOURCE)
-    (primitive-procedures! vm)
-    (let [pforms (rd/read-all ctx prelude/SOURCE "prelude.scm")]
-      (run-program! vm (slice pforms) (.base x)))
+    vm))
+
+(defn load-base! [(vm (ptr Vm)) (pforms (ArrayList u64)) (plan (mut reach/Plan))] (-> bool)
+  (let [ctx (.ctx vm) x (.x vm) w (.w vm) c (.compiler vm)]
+    ;; An open image can look up any procedure by name during execution.
+    ;; For a closed image the AOT writer installs just the first-class
+    ;; procedures recorded during expansion, before serializing cells.
+    (when (.all plan) (primitive-procedures! vm true))
+    (if (.all plan)
+        (run-program! vm (slice pforms) (.base x))
+        (let [(mut live) (ArrayList::new [u64] (malloc-allocator))]
+          (for form pforms (when (reach/keep? (mut plan) form) (push! (mut live) form)))
+          (run-program! vm (slice live) (.base x))))
     (match (a/lookup-global w (.base x) (d/intern! ctx "string-append"))
       (Some [b] (store! (.sa-slot c) (o/cell-value (.value b))))
       (None [] (do)))
+    (.all plan)))
+
+(defn install-base! [(vm (ptr Vm)) (forms (slice u64)) (open bool) (plan (mut reach/Plan))] (-> bool)
+  (let [pforms (rd/read-all (.ctx vm) prelude/SOURCE "prelude.scm")]
+    (set! (.all plan) open)
+    (unless open (reach/select! (mut plan) (.ctx vm) forms (slice pforms)))
+    (when (im/standalone?)
+      (install-entries! vm
+        (or (.all plan) (reach/marked? (mut plan) (.ctx vm) "%call/cc"))
+        (or (.all plan) (reach/marked? (mut plan) (.ctx vm) "apply"))
+        (or (.all plan) (reach/marked? (mut plan) (.ctx vm) "vector")) (not (.all plan)))
+      (when (and (not (.all plan)) (reach/marked? (mut plan) (.ctx vm) "%raise"))
+        (install-uncaught! vm)))
+    (load-base! vm pforms (mut plan))))
+
+;;; A static bundle has a single prelude. Its components can be compiled
+;;; independently if they all use the union of their requirements, in a
+;;; canonical order. Positions are prelude forms, primitive numbers and,
+;;; for a declared shared host table, the operations needed by this part.
+(defn host-width [(vm (ptr Vm))] (-> i64)
+  (let [host (.host (.x vm))] (if (.bundle host) (len (.used host)) 0)))
+
+(defn bundle-uses! [(vm (ptr Vm)) (forms (slice u64))] (-> void)
+  (let [ctx (.ctx vm) x (.x vm) (mut plan) (zeroed reach/Plan)
+        pforms (rd/read-all ctx prelude/SOURCE "prelude.scm")
+        (mut b) (str/StringBuilder::new (malloc-allocator))]
+    (reach/select! (mut plan) ctx forms (slice pforms))
+    (if (.all plan)
+        (println "open")
+        (do
+          ;; Expand only, without native code generation. The expander
+          ;; sees first-class references after hygiene and shadowing.
+          (for form pforms
+            (let [live (reach/keep? (mut plan) form)]
+              (push! (mut b) (if live #\1 #\0))
+              (when live (expand-top! vm form (.base x)))))
+          (let [g (program-env vm)]
+            (for form (reach/program (mut plan) ctx forms) (expand-top! vm form g)))
+          (for p (range 0 prims/COUNT)
+            (push! (mut b) (if (contains? (.primitive-values x) p) #\1 #\0)))
+          (when (.bundle (.host x)) (push! (mut b) #\.))
+          (for i (range 0 (host-width vm))
+            (push! (mut b) (if (or (.all (.host x)) (get (.used (.host x)) i)) #\1 #\0)))
+          (println "{}" (as-str b))))) 0)
+
+(defn bundle-base! [(vm (ptr Vm)) (forms (slice u64)) (plan (mut reach/Plan))
+                    (mask String)] (-> void)
+  (let [ctx (.ctx vm) x (.x vm) pforms (rd/read-all ctx prelude/SOURCE "prelude.scm")]
+    (reach/select! (mut plan) ctx forms (slice pforms))
+    (when (.all plan) (esc/fail! "component needs an open prelude"))
+    (unless (= (+ (len pforms) prims/COUNT) (len mask)) (esc/fail! "wrong bundle prelude size"))
+    (for i (range 0 (len mask))
+      (let [bit (get mask i)]
+        (unless (or (= bit 48) (= bit 49)) (esc/fail! "invalid bundle prelude bit"))
+        (if (< i (len pforms))
+            (let [form (get pforms i)]
+              (if (= bit 49) (set! (mut (.seen plan)) form true)
+                  (when (reach/keep? (mut plan) form)
+                    (esc/fail! "bundle prelude is missing a dependency"))))
+            (when (= bit 49) (set! (mut (.primitive-values x)) (- i (len pforms)) true)))))
+    (primitive-procedures! vm false)
+    (load-base! vm pforms (mut plan))) 0)
+
+;;; Validate the contract on the final expansion too. A primitive value
+;;; omitted from the plan must never leave an uninitialized procedure cell.
+(defn check-primitive-values! [(vm (ptr Vm)) (mask String)] (-> void)
+  (let [first (- (len mask) prims/COUNT)]
+    (for p (.primitive-values (.x vm))
+      (when (!= (get mask (+ first p)) 49)
+        (esc/fail! "bundle prelude is missing a dependency on a primitive procedure")))) 0)
+
+(defn boot [(level i64)] (-> (ptr Vm))
+  (let [vm (prepare level) (mut plan) (zeroed reach/Plan)]
+    (install-base! vm [] true (mut plan))
     vm))
 

@@ -16,8 +16,8 @@
 
 (import "coil.os" :as os)
 (import "coil.libc" :as libc)
-(extern read :cc (cc/C) [i32 (ptr u8) u64] (-> i64))
-(extern write :cc (cc/C) [i32 (ptr u8) u64] (-> i64))
+(extern read :cc (cc/NativeCc::C) [i32 (ptr u8) u64] (-> i64))
+(extern write :cc (cc/NativeCc::C) [i32 (ptr u8) u64] (-> i64))
 
 (const PORT-INPUT 1)
 (const PORT-OUTPUT 2)

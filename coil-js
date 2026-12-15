@@ -1,0 +1,58 @@
+#!/bin/sh
+# The frontend is a native Coil program. Its only output is Scheme.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+usage() {
+    echo 'usage: coil-js [--emit-scheme|--ast] [--component base|host-base|part|last [--script-sources scripts.json]] [--origins map.json] [--script|--module] [--prelude script.js] [--source-name path] [--no-opt] [--preserve-frames] [--compact] input.js -o output' >&2
+    exit 2
+}
+mode=exe
+goal=
+opt=
+frames=
+compact=
+prelude=
+name=
+component=
+origins=
+scripts=
+while [ "$#" -gt 3 ]; do
+    case "$1" in
+        --emit-scheme) mode=scheme ;;
+        --ast) mode=ast ;;
+        --script|--module) goal=$1 ;;
+        --no-opt) opt=$1 ;;
+        --preserve-frames) frames=$1 ;;
+        --compact) compact=$1 ;;
+        --prelude) shift; prelude=$1 ;;
+        --source-name) shift; name=$1 ;;
+        --component) shift; component=$1 ;;
+        --origins) shift; origins=$1 ;;
+        --script-sources) shift; scripts=$1; [ -n "$scripts" ] || usage ;;
+        *) usage ;;
+    esac
+    shift
+done
+[ "$#" -eq 3 ] && [ "$2" = -o ] && [ -f "$1" ] && [ ! "$1" -ef "$3" ] || usage
+[ -z "$component" ] || [ "$mode" = scheme ] || usage
+[ -z "$scripts" ] || [ -n "$component" ] || usage
+[ -z "$compact" ] || [ "$mode" != ast ] || usage
+build=${SCHEME_AOT_BUILD:-"$root/build"}
+if [ -z "${SCHEME_AOT_BUILD:-}" ]; then
+    make -s -C "$root" build/coil-js
+fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/coil-js.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+if [ "$mode" = ast ]; then
+    "$build/coil-js" --ast $goal "$1" >"$tmp/tree"
+    cp "$tmp/tree" "$3"
+else
+    "$build/coil-js" $goal $opt $frames $compact ${prelude:+--prelude "$prelude"} ${name:+--source-name "$name"} \
+        ${component:+--component "$component"} ${origins:+--origins "$origins"} \
+        ${scripts:+--script-sources "$scripts"} "$1" >"$tmp/program.scm"
+    if [ "$mode" = scheme ]; then
+        cp "$tmp/program.scm" "$3"
+    else
+        "$root/scheme-aot" --with-coil-js $compact "$tmp/program.scm" -o "$3"
+    fi
+fi

@@ -1,0 +1,21 @@
+"use strict";
+// Stable object identity leaves the property set and conversion hooks mutable.
+var desc = Object.getOwnPropertyDescriptor({p: 1}, "p");
+var before = "value" in desc;
+delete desc.value;
+var after = "value" in desc;
+console.log(before, after);
+var calls = [];
+var operand = {valueOf() { calls.push(this.n); return this.n; }, n: 4};
+var sum = operand + 1;
+var minus = -operand;
+var flag = 1 == operand;
+operand.n = 1;
+var other = operand + 1;
+console.log(sum, sum, minus, flag, other, calls.join(","));
+var instance = {};
+var ctor = { [Symbol.hasInstance](x) { calls.push(x === instance); return x.ok; } };
+var initial = instance instanceof ctor;
+instance.ok = true;
+var finalState = instance instanceof ctor;
+console.log(initial, finalState, calls.join(","));

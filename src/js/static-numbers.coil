@@ -1,0 +1,133 @@
+;;; Constant Number expressions in a closed JS program. Only operate on
+;;; values already proved to be numbers. No ToPrimitive hook, prototype
+;;; lookup or user call can occur on this path.
+(module js.static-numbers)
+(import "coil.math" :as math)
+(import "hl.rt" :as hl)
+(import "js.numeric" :as q :use [Value])
+(import "js.text" :use [fmt buffer])
+(import "js.machine" :as mach)
+
+(defn known? [(v Value)] (-> bool)
+  (or (q/known? v) (and (q/fp? v) (.fixed-real v))))
+(defn value [(v Value)] (-> f64)
+  (if (q/int? v) (cast f64 (.lo v)) (.number v)))
+
+;;; A folded Number remains binary64. A tagged integer represents it
+;;; exactly only in the safe range and only when it is not negative zero.
+(defn result [(x f64)] (-> Value)
+  (if (and (<= -9007199254740991.0 x) (<= x 9007199254740991.0) (= (math/trunc x) x)
+           (not (and (= x 0.0) (hl/float-negative? x))))
+      (q/exact (cast i64 x))
+      (let [code (cond (!= x x) "+nan.0" (= x 0.0) "-0.0"
+                       (= x (/ 1.0 0.0)) "+inf.0" (= x (/ -1.0 0.0)) "-inf.0"
+                       :else (q/decimal (fmt "{:?}" x)))
+            (mut v) (q/real code)]
+        (set! (.fixed-real v) true)
+        (set! (.number v) x)
+        v)))
+
+(defn truth [(v bool)] (-> Value) (q/boolean (if v "#t" "#f")))
+
+;;; ToUint32 truncates before reducing modulo 2^32. Handle the
+;;; non-finite cases first so the signed conversion is always in range.
+(defn bits [(x f64)] (-> i64)
+  (if (!= (- x x) 0.0) 0
+      (& (cast i64 (hl/float-mod (math/trunc x) 4294967296.0)) 4294967295)))
+(defn signed [(x i64)] (-> i64)
+  (let [u (& x 4294967295)] (if (> u 2147483647) (- u 4294967296) u)))
+(defn word [(k String) (a Value) (b Value)] (-> Value)
+  (if (and (known? a) (known? b))
+      (let [x (bits (value a)) y (bits (value b)) count (& y 31)]
+        (q/exact
+          (case k
+            "BitAnd" (signed (& x y)) "BitOr" (signed (| x y))
+            "BitXor" (signed (^ x y)) "Shl" (signed (<< x count))
+            "Shr" (>> (signed x) count) "Ushr" (>> x count)
+            "imul" (signed (* (signed x) (signed y)))
+            (q/miss))))
+      (if (= k "imul")
+          (q/integer (fmt "(%js-imul/u {} {})" (q/to-word a) (q/to-word b)) q/MIN-I32 q/MAX-I32)
+          (q/word k a b))))
+
+(defn binary [(k String) (a Value) (b Value)] (-> Value)
+  (cond
+    (!= (mach/word-op k) "") (word k a b)
+    (or (not (known? a)) (not (known? b))) (q/binary k a b)
+    :else
+      (let [x (value a) y (value b)]
+        (case k
+          "Add" (result (+ x y)) "Sub" (result (- x y))
+          "Mul" (result (* x y)) "Div" (result (/ x y))
+          "Mod" (result (hl/float-mod x y))
+          "Eq" (truth (= x y)) "StrictEq" (truth (= x y))
+          "Ne" (truth (!= x y)) "StrictNe" (truth (!= x y))
+          "Lt" (truth (< x y)) "Gt" (truth (> x y))
+          "Le" (truth (<= x y)) "Ge" (truth (>= x y))
+          (q/miss)))))
+
+(defn unary [(name String) (a Value)] (-> Value)
+  (if (not (known? a)) (q/unary-math name a)
+      (let [x (value a)]
+        (case name
+          "abs" (result (math/abs x))
+          "sqrt" (result (math/sqrt x))
+          "floor" (result (math/floor x))
+          "ceil" (result (math/ceil x))
+          "trunc" (result (math/trunc x))
+          "fround" (result (cast f64 (cast f32 x)))
+          "sign" (cond (< x 0.0) (q/exact -1) (> x 0.0) (q/exact 1) :else a)
+          "round" (let [down (math/floor x)]
+                    (result (if (>= (- x down) 0.5) (math/ceil x) down)))
+          (q/unary-math name a)))))
+
+(defn extreme [(name String) (a Value) (b Value)] (-> Value)
+  (q/require (or (= name "min") (= name "max")))
+  (if (not (and (known? a) (known? b))) (q/extreme name a b)
+      (let [x (value a) y (value b) less (= name "min")]
+        (cond (!= x x) a (!= y y) b
+              (= x y) (if (= less (hl/float-negative? x)) a b)
+              :else (if (= less (< x y)) a b)))))
+
+;;; Number::toString chooses its decimal point and exponent thresholds
+;;; independently from Scheme's flonum writer. Use the same shortest
+;;; round-tripping digits for both, including subnormals.
+(defn text [(v Value)] (-> String)
+  (q/require (known? v))
+  (let [x (value v)]
+    (cond
+      (q/int? v) (q/num (.lo v))
+      (!= x x) "NaN" (= x 0.0) "0"
+      (= x (/ 1.0 0.0)) "Infinity" (= x (/ -1.0 0.0)) "-Infinity"
+      :else
+        (let [decimal (hl/float-digits x) n (.point decimal) digits (.digits decimal)
+              size (len digits) (mut out) (buffer)]
+          (when (< x 0.0) (push-str! (mut out) "-"))
+          (cond
+            (and (<= size n) (<= n 21))
+              (do (push-str! (mut out) digits) (for i (range size n) (push-str! (mut out) "0")))
+            (and (> n 0) (<= n 21))
+              (push-str! (mut out) (fmt "{}.{}" (sub digits 0 n) (sub digits n size)))
+            (and (> n -6) (<= n 0))
+              (do (push-str! (mut out) "0.")
+                  (for i (range n 0) (push-str! (mut out) "0"))
+                  (push-str! (mut out) digits))
+            :else
+              (do (push-str! (mut out) (sub digits 0 1))
+                  (when (> size 1) (push-str! (mut out) (fmt ".{}" (sub digits 1 size))))
+                  (push-str! (mut out) (fmt "e{}{}" (if (> n 0) "+" "") (- n 1)))))
+          (finish! (mut out))))))
+
+;;; Parse the decimal subset of StringNumericLiteral. Radices, whitespace,
+;;; and the rest still enter the runtime's full ToNumber implementation.
+(defn parse [(s String)] (-> (Option Value))
+  (cond
+    (= s "") (Some (q/exact 0))
+    (= s "NaN") (Some (result (/ 0.0 0.0)))
+    :else
+      (let [neg (starts-with? s "-")
+            payload (if (or neg (starts-with? s "+")) (sub s 1 (len s)) s)]
+        (if (= payload "Infinity") (Some (result (/ (if neg -1.0 1.0) 0.0)))
+            (match (hl/float-parse payload)
+              (Some [x] (Some (result (if neg (- -0.0 x) x))))
+              (None [] (None [Value])))))))

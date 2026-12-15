@@ -1,0 +1,271 @@
+;;; Share final copies into the C argument registers with compact host
+;;; entries. Only the AArch64 emitter knows the allocated context register.
+;;; We can move MOVs across BL because none of the moves read or write LR.
+(module scheme.compact-calls)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "native.asm" :as asm)
+(import "native-backend.a64.target" :as arm)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "native-backend.machine-a64" :as machine)
+                     (import "native-backend.machine-x64" :as machine))
+(import "scheme.image" :as im)
+
+;;; Relative branches used in AArch64 text. The linker supplies the
+;;; displacement for an external BL/B; its placeholder is zero.
+(defn mask [(w i64)] (-> i64)
+  (cond (= (& w 0x7c000000) 0x14000000) 0x03ffffff       ; B, BL
+        (or (= (& w 0xff000010) 0x54000000)             ; B.cond
+            (= (& w 0x7e000000) 0x34000000)) 0x7ffff    ; CBZ, CBNZ
+        (= (& w 0x7e000000) 0x36000000) 0x3fff           ; TBZ, TBNZ
+        :else 0))
+
+(defn distance [(w i64) (m i64)] (-> i64)
+  (let [bits (& (>> w (if (= m 0x03ffffff) 0 5)) m)]
+    (if (> bits (>> m 1)) (- bits (+ m 1)) bits)))
+
+;;; Do not edit a function containing literal pools or a switch table.
+;;; ADRP/ADD pairs remain valid via the regular symbol relocations.
+(defn mark! [(words (ptr u32)) (n i64) (pos (ptr i64))] (-> bool)
+  (block :check
+    (for i (range 0 n)
+      (let [w (cast i64 (load (index words i))) m (mask w)]
+        (when (or (= (& w 0x9f000000) 0x10000000) (= (& w 0x3b000000) 0x18000000))
+          (return-from :check false))
+        (when (!= m 0)
+          (let [to (+ i (distance w m))]
+            (when (or (< to 0) (> to n)) (return-from :check false))
+            (unless (= i to) (store! (index pos to) 1))))))
+    true))
+
+;;; pos is first a set of branch destinations. A branch may target the
+;;; start of a folded sequence, never its interior. -1 marks a deletion.
+;;; -2 folds an instruction into its predecessor, including its value marks.
+(defn fold! [(out (ptr machine/Compiled)) (words (ptr u32)) (pos (ptr i64))
+             (r i64) (i i64) (sym u32) (entry i64)] (-> void)
+  (let [w (cast i64 (load (index words (- i 1)))) ctx (& (>> w 16) 31)]
+    (when (and (= (& w 0xffe0ffff) 0xaa0003e0) (>= ctx 19) (<= ctx 28))
+      (let [idx (im/context-entry! sym entry ctx)
+            base (get (.host-entries (im/current)) idx)
+            (mut id) (.move-id base)]
+        (when (and (>= i 2) (= (load (index pos (- i 1))) 0))
+          (let [prev (cast i64 (load (index words (- i 2)))) arg (& prev 31)]
+            (when (and (= (& prev 0xffffffe0) 0xaa0003e0) (>= arg 2) (<= arg 7)
+                       (or (= (.arg base) 0) (= arg (.arg base))))
+              (when (= (.arg base) 0) (im/add-arg! idx arg))
+              (set! id (.arg-id (get (.host-entries (im/current)) idx)))
+              (store! (index pos (- i 2)) -1))))
+        (store! (index pos (- i 1)) -1)
+        (set! (mut (.reloc-symbol out)) r (cast i64 id))))))
+
+;;; Only move exact sequences of stack restores and ADD sp,sp,#N.
+;;; No instruction uses PC or a symbol, and there is no call or safepoint
+;;; before the return or direct tail jump. An indirect jump could have a
+;;; live IP register that a linker branch island would clobber.
+(defn restore? [(w i64)] (-> bool)
+  (and (>= (& w 31) 19)
+       (or (= (& w 0xffc003e0) 0xf94003e0)
+           (and (= (& w 0xffc003e0) 0xa94003e0) (>= (& (>> w 10) 31) 19)))))
+
+;;; The first occurrence stays in place. Keep a copy of the instructions
+;;; for later matches. A hash collision can only prevent sharing.
+(defn tail-label! [(words (ptr u32)) (size i64) (target i64)] (-> i64)
+  (block :done
+    (let [im (im/current) (mut key) (p/cast u64 target)]
+      (for i (range 0 size)
+        (set! key (p/imul (^ key (cast u64 (load (index words i)))) 1099511628211)))
+      (match (get (.tail-index im) key)
+        (Some [idx]
+          (let [e (elem (mut (.tails im)) idx)]
+            (unless (and (= (.size e) size) (= (.target e) target)) (return-from :done -1))
+            (for i (range 0 size)
+              (unless (= (load (index words i)) (get (.words e) i)) (return-from :done -1)))
+            (unless (.shared e)
+              (set! (.id e) (im/symbol! (im/token!)))
+              (set! (.shared e) true))
+            (cast i64 (.id e))))
+        (None []
+          (let [(mut e) (zeroed im/SharedTail)]
+            (set! (.size e) size)
+            (set! (.target e) target)
+            (for i (range 0 size) (set! (.words e) i (load (index words i))))
+            (set! (mut (.tail-index im)) key (len (.tails im)))
+            (push! (mut (.tails im)) e) -1))))))
+
+;;; BL sets LR and a linker veneer can use IP0 and IP1. Only move pure
+;;; argument setup which is independent of those registers, flags and PC.
+;;; Check the preceding relocation separately. An ADD immediate may be
+;;; part of an ADRP/ADD address materialization even with a zero addend.
+(defn arg-reg? [(r i64)] (-> bool)
+  (or (< r 16) (and (>= r 19) (<= r 28))))
+(defn setup? [(w i64)] (-> bool)
+  (and (< (& w 31) 8)
+       (or (and (= (& w 0xffe0ffe0) 0xaa0003e0) (arg-reg? (& (>> w 16) 31)))
+           (and (= (& w 0xff800000) 0x91000000) (arg-reg? (& (>> w 5) 31)))
+           (= (& w 0xff800000) 0xd2800000))))
+
+;;; A shared tail ending in B preserves the original BL's return address
+;;; and GC map. Identical prefixes also share the field address calculation
+;;; for write barriers and moves into allocator argument registers.
+(defn setup! [(out (ptr machine/Compiled)) (words (ptr u32)) (pos (ptr i64))
+              (r i64) (i i64) (sym u32)] (-> void)
+  (let [begin (if (= r 0) 0 (+ 1 (/ (get (.reloc-at out) (- r 1)) 4)))
+        (mut first) i]
+    (while (and (> first begin) (< (- i first) 4) (= (load (index pos first)) 0)
+                (setup? (cast i64 (load (index words (- first 1))))))
+      (set! first (- first 1)))
+    (when (< first i)
+      (let [id (tail-label! (index words first) (- i first) (cast i64 sym))]
+        (when (>= id 0)
+          (for j (range first i) (store! (index pos j) -1))
+          (set! (mut (.reloc-symbol out)) r id))))))
+
+(defstruct Branch [(at i64) (symbol i64)])
+;;; Returning functions acquire new relocations at the shared branches.
+;;; Merge in reverse address order to keep the existing arrays in place.
+(defn merge! [(out (ptr machine/Compiled)) (extra (ArrayList Branch))] (-> void)
+  (let [(mut i) (len (.reloc-at out)) (mut j) (len extra)]
+    (extend-zeroed! (mut (.reloc-at out)) j)
+    (extend-zeroed! (mut (.reloc-kind out)) j)
+    (extend-zeroed! (mut (.reloc-symbol out)) j)
+    (while (> j 0)
+      (let [to (- (+ i j) 1) branch (get extra (- j 1))]
+        (if (and (> i 0) (> (get (.reloc-at out) (- i 1)) (.at branch)))
+            (do (set! i (- i 1))
+                (set! (mut (.reloc-at out)) to (get (.reloc-at out) i))
+                (set! (mut (.reloc-kind out)) to (get (.reloc-kind out) i))
+                (set! (mut (.reloc-symbol out)) to (get (.reloc-symbol out) i)))
+            (do (set! j (- j 1))
+                (set! (mut (.reloc-at out)) to (.at branch))
+                (set! (mut (.reloc-kind out)) to asm/R-BRANCH26)
+                (set! (mut (.reloc-symbol out)) to (.symbol branch))))))) 0)
+
+(defn exits! [(out (ptr machine/Compiled)) (words (ptr u32)) (n i64) (pos (ptr i64)) (self u32)] (-> void)
+  (let [(mut extra) (ArrayList::new [Branch] (malloc-allocator))
+        nr (len (.reloc-at out)) (mut r) 0 (mut begin) 0]
+    (for i (range 3 n)
+      (let [op (load (index words i)) ret (= op 0xd65f03c0)]
+        (when (and (or ret (= op 0x14000000)) (= (load (index pos i)) 0)
+                   (= (& (load (index words (- i 1))) 0xffc003ff) 0x910003ff)
+                   (= (load (index pos (- i 1))) 0))
+          (while (and (< r nr) (< (get (.reloc-at out) r) (* i 4)))
+            (set! begin (+ 1 (/ (get (.reloc-at out) r) 4)))
+            (set! r (+ r 1)))
+          (let [rel (and (< r nr) (= (get (.reloc-at out) r) (* i 4)))]
+            (when (and (< begin (- i 1))
+                       (if ret (not rel)
+                           (and rel (= (get (.reloc-kind out) r) asm/R-BRANCH26)
+                                (!= (get (.reloc-symbol out) r) (cast i64 self)))))
+              (let [(mut first) (- i 1)]
+                (while (and (> first begin) (< (- i first) 7) (= (load (index pos first)) 0)
+                            (restore? (cast i64 (load (index words (- first 1))))))
+                  (set! first (- first 1)))
+                (when (>= (- i first) 3)
+                  (let [target (if ret -1 (get (.reloc-symbol out) r))
+                        id (tail-label! (index words first) (- i first) target)]
+                    (when (>= id 0)
+                      (for j (range first i) (store! (index pos j) -1))
+                      (if ret
+                          (do (store! (index words i) 0x14000000)
+                              (push! (mut extra) (Branch :at (* i 4) :symbol id)))
+                          (set! (mut (.reloc-symbol out)) r id)))))))))))
+    (when (> (len extra) 0) (merge! out extra))
+    (free! (mut extra))))
+
+;;; Pair adjacent plain 64-bit transfers emitted for VM fields, stack
+;;; roots and spills. No writeback, acquire/release or exclusive access.
+;;; The signed scaled offset of an LDP/STP must fit seven bits. A first
+;;; load that changes the address of the second is a dependency, and the
+;;; architecture disallows overlapping pair-load destinations.
+(defn pair-word [(a i64) (b i64)] (-> u32)
+  (let [op (& a 0xffc00000) read (= op 0xf9400000)
+        first (& a 31) second (& b 31) base (& (>> a 5) 31)
+        x (& (>> a 10) 4095) y (& (>> b 10) 4095)]
+    (if (and (or read (= op 0xf9000000))
+             (= (& (^ a b) 0xffc003e0) 0)
+             (or (not read) (and (!= first base) (!= first second)))
+             (< (min x y) 64) (or (= x (+ y 1)) (= y (+ x 1))))
+        (arm/word-of (if read arm/LDP arm/STP)
+                     (if (< x y) first second) (if (< x y) second first) base (min x y) 0)
+        0)))
+
+(defn boundary! [(pos (ptr i64)) (i i64)] (-> void)
+  (when (= (load (index pos i)) 0) (store! (index pos i) 1)))
+
+(defn transfers! [(out (ptr machine/Compiled)) (words (ptr u32)) (n i64) (pos (ptr i64))] (-> void)
+  ;; Keep relocations and source rows exact. mark! already protected
+  ;; local branch targets. An IR value mark can share a paired instruction.
+  (for at (.reloc-at out)
+    (let [i (/ at 4)]
+      (boundary! pos i)
+      (boundary! pos (+ i 1))))
+  (for j (range 0 (/ (len (.rows out)) 2))
+    (boundary! pos (/ (cast i64 (get (.rows out) (* j 2))) 4)))
+  (for i (range 1 n)
+    (let [b (cast i64 (load (index words i)))]
+      (when (and (= (& b 0xff800000) 0xf9000000)
+                 (= (load (index pos i)) 0) (>= (load (index pos (- i 1))) 0))
+        (let [before (index words (- i 1)) pair (pair-word (cast i64 (load before)) b)]
+          (unless (= pair 0)
+            (store! before pair)
+            (store! (index pos i) -2)))))) 0)
+
+(defn pc [(pos (ptr i64)) (at i64)] (-> i64)
+  (* 4 (load (index pos (/ at 4)))))
+
+;;; Each old position now maps to the number of surviving words preceding
+;;; it, including the exclusive end of the procedure. Shortening can only
+;;; decrease the absolute displacement of a branch.
+(defn pack! [(out (ptr machine/Compiled)) (words (ptr u32)) (n i64) (pos (ptr i64))] (-> void)
+  (let [(mut size) 0]
+    (for j (range 0 (/ (len (.marks out)) 2))
+      (let [k (+ (* j 2) 1) at (get (.marks out) k)]
+        (when (= (load (index pos (/ (cast i64 at) 4))) -2)
+          (set! (mut (.marks out)) k (- at 4)))))
+    (for i (range 0 n)
+      (let [slot (index pos i) keep (>= (load slot) 0)]
+        (store! slot size)
+        (when keep (set! size (+ size 1)))))
+    (store! (index pos n) size)
+    (when (< size n)
+      (for i (range 0 n)
+        (let [to (load (index pos i))]
+          (when (!= to (load (index pos (+ i 1))))
+            (let [w (cast i64 (load (index words i))) m (mask w)]
+              (if (= m 0) (store! (index words to) (cast u32 w))
+                  (let [shift (if (= m 0x03ffffff) 0 5)
+                        dst (+ i (distance w m))
+                        offset (- (load (index pos dst)) to)
+                        opcode (- w (<< (& (>> w shift) m) shift))]
+                    (store! (index words to) (cast u32 (| opcode (<< (& offset m) shift))))))))))
+      (for j (range 0 (len (.reloc-at out)))
+        (set! (mut (.reloc-at out)) j (pc pos (get (.reloc-at out) j))))
+      (for j (range 0 (/ (len (.rows out)) 2))
+        (let [k (* j 2)]
+          (set! (mut (.rows out)) k (cast u64 (pc pos (cast i64 (get (.rows out) k)))))))
+      (for j (range 0 (/ (len (.marks out)) 2))
+        (let [k (+ (* j 2) 1)]
+          (set! (mut (.marks out)) k (cast u64 (pc pos (cast i64 (get (.marks out) k)))))))
+      (while (> (len (.code out)) (* 4 size)) (pop! (mut (.code out)))))))
+
+(defn share! [(out (ptr machine/Compiled)) (self u32)] (-> void)
+  (let [n (/ (len (.code out)) 4)]
+    (when (and (>= n 2) (> (len (.reloc-at out)) 0) (= (len (.locs out)) 0) (= (len (.shown out)) 0))
+      (let [(mut positions) (ArrayList::new [i64] (malloc-allocator))
+            words (p/cast (ptr u32) (.data (.code out)))]
+        (extend-zeroed! (mut positions) (+ n 1))
+        (let [pos (.data positions)]
+          (when (mark! words n pos)
+            (for r (range 0 (len (.reloc-at out)))
+              (let [i (/ (get (.reloc-at out) r) 4) sym (cast u32 (get (.reloc-symbol out) r))]
+                (when (and (= (get (.reloc-kind out) r) asm/R-BRANCH26)
+                           (> i 0) (= (load (index words i)) 0x94000000) (= (load (index pos i)) 0))
+                  (match (get (.host-index (im/current)) sym)
+                    (Some [entry] (fold! out words pos r i sym entry))
+                    ;; The self symbol is rebound to each emitted function.
+                    (None [] (unless (= sym self) (setup! out words pos r i sym)))))))
+            (exits! out words n pos self)
+            (transfers! out words n pos)
+            (pack! out words n pos)))
+        (free! (mut positions))))))

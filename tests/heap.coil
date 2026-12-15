@@ -18,10 +18,62 @@
     (while (o/pair? p) (set! s (+ s (o/fixnum-value (o/car p)))) (set! p (o/cdr p)))
     s))
 
+;;; An ephemeron's value is the only strong path to the backing owner.
+;;; Its buffer must survive promotion and semispace growth without moving,
+;;; then disappear in the collection that clears the ephemeron.
+(defn test-backing [] (-> i64)
+  (let [ctx (h/ctx-new 1024 65536)
+        mark (h/root-mark ctx) (mut failures) 0
+        key (h/protect! ctx (h/object! ctx o/KIND-VECTOR 1 0))
+        owner (h/object! ctx o/KIND-VECTOR 1 0)
+        raw (h/backing! ctx owner 17)
+        handle (h/borrowed-handle! ctx owner)
+        entry (h/protect! ctx (h/weak-object! ctx o/KIND-EPHEMERON (h/protected ctx key) owner))]
+    (store! (index raw 16) (cast i8 42))
+    (for round (range 0 4)
+      (let [dead (h/object! ctx o/KIND-VECTOR 1 0)]
+        (h/backing! ctx dead 71))
+      (if (< round 2) (h/minor-collect! ctx 0)
+          (h/major-collect! ctx (if (= round 2) (* 2 (.old-words ctx)) 0)))
+      (let [live (load (h/weak-value-slot (h/protected ctx entry)))]
+        (unless (and (= (len (.backing ctx)) 2) (= (.backing-words ctx) 4)
+                     (= (load handle) live)
+                     (= (.owner (get (.backing ctx) 0)) live)
+                     (= (load (index raw 16)) (cast i8 42)))
+          (set! failures (+ failures 1)) (println "lost native backing at round {}" round))))
+    (h/set-protected! ctx key o/NULL)
+    (h/major-collect! ctx 0)
+    (unless (and (= (len (.backing ctx)) 0) (= (.backing-words ctx) 0)
+                 (= (.backing-old ctx) 0)
+                 (= (load (h/weak-value-slot (h/protected ctx entry))) o/BWP))
+      (set! failures (+ failures 1)) (println "dead backing remained after clearing an ephemeron"))
+    ; Force the pressure path without allocating a large test buffer.
+    (set! (.backing-limit ctx) 1)
+    (let [dead (h/object! ctx o/KIND-VECTOR 1 0)]
+      (h/backing! ctx dead 8)
+      (h/cons! ctx o/NULL o/NULL)
+      (unless (and (= (.backing-words ctx) 0) (> (.backing-limit ctx) 1))
+        (set! failures (+ failures 1)) (println "native pressure did not trigger a full sweep")))
+    (h/release! ctx mark)
+    (h/ctx-free! ctx)
+    failures))
 (defn main [] (-> i64)
   (let [ctx (h/ctx-new 1024 65536)
         keep (h/protect! ctx (h/object! ctx o/KIND-VECTOR 100 0))
-        (mut failures) 0]
+        (mut failures) (test-backing)]
+    ; A stream of discarded large objects should reuse the semispaces.
+    ; Keep the vector live across major collections, then force a second
+    ; copy by allocating an object larger than either semispace.
+    (let [initial (.old-words ctx)]
+      (o/vector-set! (h/protected ctx keep) 0 (o/fixnum 42))
+      (for _ (range 0 64) (h/object! ctx o/KIND-VECTOR 5000 0))
+      (when (> (.old-words ctx) initial)
+        (set! failures (+ failures 1)) (println "discarded large objects grew the heap"))
+      (let [v (h/object! ctx o/KIND-VECTOR (* initial 2) 0)]
+        (o/vector-set! v (- (* initial 2) 1) (o/fixnum 7))
+        (unless (and (= (o/vector-ref (h/protected ctx keep) 0) (o/fixnum 42))
+                     (= (o/vector-ref v (- (* initial 2) 1)) (o/fixnum 7)))
+          (set! failures (+ failures 1)) (println "major re-copy lost a vector"))))
     ; A vector of lists, rebuilt many times while garbage piles up.
     (for round (range 0 50)
       (for i (range 0 100)

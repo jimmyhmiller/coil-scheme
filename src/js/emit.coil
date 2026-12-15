@@ -1,0 +1,160 @@
+;;; Scheme calls have six operand words. The low three bits in the
+;;; instruction are the number of *guest* arguments. Following them are
+;;; inline caches and guards, ignored by the generic runtime entry.
+(module js.emit)
+(import "coil.arraylist" :use [ArrayList])
+(import "hl.rt" :use [value-allocator])
+(import "coil.string" :as str :use [StringBuilder])
+(import "js.text" :use [fmt join strings buffer lit])
+(import "js.ops" :as op)
+(import "js.dependencies" :as deps)
+
+(def U "js-undefined")
+(def NULL-V "'()")
+(def GLOBAL "js-global")
+(defn boolean [(b bool)] (-> String) (if b "#t" "#f"))
+
+(defn entry [(id i64)] (-> String)
+  (case id
+    op/Add "%js-add" op/Sub "%js-sub" op/Mul "%js-mul" op/Div "%js-div"
+    op/Mod "%js-mod" op/Neg "%js-neg" op/BitNot "%js-bit-not"
+    op/Or "%js-or" op/And "%js-bit-and" op/Xor "%js-bit-xor"
+    op/Shl "%js-shl" op/Shr "%js-shr" op/LShr "%js-lshr"
+    op/Less "%js-lt" op/LessEq "%js-le" op/Greater "%js-gt" op/GreaterEq "%js-ge"
+    op/StrictEqual "%js-strict-equal" op/Equal "%js-equal"
+    op/Increment "%js-add" op/Decrement "%js-sub"
+    op/CheckStringMethod "%js-check-string-method"
+    op/Truthy "%js-truthy" op/Typeof "%js-typeof" op/CheckLet "%js-check-let"
+    op/GetName "%js-get-name" op/SuperName "%js-get-name" op/PutName "%js-put-name"
+    op/GlobalRead "%js-binding-read" op/GlobalWrite "%js-binding-write"
+    op/Get "%js-get" op/GetMember "%js-get-member" op/Put "%js-put" op/Length "%js-length"
+    op/Delete "%js-delete" op/In "%js-in"
+    op/ToObject "%js-to-object" op/ToPropertyKey "%js-to-key"
+    op/ToString "%js-to-string" op/ToNumeric "%js-to-number" op/ToNumber "%js-to-number"
+    op/OwnKeys "%js-keys" op/OwnKeyCount "%js-key-count" op/KeyVector "%js-key-vector"
+    op/HasOwn "%js-has-own" op/ForInKeys "%js-for-in-keys"
+    op/ConcatStrings "%js-concat" op/ParseInt "%js-parse-int"
+    op/VisitGet "%js-visit-get" op/VisitStore "%js-visit-store"
+    op/Call "%js-call" op/Initialize "%js-initialize" op/Function "%js-function"
+    op/IteratorToArray "%js-iterator-array"
+    op/Array "%js-new-array" op/ArrayOf "%js-array-of" op/Object "%js-object"
+    op/RegExpLiteral "%js-regexp-literal" op/Receiver "%js-receiver"
+    op/ClassParent "%js-class-parent" op/ClassReceiver "%js-class-receiver"
+    op/CopyRecord "%js-copy-record" op/DefineName "%js-define-name"
+    op/Yield "%js-yield"
+    "%host"))
+
+(defn form [(id i64) (n i64) (a String) (b String) (c String) (d String) (e String) (f String)]
+  (-> String)
+  (let [code (+ (* 8 id) n)
+        fn (if (or (= n 7) (and (= id op/Object) (> n 5))
+                    (and (= id op/ArrayOf) (> n 4))) "%host" (entry id))
+        invoke (or (= id op/Call) (= id op/Initialize))
+        bb (case id op/ToString "js-units" op/Array "js-array-proto"
+                 op/Typeof "#(\"number\" \"string\" \"undefined\" \"boolean\" \"function\" \"symbol\" \"bigint\" \"object\")"
+                 op/OwnKeys "js-enum" op/OwnKeyCount "js-enum" op/KeyVector "js-enum"
+                 op/ForInKeys "js-enum" b)
+        cc (case id op/Get "js-cache" op/In "js-cache" op/HasOwn "js-cache"
+                 op/OwnKeys "js-array-proto" op/ForInKeys "js-array-guard" op/IteratorToArray "js-array-guard" c)
+        dd (case id op/Get "js-units" op/GetMember "js-units" op/Delete "js-cache" d)
+        ee (case id op/GlobalRead "js-lexical-version" op/GlobalWrite "js-lexical-version"
+                    op/Get "js-array-guard" op/Put "js-array-guard" op/Function "js-function-proto" e)
+        ff (if (= fn "%host") f
+             (case id op/Put "js-cache" op/Function "js-function-shape"
+                      op/Object "js-object-proto" op/ArrayOf "js-array-proto" f))]
+    (host-call fn code a bb
+               (if (and invoke (< n 3)) U cc) (if (and invoke (< n 4)) U dd)
+               (if (and invoke (< n 5)) U ee) (if (and invoke (< n 6)) U ff))))
+
+;;; Padding is part of the Scheme host ABI, not the JavaScript arity.
+;;; The expander restores implicit zeros before any primitive is lowered.
+;;; Never elide an expression that must be evaluated or an undefined value.
+(defn host-call [(fn String) (code i64) (a String) (b String) (c String)
+                 (d String) (e String) (f String)] (-> String)
+  (cond
+    (!= f "0") (fmt "({} {} {} {} {} {} {} {})" fn code a b c d e f)
+    (!= e "0") (fmt "({} {} {} {} {} {} {})" fn code a b c d e)
+    (!= d "0") (fmt "({} {} {} {} {} {})" fn code a b c d)
+    (!= c "0") (fmt "({} {} {} {} {})" fn code a b c)
+    (!= b "0") (fmt "({} {} {} {})" fn code a b)
+    (!= a "0") (fmt "({} {} {})" fn code a)
+    :else (fmt "({} {})" fn code)))
+
+(defn h0 [(id i64)] (-> String) (form id 0 "0" "0" "0" "0" "0" "0"))
+(defn h1 [(id i64) (a String)] (-> String) (form id 1 a "0" "0" "0" "0" "0"))
+(defn h2 [(id i64) (a String) (b String)] (-> String) (form id 2 a b "0" "0" "0" "0"))
+(defn h3 [(id i64) (a String) (b String) (c String)] (-> String) (form id 3 a b c "0" "0" "0"))
+(defn h4 [(id i64) (a String) (b String) (c String) (d String)] (-> String)
+  (form id 4 a b c d "0" "0"))
+(defn h5 [(id i64) (a String) (b String) (c String) (d String) (e String)] (-> String)
+  (form id 5 a b c d e "0"))
+(defn h6 [(id i64) (a String) (b String) (c String) (d String) (e String) (f String)] (-> String)
+  (form id 6 a b c d e f))
+(defn arg [(items (ArrayList String)) (i i64)] (-> String)
+  (if (< i (len items)) (get items i) "0"))
+(defn vector-of [(items (ArrayList String))] (-> String)
+  (fmt "({} {})" (if (>= (len items) 32) "%vector-values" "vector") (join items " ")))
+(defn host [(id i64) (args (ArrayList String))] (-> String)
+  (if (> (len args) 6)
+      (form id 7 (vector-of args) "0" "0" "0" "0" "0")
+      (form id (len args) (arg args 0) (arg args 1) (arg args 2)
+            (arg args 3) (arg args 4) (arg args 5))))
+(defn truth [(x String)] (-> String) (h1 op/Truthy x))
+(defn nullish [(x String)] (-> String) (fmt "(or (eq? {} js-undefined) (null? {}))" x x))
+(defn bind1 [(name String) (value String) (body String)] (-> String)
+  (fmt "(let (({} {})) {})" name value body))
+
+;;; BigInt shares Scheme's arbitrary precision arithmetic. The runtime
+;;; performs JS conversions before invoking this ordinary Scheme procedure.
+(defn bigint-worker [] (-> String)
+  (let [(mut b) (buffer)]
+    (push-str! (mut b) "(lambda (operation a b) (cond ")
+    (str/format! (mut b) "((= operation {}) (+ a b))((= operation {}) (- a b))" op/Add op/Sub)
+    (str/format! (mut b) "((= operation {}) (* a b))((= operation {}) (quotient a b))" op/Mul op/Div)
+    (str/format! (mut b) "((= operation {}) (remainder a b))((= operation {}) (expt a b))" op/Mod op/Pow)
+    (str/format! (mut b) "((= operation {}) (%bit-and a b))((= operation {}) (%bit-ior a b))" op/And op/Or)
+    (str/format! (mut b) "((= operation {}) (%bit-xor a b))((= operation {}) (%ash a b))" op/Xor op/Shl)
+    (str/format! (mut b) "((= operation {}) (%ash a (- 0 b)))((= operation {}) (%bit-not a))" op/Shr op/BitNot)
+    (str/format! (mut b) "((= operation {}) (< a b))((= operation {}) (<= a b))" op/Less op/LessEq)
+    (str/format! (mut b) "((= operation {}) (> a b))((= operation {}) (>= a b))" op/Greater op/GreaterEq)
+    (str/format! (mut b) "((= operation {}) (= a b))((= operation {}) (- 0 a))" op/Equal op/Neg)
+    (str/format! (mut b) "((= operation {}) (%number->string a b))((= operation {}) (%string->number a b))" op/ToString op/ToBigInt)
+    (str/format! (mut b) "((= operation {}) (inexact a))((= operation {}) (exact a))" op/ToNumber op/BigInt)
+    (push-str! (mut b) "(else (error \"invalid integer operation\" operation))))")
+    (finish! (mut b))))
+
+(defn realm-definitions [(binding String)] (-> String)
+  (let [(mut b) (buffer)]
+    (str/format! (mut b) "({} js-lexical-version {})\n" binding (h0 op/ScriptBindings))
+    (str/format! (mut b) "({} js-array-guard {})\n" binding (h0 op/ArrayGuard))
+    (str/format! (mut b) "({} js-iterations {})\n" binding (h0 op/IterationStack))
+    (str/format! (mut b) "({} js-units {})\n" binding (h0 op/CodeUnits))
+    (str/format! (mut b) "({} js-enum {})\n" binding (h0 op/EnumCache))
+    (str/format! (mut b) "({} js-cache {})\n" binding (h0 op/LookupCache))
+    (str/format! (mut b) "({} js-object-proto {})\n" binding (h0 op/ObjectPrototype))
+    (str/format! (mut b) "({} js-array-proto {})\n" binding (h1 op/ObjectPrototype "2"))
+    (str/format! (mut b) "({} js-function-proto {})\n" binding (h1 op/ObjectPrototype "1"))
+    (str/format! (mut b) "({} js-function-shape {})\n" binding (h0 op/FunctionShape))
+    (finish! (mut b))))
+(defn realm-bindings [] (-> String) (realm-definitions "define"))
+
+(defn start [(existing bool) (bundle bool) (file String) (plan deps/Needs)] (-> String)
+  (let [(mut b) (buffer)]
+    (if existing (push-str! (mut b) (deps/dispatch true))
+        (do (push-str! (mut b) "; coil-js\n") (push-str! (mut b) (deps/links plan bundle))))
+    (push-str! (mut b) "(%define-constant js-undefined)\n")
+    ;; These accessors fetch private handles from the current realm.
+    ;; A component never exports their Scheme names to another one.
+    ;; Open Scheme programs keep every binding. Realm creation, source
+    ;; registration and job draining are observable in either case.
+    (if existing
+        (str/format! (mut b) "(%define-if-used js-global {})\n" (h0 op/Global))
+        (str/format! (mut b) "(define js-global {})\n"
+          (h2 op/Init (if (deps/process? plan) "(list->vector (command-line))" U)
+                       (if (.integers plan) (bigint-worker) U))))
+    (str/format! (mut b) "(%define-if-used js-hole {})\n" (h0 op/Temporal))
+    (push-str! (mut b) (realm-definitions "%define-if-used"))
+    (unless existing
+      (str/format! (mut b) "(define js-source-compiler {})\n"
+        (h2 op/SourceCompiler (if (.source plan) "(lambda (source) (eval (read (open-input-string source))))" U) (lit file))))
+    (finish! (mut b))))

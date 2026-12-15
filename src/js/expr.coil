@@ -1,0 +1,357 @@
+(module js.expr)
+(import "coil.arraylist" :use [ArrayList])
+(import "hl.rt" :use [value-allocator])
+(import "coil.string" :as str)
+(import "js.matches" :as captures)
+(import "js.enumeration" :as enum)
+(import "js.grammar" :use [Node])
+(import "js.text" :use [call-arguments kind kid fmt lit decode quoted str-token absent? strings buffer unwrap join])
+(import "js.fields" :as fields)
+(import "js.ops" :as op)
+(import "js.own" :as ownread)
+(import "js.predicates" :as pred)
+(import "js.numtests" :as ints)
+(import "js.bind" :as b :use [Unit Scope fresh constant])
+(import "js.emit" :use [U GLOBAL NULL-V truth boolean nullish bind1 host h0 h1 h2 h3 h4 h5])
+(import "js.locations" :as loc)
+(import "js.getters" :as getters)
+(import "js.refs" :as r)
+(import "js.data" :as d)
+(import "js.functions" :as fn)
+(import "js.factories" :as factory)
+(import "js.classes" :as classes)
+(import "js.sites" :as sites)
+(import "js.intrinsics" :as fast)
+(import "js.visits" :as visits)
+(import "js.sort" :as sort)
+
+(defn binary [(k String)] (-> i64)
+  (case k
+    "Eq" op/Equal "Ne" op/Equal "StrictEq" op/StrictEqual "StrictNe" op/StrictEqual
+    "Add" op/Add "Sub" op/Sub "Mul" op/Mul "Div" op/Div "Mod" op/Mod "Pow" op/Pow
+    "Lt" op/Less "Le" op/LessEq "Gt" op/Greater "Ge" op/GreaterEq
+    "BitOr" op/Or "BitAnd" op/And "BitXor" op/Xor "Shl" op/Shl "Shr" op/Shr "Ushr" op/LShr
+    "In" op/In "InstanceOf" op/InstanceOf -1))
+(defn assign-pattern [(u (ptr Unit)) (s (ptr Scope)) (n Node) (value String) (init bool)] (-> String)
+  (d/destructure u s n value init))
+
+(defn invoke [(u (ptr Unit)) (s (ptr Scope)) (callee String) (receiver String)
+              (args Node)] (-> String)
+  (let [(mut all) (strings)]
+    (push! (mut all) callee)
+    (push! (mut all) receiver)
+    (let [spread (d/segments u s (call-arguments args) false (mut all))]
+      (host (if spread op/SpreadApply op/Call) all))))
+
+(defn chain? [(n Node)] (-> bool)
+  (let [k (kind n)]
+    (or (starts-with? k "Opt")
+        (and (or (r/member? k) (= k "CallExpr")) (chain? (kid n 0))))))
+
+(defn construct [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [target (unwrap (kid n 0)) (mut args) (strings)]
+    (push! (mut args) (expr u s target))
+    (if (and (= (kind n) "NewExpr") (d/segments u s (kid (kid n 1) 0) false (mut args)))
+        (host op/SpreadConstruct args)
+        (let [made (factory/construct u s target args)]
+          (if (= made "") (fast/construct u args) made)))))
+
+;;; Short circuit the *whole* remainder of an optional chain. Both the
+;;; receiver and key of a computed property must be evaluated exactly once.
+(defn chain-step [(u (ptr Unit)) (s (ptr Scope)) (parts (ArrayList Node)) (i i64)
+                  (value String) (receiver String) (delete bool) (save String)] (-> String)
+  (if (< i 0)
+      (if delete (fmt "(begin {} #t)" value) value)
+      (let [part (get parts i) k (kind part) id (fresh u "chain")
+            call (or (= k "CallExpr") (= k "OptCall")) prop (kid part 1)
+            name (or (= k "Member") (= k "OptMember"))
+            next (cond
+                    call (invoke u s id receiver prop)
+                    (and delete (= i 0))
+                      (h3 op/Delete id (if name (lit (.text prop)) (expr u s prop)) (boolean (.strict s)))
+                    (= (kind prop) "PrivateName") (h2 op/Get id (r/private-key u s prop))
+                    name (r/name-read u id (.text prop))
+                    :else (h2 op/Get id (expr u s prop)))
+            body (cond
+                   (and (= i 0) (not call) (!= save "")) (fmt "(begin (set! {} {}) {})" save id next)
+                   (and delete (= i 0) (not call)) next
+                   :else (chain-step u s parts (- i 1) next (if call U id) delete save))]
+        (bind1 id value
+          (if (starts-with? k "Opt") (fmt "(if {} {} {})" (nullish id) (if delete "#t" U) body)
+              body)))))
+(defn chain [(u (ptr Unit)) (s (ptr Scope)) (n Node) (delete bool)] (-> String)
+  (chain-ref u s n delete ""))
+
+;;; Parentheses end a short circuit but preserve a property Reference.
+;;; Save the base only on the path that reaches the final property read.
+(defn chain-ref [(u (ptr Unit)) (s (ptr Scope)) (n Node) (delete bool) (save String)] (-> String)
+  (let [(mut cursor) n (mut parts) (ArrayList::new [Node] (value-allocator))]
+    (while (and (or (r/member? (kind cursor)) (= (kind cursor) "CallExpr") (= (kind cursor) "OptCall"))
+                (!= (kind (kid cursor 0)) "Super"))
+      (push! (mut parts) cursor) (set! cursor (kid cursor 0)))
+    (let [base (unwrap cursor) i (- (len parts) 1)]
+      (cond
+        (not (r/member? (kind base))) (chain-step u s parts i (expr u s cursor) U delete save)
+        (chain? base)
+          (let [self (fresh u "receiver")]
+            (bind1 self U (chain-step u s parts i (chain-ref u s base false self) self delete save)))
+        :else
+          (let [ref (r/address u s base)]
+            (r/wrap ref (chain-step u s parts i (r/read-ref u s ref) (.base ref) delete save)))))))
+
+(defn direct-call [(u (ptr Unit)) (s (ptr Scope)) (callee Node) (args Node)] (-> String)
+  (block :done
+    (let [slot (b/lookup s (.text callee)) items (.kids (kid args 0))]
+      (unless (and (b/found? slot) (!= (.worker slot) "")) (return-from :done ""))
+      (for item items (when (= (kind item) "Spread") (return-from :done "")))
+      (when (= (len items) 1)
+        (let [pred (ints/inline-call u s slot (get items 0))]
+          (unless (= pred "") (return-from :done pred))))
+      (let [arity (fn/arity (.decl slot)) (mut actuals) (strings) (mut bindings) (buffer)]
+        (for i (range 0 (len items))
+          (let [v (expr u s (get items i))]
+            (if (> (len items) arity)
+                (let [id (fresh u "arg")]
+                  (str/format! (mut bindings) "({} {})" id v)
+                  (when (< i arity) (push! (mut actuals) id)) 0)
+                (do (push! (mut actuals) v) 0))))
+        (while (< (len actuals) arity) (push! (mut actuals) U))
+        (let [code (fmt "({} js-undefined {})" (.worker slot) (join actuals " "))]
+          (if (= (len bindings) 0) code (fmt "(let* ({}) {})" (as-str bindings) code)))))))
+(defn call-expr [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [callee (unwrap (kid n 0)) args (kid n 1) k (kind callee)]
+    (cond
+      (and (r/member? k) (chain? callee))
+        (let [self (fresh u "receiver") fn (fresh u "callee")]
+          (bind1 self U (bind1 fn (chain-ref u s callee false self) (invoke u s fn self args))))
+      (and (= k "Ident") (= (.text callee) "eval")) (sites/direct u s callee args)
+      (and (.optimizing u) (not (.dynamic u)) (= k "Ident"))
+        (let [direct (direct-call u s callee args)]
+          (if (!= direct "") direct
+            (let [convert (fast/convert-call u s callee args)]
+              (if (= convert "") (invoke u s (expr u s callee) U args) convert))))
+      (or (r/member? k) (and (.dynamic u) (= k "Ident")))
+        (let [ref (r/address u s callee) read (r/read-ref u s ref)]
+          (fields/unit u s callee args
+            (r/wrap ref
+            (cond
+              (and (= k "Member") (.named ref) (not (.super ref)) (.optimizing u)
+                   (not (.dynamic u)) (not (.embedded u)) (= (.name ref) "sort")
+                   (= (len (.kids (kid args 0))) 1) (!= (kind (kid (kid args 0) 0)) "Spread"))
+                (sort/sort-call u s read (.base ref) (kid (kid args 0) 0))
+              (and (= k "Member") (.named ref) (not (.super ref)) (visits/eligible? u (.name ref) args))
+                (let [items (.kids (kid args 0))]
+                  (visits/method-call u s (.name ref) (kid callee 0) (.base ref) read args
+                                      (expr u s (get items 0))
+                                      (if (= (len items) 2) (expr u s (get items 1)) "")))
+              (and (= k "Member") (.named ref) (not (.super ref)) (fast/enabled? u))
+                (fast/method u s ref args)
+              :else (invoke u s read (.base ref) args)))))
+      (= k "Super") (fn/super-call u s n)
+      :else (invoke u s (expr u s callee) U args))))
+(defn delete-expr [(u (ptr Unit)) (s (ptr Scope)) (node Node)] (-> String)
+  (let [n (unwrap node) k (kind n)]
+    (cond (chain? n) (chain u s n true)
+          (= k "Ident")
+            (do (when (.strict s) (b/error-at u n "delete of an unqualified identifier"))
+                (let [ref (r/address u s n) slot (.slot ref)
+                      base (if (b/found? slot) (.backing slot) GLOBAL)
+                      direct (cond (= base "") "#f"
+                                   (= base GLOBAL) (h1 op/DeleteBinding (lit (.text n)))
+                                   :else (h3 op/Delete base (lit (.text n)) "#f"))]
+                  (r/wrap ref (if (= (.env ref) "") direct
+                    (fmt "(if {} {} {})" (.env ref) (h3 op/Delete (.env ref) (lit (.text n)) "#f") direct)))))
+          (and (r/member? k) (= (kind (kid n 0)) "Super"))
+            ;; Construct the reference without converting the key.
+            (r/wrap (r/address u s n) (h1 op/ReferenceError (lit "cannot delete a super property")))
+          (r/member? k) (h3 op/Delete (expr u s (kid n 0))
+            (if (= k "Member") (lit (.text (kid n 1))) (expr u s (kid n 1))) (boolean (.strict s)))
+          :else (fmt "(begin {} #t)" (expr u s n)))))
+
+(defn template-piece [(n Node) (cook bool)] (-> String)
+  (let [text (.text n) k (kind n) end (if (or (= k "TemplateHead") (= k "TemplateMiddle")) 2 1)]
+    (match (decode (sub text 1 (- (len text) end)) cook true true true)
+      (Some [v] v) (None [] U))))
+
+(defn cooked [(u (ptr Unit)) (n Node)] (-> String)
+  (let [result (template-piece n true)]
+    (when (= result U) (b/error-at u n "invalid template escape")) result))
+
+(defn template-site [(u (ptr Unit)) (n Node)] (-> String)
+  (let [(mut raw) (strings) (mut cooked) (strings) (mut parts) (ArrayList::new [Node] (value-allocator))]
+    (if (= (kind n) "TemplateFull")
+        (do (push! (mut parts) n) 0)
+        (do (push! (mut parts) (kid n 0))
+            (for middle (.kids (kid n 2)) (push! (mut parts) (kid middle 0)))
+            (push! (mut parts) (kid n 3)) 0))
+    (for part parts
+      (push! (mut raw) (template-piece part false))
+      (push! (mut cooked) (template-piece part true)))
+    (constant u (h2 op/TemplateObject (host op/ArrayOf cooked) (host op/ArrayOf raw)))))
+(defn template-args [(u (ptr Unit)) (s (ptr Scope)) (tpl Node) (args (mut (ArrayList String)))] (-> void)
+  (push! (mut args) (template-site u tpl))
+  (when (= (kind tpl) "Template")
+    (push! (mut args) (expr u s (kid tpl 1)))
+    (for part (.kids (kid tpl 2)) (push! (mut args) (expr u s (kid part 1))))) 0)
+(defn tagged [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [callee (unwrap (kid n 0)) tpl (kid n 1) property (r/member? (kind callee))
+        optional (and property (chain? callee))
+        ref (if (and property (not optional)) (r/address u s callee) (zeroed r/Ref))
+        self (if optional (fresh u "receiver") (if property (.base ref) U))
+        fn (cond optional (fresh u "tag") property (r/read-ref u s ref) :else (expr u s callee))
+        (mut args) (strings)]
+    (push! (mut args) fn)
+    (push! (mut args) self)
+    (template-args u s tpl (mut args))
+    (if optional (bind1 self U (bind1 fn (chain-ref u s callee false self) (host op/Call args)))
+        (r/wrap ref (host op/Call args)))))
+(defn concat-strings [(items (ArrayList String))] (-> String)
+  (let [(mut args) (strings)]
+    (for item items
+      (unless (= item "\"\"")
+        (when (= (len args) 6)
+          (let [head (host op/ConcatStrings args)]
+            (set! args (strings))
+            (push! (mut args) head)))
+        (push! (mut args) item)))
+    (case (len args)
+      0 "\"\"" 1 (get args 0) 2 (h2 op/Add (get args 0) (get args 1))
+      (host op/ConcatStrings args))))
+
+;; Keep ToString at each interpolation. A later expression may mutate an
+;; earlier object or observe that its conversion has already happened.
+(defn template [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [(mut items) (strings)]
+    (push! (mut items) (cooked u (kid n 0)))
+    (push! (mut items) (h1 op/ToString (expr u s (kid n 1))))
+    (for item (.kids (kid n 2))
+      (push! (mut items) (cooked u (kid item 0)))
+      (push! (mut items) (h1 op/ToString (expr u s (kid item 1)))))
+    (push! (mut items) (cooked u (kid n 3)))
+    (concat-strings items)))
+
+(defn argument-count [(s (ptr Scope)) (n Node)] (-> String)
+  (let [base (kid n 0)]
+    (if (and (= (kind n) "Member") (= (.text (kid n 1)) "length")
+             (= (kind base) "Ident") (= (.text base) "arguments"))
+      (let [v (b/lookup s "arguments")]
+        (if (and (b/found? v) (.count-argument v)) (.id v) ""))
+      "")))
+
+;;; A captured selector often repeats for the lifetime of a closure.
+;;; Closures share code, so the probe checks both key identity and shape.
+;;; The miss path still coerces arbitrary keys and invokes getters.
+(defn computed-read [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [selector (kid n 1) base (expr u s (kid n 0)) key (expr u s selector)]
+    (if (and (fast/enabled? u) (pred/local? s selector)
+             (let [v (b/lookup s (.text selector))]
+               (and (< (.level v) (.level s)) (not (.written v)))))
+        (h3 op/GetMember base key (b/member-cache u))
+        (enum/property op/Get base key (enum/ordinal u s selector)))))
+
+(defn index-read [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [probe (.own-probe u) id (.id probe) read (computed-read u s n)]
+    (if (and (!= id "") (= (.lo n) (.lo probe)) (= (.hi n) (.hi probe)))
+      (fmt "(if (eq? {} (%js-temporal)) {} {})" id read id)
+      read)))
+
+(defn named [(u (ptr Unit)) (s (ptr Scope)) (n Node) (name String)] (-> String)
+  (loc/expression u s n (lower u s n name)))
+(defn lower [(u (ptr Unit)) (s (ptr Scope)) (n Node) (name String)] (-> String)
+  (let [k (kind n) bin (binary k)]
+    (when (or (= k "CallExpr") (= k "NewExpr")) (sites/static-constructor u s n))
+    (cond
+      (< (.lo n) 0) (.text n)
+      (= k "Ident") (r/ident u s n)
+      (= k "Num") (d/number u s n)
+      (= k "Str") (b/string-value u n (.strict s))
+      (= k "True") "#t" (= k "False") "#f" (= k "Null") NULL-V
+      (= k "None") U
+      (= k "This") (let [t (b/receiver-scope s)] (if (.derived t) (h1 op/CheckDerived (.this t)) (.this t)))
+      (= k "PrivateName") (r/private-key u s n)
+      (= k "NewTarget") (.target (b/receiver-scope s))
+      (= k "ImportMeta") (if (.module u) (.meta u) (b/error-at u n "import.meta outside module"))
+      (and (or (= k "ImportCall") (= k "ImportDeferCall")) (!= (.referrer u) ""))
+        (h5 op/DynamicImport (fmt "{}" (.module-id u)) (expr u s (kid n 0)) (expr u s (kid n 1))
+            (boolean (= k "ImportDeferCall")) (.referrer u))
+      (= k "ImportCall") (h3 op/DynamicImport (fmt "{}" (.module-id u)) (expr u s (kid n 0)) (expr u s (kid n 1)))
+      (= k "ImportDeferCall") (h4 op/DynamicImport (fmt "{}" (.module-id u)) (expr u s (kid n 0)) (expr u s (kid n 1)) "#t")
+      (= k "ImportSourceCall") (h3 op/ModuleSource (lit (.file u)) (expr u s (kid n 0)) (expr u s (kid n 1)))
+      (= k "Paren") (named u s (kid n 0) name)
+      (= k "In")
+        (let [key (fresh u "key")]
+          (bind1 key (expr u s (kid n 0)) (h2 op/In (expr u s (kid n 1)) key)))
+      (>= bin 0)
+        (let [v (fast/binary u s n bin)]
+          (if (or (= k "Ne") (= k "StrictNe")) (fmt "(not {})" v) v))
+      (= k "Cond") (ownread/branch u s n false)
+      (and (or (= k "And") (= k "Or")) (fast/enabled? u) (pred/boolean? n))
+        (test u s n)
+      (or (= k "And") (= k "Or") (= k "Coalesce"))
+        (let [id (fresh u "lhs") a (expr u s (kid n 0)) rhs (expr u s (kid n 1))]
+          (bind1 id a
+            (case k "And" (fmt "(if {} {} {})" (truth id) rhs id)
+                    "Or" (fmt "(if {} {} {})" (truth id) id rhs)
+                    (fmt "(if {} {} {})" (nullish id) rhs id))))
+      (= k "Seq") (fmt "(begin {} {})" (expr u s (kid n 0)) (expr u s (kid n 1)))
+      (= k "Void") (fmt "(begin {} js-undefined)" (expr u s (kid n 0)))
+      (= k "TypeOf") (h1 op/Typeof (fast/typeof-operand u s n))
+      (= k "Delete") (delete-expr u s (kid n 0))
+      (= k "Not") (fmt "(not {})" (test u s (kid n 0)))
+      (= k "BitNot") (h1 op/BitNot (fast/word-operand u s (kid n 0)))
+      (= k "Pos") (h1 op/ToNumber (expr u s (kid n 0)))
+      (= k "Neg") (h1 op/Neg (expr u s (kid n 0)))
+      (and (case k "Assignment" true "PreInc" true "PostInc" true "PreDec" true "PostDec" true false)
+           (= (kind (unwrap (kid n 0))) "CallExpr"))
+        (fmt "(begin {} {})" (expr u s (kid n 0)) (h1 op/ReferenceError (lit "invalid assignment target")))
+      (= k "Assignment") (r/assignment u s n)
+      (or (= k "PreInc") (= k "PreDec") (= k "PostInc") (= k "PostDec")) (r/update u s n)
+      (= k "ArrayLit") (d/array-literal u s n)
+      (= k "ObjectLit") (d/object-literal u s n)
+      (= k "Regex") (d/regex u n)
+      (= k "TemplateFull") (cooked u n)
+      (= k "Tagged") (tagged u s n)
+      (= k "Template") (template u s n)
+      (chain? n) (chain u s n false)
+      (and (r/member? k) (= (kind (kid n 0)) "Super"))
+        (let [ref (r/address u s n)] (r/wrap ref (r/read-ref u s ref)))
+      (and (= k "Member") (= (kind (kid n 1)) "PrivateName"))
+        (h2 op/Get (expr u s (kid n 0)) (r/private-key u s (kid n 1)))
+      (or (= k "Member") (= k "Index"))
+        (let [count (argument-count s n) value (captures/read u s n) key (enum/read u s n)
+              field (fields/lookup u s n) projected (fast/iterator-read u s n)]
+          (cond (!= count "") count (!= value "") value (!= key "") key (!= field "") field
+                (!= projected "") projected
+                (and (= k "Member") (= (.text (kid n 1)) "length") (fast/enabled? u)
+                     (fast/keys? (unwrap (kid n 0))))
+                  (fast/keys u s (unwrap (kid n 0)) op/OwnKeyCount)
+                (= k "Member") (getters/read u (expr u s (kid n 0)) (.text (kid n 1)))
+                :else (index-read u s n)))
+      (= k "CallExpr") (call-expr u s n)
+      (or (= k "NewExpr") (= k "NewNoArgs")) (construct u s n)
+      (= k "Super") (b/error-at u n "invalid super expression")
+      (= k "ClassExpr") (classes/value u s n name)
+      (b/function? k) (fn/value u s n name "")
+      :else (b/unsupported u n))))
+(defn expr [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String) (named u s n ""))
+
+;;; NamedEvaluation with a computed key. A class must have its name
+;;; before static initializers run, possibly deleting that property.
+(defn keyed [(u (ptr Unit)) (s (ptr Scope)) (n Node) (key String)] (-> String)
+  (let [item (unwrap n) k (kind item)]
+    (cond
+      (and (= k "ClassExpr") (absent? (kid item 0))) (classes/build u s item "" key)
+      (and (b/function? k) (or (b/arrow? k) (absent? (kid item 0))))
+        (h2 op/InferName key (expr u s item))
+      :else (expr u s n))))
+(defn test [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [k (kind n)]
+    (cond (or (= k "Or") (= k "And"))
+            (let [conj (= k "And") numbers (if (fast/enabled? u) (ints/combine u s n) "")
+                  objects (if (and conj (= numbers "") (fast/enabled? u)) (pred/objects u s n) "")]
+              (cond (!= numbers "") numbers (!= objects "") objects
+                    :else (fmt "({} {} {})" (if conj "and" "or")
+                               (test u s (kid n 0)) (test u s (kid n 1)))))
+          (= k "Paren") (test u s (kid n 0))
+          (pred/boolean? n) (expr u s n)
+          :else (truth (expr u s n)))))

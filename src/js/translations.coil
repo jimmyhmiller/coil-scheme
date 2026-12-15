@@ -1,0 +1,137 @@
+;;; A counted loop that appends a (possibly empty) string chosen solely
+;;; by a code unit has a finite map of exceptions to a default. Evaluate
+;;; the decision tree for each exception, never any user-supplied code.
+(module js.translations)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "hl.rt" :use [value-allocator])
+(import "scheme.escape" :as esc)
+(import "js.grammar" :use [Node])
+(import "js.bind" :as b :use [Unit Scope Binding lookup])
+(import "js.text" :use [kind kid unwrap fmt decoded str-token strings])
+(import "js.numeric" :as q :use [require miss])
+(import "js.emit" :use [U h4 host bind1])
+(import "js.ops" :as op)
+
+(defstruct Cursor [(scope (ptr Scope)) (index (ptr Binding))
+                   (source (ptr Binding)) (alias (ptr Binding))])
+(defn symbol [(s (ptr Scope)) (n Node)] (-> (ptr Binding))
+  (let [id (unwrap n)]
+    (require (or (= (kind id) "Ident") (= (kind id) "BindName")))
+    (let [v (lookup s (.text id))]
+      (require (and (b/found? v) (not (.global v)) (not (.external v))
+                    (= (.reference v) "") (= (.setter v) "") (= (.backing v) "")))
+      v)))
+(defn current? [(c Cursor) (n Node)] (-> bool)
+  (let [s (.scope c)]
+    (case (kind n)
+      "Index" (and (= (symbol s (kid n 0)) (.source c)) (= (symbol s (kid n 1)) (.index c)))
+      "Ident" (= (symbol s n) (.alias c))
+      false)))
+(defn single [(n Node)] (-> i64)
+  (require (= (kind n) "Str"))
+  (match (decoded n)
+    (Some [s]
+      (require (and (> (len s) 0) (= (next-boundary s 0) (len s))))
+      (let [ch (cast i64 (.value (rune-at s 0)))]
+        (require (<= ch 65535)) ch))
+    (None [] (miss))))
+
+;;; Check both arms even if one looks unreachable. Record the tests
+;;; independently of replacements so nested, repeated or inverted
+;;; comparisons obey the original decision order.
+(defn collect [(c Cursor) (n Node) (test bool) (keys (mut (ArrayList i64)))] (-> void)
+  (let [k (kind n)]
+    (cond
+      (and (not test) (= k "Cond"))
+        (do (collect c (unwrap (kid n 0)) true (mut keys))
+            (collect c (unwrap (kid n 1)) false (mut keys))
+            (collect c (unwrap (kid n 2)) false (mut keys)))
+      (not test) (require (or (= k "Str") (current? c n)))
+      (= k "Not") (collect c (unwrap (kid n 0)) true (mut keys))
+      (or (= k "And") (= k "Or"))
+        (do (collect c (unwrap (kid n 0)) true (mut keys))
+            (collect c (unwrap (kid n 1)) true (mut keys)))
+      :else
+        (do (require (case k "StrictEq" true "StrictNe" true "Eq" true "Ne" true false))
+            (let [a (unwrap (kid n 0)) b (unwrap (kid n 1)) left (= (kind a) "Str")]
+              (require (and (current? c (if left b a)) (< (len keys) 128)))
+              (push! (mut keys) (single (if left a b))))))) 0)
+(defn matches? [(n Node) (ch i64)] (-> bool)
+  (let [a (unwrap (kid n 0)) k (kind n)]
+    (case k
+      "Not" (not (matches? a ch))
+      "Or" (or (matches? a ch) (matches? (unwrap (kid n 1)) ch))
+      "And" (and (matches? a ch) (matches? (unwrap (kid n 1)) ch))
+      (let [code (single (if (= (kind a) "Str") a (unwrap (kid n 1))))]
+        (= (= code ch) (or (= k "StrictEq") (= k "Eq")))))))
+(defn select [(n Node) (ch i64) (strict bool)] (-> String)
+  (case (kind n)
+    "Cond" (select (unwrap (kid n (if (matches? (unwrap (kid n 0)) ch) 1 2))) ch strict)
+    "Str" (str-token n strict)
+    "#f"))
+(defn table [(u (ptr Unit)) (c Cursor) (n Node)] (-> String)
+  (let [(mut keys) (ArrayList::new [i64] (value-allocator)) (mut entries) (strings)
+        strict (.strict (.scope c))]
+    (collect c n false (mut keys))
+    (let [default (select n -1 strict)]
+      (push! (mut entries) default)
+      (for ch keys
+        (let [value (select n ch strict)]
+          (when (!= value default)
+            (push! (mut entries) (fmt "{}" ch))
+            (push! (mut entries) value))))
+      (b/constant u (host op/UnitMap entries)))))
+
+(defn append [(u (ptr Unit)) (c Cursor) (stmt Node) (start String) (slow String)] (-> String)
+  (require (= (kind stmt) "ExprStmt"))
+  (let [s (.scope c) a (unwrap (kid stmt 0))]
+    (require (= (kind a) "Assignment"))
+    (let [out (symbol s (kid a 0)) compound (= (.text (kid a 1)) "+=") rhs (unwrap (kid a 2))]
+      (require (and (case (.storage out) "let" true "param" true "var" true false)
+                    (!= out (.index c)) (!= out (.source c)) (!= out (.alias c))))
+      (unless compound
+        (require (and (= (.text (kid a 1)) "=") (= (kind rhs) "Add") (= (symbol s (kid rhs 0)) out))))
+      ;; The primitive returns #f before any visible effect unless both
+      ;; operands are strings and the whole result is representable.
+      ;; In particular an uninitialized lexical must reach the slow path.
+      (let [map (table u c (if compound rhs (unwrap (kid rhs 1))))
+            id (b/fresh u "translated")
+            call (h4 op/TranslateUnits (.id (.source c)) start (.id out) map)]
+        (bind1 id call (fmt "(if {} (begin (set! {} {}) {}) {})" id (.id out) id U slow))))))
+
+(defn lower [(u (ptr Unit)) (s (ptr Scope)) (n Node) (slow String)] (-> String)
+  (let [init (kid n 0) test (unwrap (kid n 1)) step (unwrap (kid n 2)) stmt (kid n 3)]
+    (require (and (= (kind init) "LetInit") (= (len (.kids (kid init 0))) 1)
+                  (= (kind test) "Lt") (= (.completion (b/frame s)) "")
+                  (or (= (kind step) "PostInc") (= (kind step) "PreInc")
+                      (and (= (kind step) "Assignment") (= (.text (kid step 1)) "+=")
+                           (= (kind (kid step 2)) "Num") (= (q/literal (.text (kid step 2))) 1)))))
+    (let [decl (kid (kid init 0) 0) index (symbol s (kid decl 0))
+          start (unwrap (kid decl 1)) limit (unwrap (kid test 1))]
+      (require (and (not (.captured index)) (= (kind start) "Num")
+                    (= (symbol s (kid test 0)) index) (= (symbol s (kid step 0)) index)
+                    (= (kind limit) "Member") (= (kind (kid limit 1)) "PropName")
+                    (= (.text (kid limit 1)) "length")))
+      (let [first (q/literal (.text start)) input (symbol s (kid limit 0))
+            block (= (kind stmt) "Block") scope (if block (b/scope u stmt) s)
+            (mut c) (Cursor :scope scope :index index :source input :alias (b/no-binding))]
+        (require (and (!= index input) (>= first 0) (<= first q/MAX-WORD)))
+        (if block
+            (let [list (kid stmt 0) size (len (.kids list))]
+              (require (or (= size 1) (= size 2)))
+              (when (= size 2)
+                (let [head (kid list 0)]
+                  (require (and (or (= (kind head) "ConstDecl") (= (kind head) "LetDecl"))
+                                (= (len (.kids (kid head 0))) 1)))
+                  (let [local (kid (kid head 0) 0)]
+                    (require (current? c (unwrap (kid local 1))))
+                    (set! (.alias c) (symbol scope (kid local 0))))))
+              (append u c (kid list (- size 1)) (q/num first) slow))
+            (append u c stmt (q/num first) slow))))))
+
+(defn attempt [(u (ptr Unit)) (s (ptr Scope)) (n Node) (fallback String)] (-> String)
+  (let [buf (esc/push!)]
+    (if (= (esc/_setjmp buf) 0)
+        (let [out (lower u s n fallback)] (esc/pop!) out)
+        (do (esc/pop!) fallback))))

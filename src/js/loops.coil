@@ -1,0 +1,551 @@
+;;; Translate side-effect-bounded numeric loops. This pass never performs
+;;; a JS property lookup at compile time. Every failed shape, representation,
+;;; intrinsic, or range guard executes the original general translation.
+(module js.loops)
+(import "hl.rt" :use [value-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "scheme.escape" :as esc)
+(import "js.grammar" :use [Node])
+(import "js.text" :use [kind kid unwrap fmt compact byte buffer lit absent?])
+(import "js.bind" :as b :use [Unit Binding Scope lookup found? fresh])
+(import "js.machine" :as mach)
+(import "js.vectorize" :as vec)
+(import "js.emit" :use [U h1 h3])
+(import "js.ops" :as op)
+(import "js.kernel" :as kernel :use [Plan Slot resolve slot])
+(import "js.infer" :as infer)
+(import "js.intrinsics" :as fast)
+(import "js.units" :as units)
+(import "js.translations" :as translations)
+(import "js.scalar" :as scalar)
+(import "js.instances" :as instance)
+(import "js.dispatch" :as dispatch)
+(import "js.columns" :as col)
+(import "js.numeric" :as q :use [Value require miss])
+
+(defn constant [(p (ptr Plan)) (n Node)] (-> Value)
+  (let [token (compact (.text n)) i (q/literal token)]
+    (require (not (ends-with? token "n")))
+    (if (>= i 0) (q/exact i)
+      (do
+        (require (not (and (> (len token) 1) (= (byte token 0) 48)
+                           (>= (byte token 1) 48) (<= (byte token 1) 57))))
+        (let [dec (q/decimal token)]
+          (q/real (if (!= dec "") dec
+                      (kernel/input p "decimal"
+                        (fmt "(%flonum-check (inexact {}))" (h1 op/ToNumber (lit token)))))))))))
+
+(defn intrinsic [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> Value)
+  (let [callee (unwrap (kid n 0)) args (.kids (kid (kid n 1) 0))]
+    (cond
+      (and (= (kind callee) "Member") (= (kind (kid callee 1)) "PropName")
+           (= (.text (kid callee 1)) "charCodeAt") (= (len args) 1))
+        (units/code-at p s (kid callee 0) (get args 0))
+      (and (= (kind callee) "Member") (= (kind (kid callee 0)) "Ident")
+             (= (.text (kid callee 0)) "Math") (not (found? (lookup s "Math"))))
+      (let [name (.text (kid callee 1))]
+        (kernel/check p (h1 op/StandardMath (lit name)))
+        (cond
+          (and (= (len args) 2) (or (= name "imul") (= name "min") (= name "max")))
+            (let [x (expression p s (get args 0) false) y (expression p s (get args 1) false)]
+              (if (= name "imul")
+                  (q/integer (fmt "(%js-imul/u {} {})" (q/to-word x) (q/to-word y)) q/MIN-I32 q/MAX-I32)
+                  (q/extreme name x y)))
+          (= (len args) 1)
+            (let [v (expression p s (get args 0) false)]
+              (if (= name "sqrt")
+                  (do (set! (.sqrt p) true)
+                      (q/real (fmt "(%js-sqrt {} {} 0 0 0 0 0)" (+ (* op/Sqrt 8) 1) (q/to-real v))))
+                  (q/unary-math name v)))
+          :else (miss)))
+      (= (kind callee) "Member") (dispatch/call p s callee args)
+      :else (scalar/call p s callee args))))
+
+(defn predicate [(p (ptr Plan)) (s (ptr Scope)) (node Node)] (-> Value)
+  (let [n (unwrap node)]
+    (if (and (not (and (= (kind n) "Member") (dispatch/math? s n))) (col/external-field? p s n))
+        (col/truth p s n) (expression p s n false))))
+
+(defn expression [(p (ptr Plan)) (s (ptr Scope)) (node Node) (index bool)] (-> Value)
+  (let [n (col/specialize p s (unwrap node)) k (kind n)]
+    (cond
+      (= k "Num") (constant p n)
+      (= k "True") (q/boolean "#t")
+      (= k "False") (q/boolean "#f")
+      (or (= k "Or") (= k "And"))
+        (let [a (expression p s (kid n 0) false) b (expression p s (kid n 1) false)]
+          (require (and (q/bool? a) (q/bool? b)))
+          (q/boolean (fmt "({} {} {})" (if (= k "Or") "or" "and") (.code a) (.code b))))
+      (= k "Ident") (kernel/read-slot p (resolve p s n) index)
+      ;; All numeric and boolean values in the kernel are non-nullish.
+      (= k "Coalesce") (expression p s (kid n 0) index)
+      (and (= k "Index") (col/named? n)) (col/load-field (col/field p s n))
+      (= k "Index")
+        (let [buf (kernel/view p s (kid n 0)) subscript (expression p s (kid n 1) true)]
+          (kernel/load-element p buf subscript))
+      (= k "This") (do (require (instance/instance? (.receiver p))) (.receiver p))
+      (or (= k "NewExpr") (= k "NewNoArgs")) (instance/construct p s n)
+      (= k "ObjectLit") (scalar/literal p s n)
+      (= k "Member") (if (dispatch/math? s n) (dispatch/number p n) (scalar/member p s n))
+      (= k "CallExpr") (intrinsic p s n)
+      (= k "Cond") (q/conditional (predicate p s (kid n 0))
+                                   (expression p s (kid n 1) index) (expression p s (kid n 2) index))
+      (= k "Not") (q/boolean (fmt "(not {})" (q/condition (predicate p s (kid n 0)))))
+      (= k "BitNot") (q/word "BitXor" (expression p s (kid n 0) false) (q/exact -1))
+      (= k "Neg")
+        (let [a (expression p s (kid n 0) false)]
+          (if (and (q/int? a) (or (> (.lo a) 0) (< (.hi a) 0)))
+              (q/binary "Sub" (q/exact 0) a) (q/real (fmt "(- -0.0 {})" (q/to-real a)))))
+      (or (!= (mach/word-op k) "") (!= (mach/real-op k) "") (!= (mach/real-test k) ""))
+        (q/binary k (expression p s (kid n 0) index) (expression p s (kid n 1) index))
+      :else (miss))))
+
+(defn store [(p (ptr Plan)) (target (ptr Slot)) (k String) (rhs Value)] (-> String)
+  (require (or (.walking p) (!= (.id (.v target)) (.cursor p))))
+  (when (or (= k "Add") (= k "Sub")) (kernel/reduction! p target rhs))
+  (let [before (kernel/read-slot p target false) id (.code before)]
+    (require (> (.writes target) 0))
+    (cond
+      (and (.walking p) (= (.cursor p) (.id (.v target))))
+        (do
+          (require (and (= k "Add") (q/known? rhs) (> (.lo rhs) 0)
+                        (<= (.lo rhs) (- q/MAX-WORD (.budget p)))))
+          (set! (.budget p) (+ (.budget p) (.lo rhs)))
+          (fmt "(set! {} (%fx-add/u {} {}))" id id (.code rhs)))
+      (= (.type before) "record")
+        (do (require (and (= k "") (.local target))) (instance/assign p before rhs))
+      (= (.mode target) "exact-sum")
+        (fmt "(set! {} ({} {} {}))" id (mach/exact-op k) id (.code rhs))
+      :else (let [result (if (= k "") rhs (q/binary k before rhs))]
+        (cond
+          (= (.mode target) "offset")
+            (do (require (and (q/signed? result) (!= (.offset before) "")))
+                (fmt "(set! {} {})" (.offset before) (q/offset result)))
+          (and (q/bool? before) (q/bool? result))
+            (fmt "(set! {} {})" id (.code result))
+          (q/fp? before) (fmt "(set! {} {})" id (q/checked result))
+          :else
+            (do
+              (require (and (q/int? before) (q/int? result)
+                            (>= (.lo result) (.lo (.value target))) (<= (.hi result) (.hi (.value target)))))
+              (when (= (.mode target) "index")
+                (kernel/check p (fmt "(%fx-lt/u {} {})" (q/upper result) (.index-limit p))))
+              ;; The transfer function after a dominating store is often
+              ;; tighter than the loop-carried domain (e.g. a bit mask).
+              (set! (.current target) (q/use-code result id))
+              (set! (.block target) (.block p))
+              (fmt "(set! {} (%fixnum/u {}))" id (.code result))))))))
+
+(defn update [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [k (kind n) assignment (= k "Assignment")]
+    (require (or assignment (case k "PostInc" true "PostDec" true "PreInc" true "PreDec" true false)))
+    (let [left (col/specialize p s (unwrap (kid n 0)))
+          op (if assignment (.text (kid n 1)) (if (ends-with? k "Inc") "+=" "-="))
+          operator (mach/operator (sub op 0 (- (len op) 1)))
+          (mut before) (buffer)
+          rhs (if assignment
+                (expression p s
+                  (if (= (kind left) "Ident") (dispatch/prepare-call p s (unwrap (kid n 2)) (mut before))
+                      (kid n 2)) false)
+                (q/exact 1))]
+      (require (or (= op "=") (!= operator "")))
+      (cond
+          (and (= operator "") (= (kind left) "Index") (col/external-field? p s left))
+            (col/deferred p s left rhs)
+          (col/named? left) (col/update p s left operator rhs)
+          (= (kind left) "Index")
+          (let [v (kernel/view p s (kid left 0)) idx (expression p s (kid left 1) true)
+                val (if (= op "=") rhs (q/binary operator (kernel/load-element p v idx) rhs))]
+            (kernel/store-element p v idx val))
+          :else (let [result (store p (resolve p s left) operator rhs)]
+                  (if (= (len before) 0) result (fmt "(begin {} {})" (as-str before) result)))))))
+(defn local [(p (ptr Plan)) (s (ptr Scope)) (decl Node)] (-> String)
+  (let [target (kid decl 0)]
+    (require (and (= (kind target) "BindName") (not (absent? (kid decl 1)))))
+    (let [x (resolve p s target) id (.id (.v x)) rhs (unwrap (kid decl 1))]
+      (cond
+        (and (.columnar p) (= (kind rhs) "Ident") (!= (.row (resolve p s rhs)) ""))
+          (col/alias p s rhs x)
+        (and (.columnar p) (= (kind rhs) "Index") (not (col/named? rhs))
+               (= (& infer/MASK (.type (.v (resolve p s (kid rhs 0))))) 0))
+        (col/row p s rhs x)
+        :else (let [(mut setup) (buffer)
+              init (if (and (= (kind rhs) "CallExpr") (= (kind (unwrap (kid rhs 0))) "Ident"))
+                       (scalar/expand p s (unwrap (kid rhs 0)) (.kids (kid (kid rhs 1) 0)) (mut setup))
+                       (expression p s rhs false))]
+      (require (and (.local x) (= (.type (.value x)) "")))
+      (cond
+        (= (.type init) "record")
+          (do
+            (set! (.value x)
+              (if (= (.writes x) 0) (scalar/snapshot p init (mut setup))
+                  (instance/registers p init (mut setup))))
+            (finish! (mut setup)))
+        (= (.writes x) 0)
+          (do (set! (.value x) (q/use-code init id))
+              (fmt "({} {})" id (if (q/fp? init) (q/checked init) (.code init))))
+        (q/bool? init)
+          (do (set! (.value x) (q/boolean id))
+              (fmt "({} {})" id (.code init)))
+        (or (= (.mode x) "word") (= (.mode x) "unsigned"))
+          (let [lo (if (= (.mode x) "unsigned") 0 q/MIN-I32)]
+              (require (and (q/int? init) (>= (.lo init) lo) (<= (.hi init) q/MAX-WORD)))
+              (set! (.value x) (q/integer id lo q/MAX-WORD))
+              (fmt "({} (%fixnum/u {}))" id (.code init)))
+        :else
+          (do (set! (.value x) (q/real id))
+              (fmt "({} {})" id (q/checked init)))))))))
+
+(defn statements [(p (ptr Plan)) (s (ptr Scope)) (list Node)] (-> String)
+  (let [(mut out) (buffer) (mut bindings) 0]
+    (push-str! (mut out) "(begin ")
+    (for n (.kids list)
+      (if (or (= (kind n) "LetDecl") (= (kind n) "ConstDecl"))
+          (do (set! bindings (+ bindings 1))
+              (push-str! (mut out) "(let* (")
+              (for decl (.kids (kid n 0))
+                (push-str! (mut out) (local p s decl)))
+              (push-str! (mut out) ") "))
+          (str/format! (mut out) "{} " (statement p s n))))
+    (push-str! (mut out) U)
+    (for i (range 0 (+ bindings 1)) (push-str! (mut out) ")"))
+    (finish! (mut out))))
+
+;;; A cursor while-loop advances its non-negative index on the last
+;;; statement of every non-breaking iteration. A nested scan may advance
+;;; the same index, so invalidate the tighter range after that loop.
+(defn one? [(n Node)] (-> bool)
+  (and (= (kind (unwrap n)) "Num") (= (q/literal (.text (unwrap n))) 1)))
+(defn advance [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> String)
+  (require (case (kind n) "PreInc" true "PostInc" true "Assignment" true false))
+  (let [k (kind n) x (resolve p s (kid n 0)) prev (.value x) id (.code prev)]
+    (require (and (= (.id (.v x)) (.cursor p)) (q/int? prev) (< (.hi prev) q/SAFE)))
+    (unless (or (= k "PreInc") (= k "PostInc"))
+      (require (= k "Assignment"))
+      (let [op (.text (kid n 1)) arg (unwrap (kid n 2))]
+        (if (= op "+=") (require (one? arg))
+            (let [truncated (= (kind arg) "BitOr")
+                  add (if truncated (unwrap (kid arg 0)) arg)]
+              (require (and (= op "=") (= (kind add) "Add")
+                            (= (resolve p s (kid add 0)) x) (one? (kid add 1))))
+              (when truncated
+                (require (and (< (.hi prev) q/MAX-I32)
+                              (= (kind (unwrap (kid arg 1))) "Num")
+                              (= (q/literal (.text (unwrap (kid arg 1)))) 0))))))))
+    (set! (.value x) (q/integer id 0 (+ (.hi prev) 1)))
+    (fmt "(set! {} (%fx-add/u {} 1))" id id)))
+
+(defn scan [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [test (unwrap (kid n 0)) block (kid n 1) tail (.advance p)]
+    (require (and (= (kind test) "Lt") (= (kind block) "Block")))
+    (let [list (kid block 0) count (len (.kids list)) x (resolve p s (kid test 0))
+          key (.id (.v x)) outer (= (.cursor p) "")]
+      (require (and (> count 0) (not (.local x)) (> (.writes x) 0)
+                    (or (not outer) (and (= (.type (.value x)) "") (= (.next p) "")))
+                    (or outer (= (.cursor p) key))))
+      (when outer
+        (set! (.cursor p) key)
+        (set! (.mode x) "unsigned"))
+      (let [prev (kernel/read-slot p x true) id (.code prev)
+            limit (expression p s (kid test 1) true) last (kid list (- count 1))]
+        (require (and (q/int? prev) (>= (.lo prev) 0) (q/int? limit) (> (.hi limit) 0)
+                      (= (kind last) "ExprStmt")))
+        (set! (.advance p) (.lo (unwrap (kid last 0))))
+        (set! (.value x) (q/between id 0 (- (.hi limit) 1)
+            (if (= (.bound limit) "") "" (fmt "(%fx-sub/u {} 1)" (.bound limit)))))
+        (let [result (body p s block (.hi limit)
+                           (fmt "() ((not (%fx-lt/u {} {})) {})" id (.code limit) U))]
+          (set! (.value x) (q/integer id 0 (max (.hi prev) (.hi (.value x)))))
+          (set! (.advance p) tail)
+          result)))))
+
+;;; Every back edge in a cursor walk crosses a test against a bounded
+;;; word. Between two successful tests each syntactic increment executes
+;;; at most once, even across nested scans. Their sum is the extra range
+;;; required after the last test. No assumption of forward progress or
+;;; of a well-formed input string is needed.
+(defn walk [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [test (unwrap (kid n 0)) (mut first) test]
+    (while (= (kind first) "And") (set! first (unwrap (kid first 0))))
+    (require (= (kind first) "Lt"))
+    (let [x (resolve p s (kid first 0)) key (.id (.v x))]
+      (when (= (.cursor p) "")
+        (require (and (not (.local x)) (> (.writes x) 0) (= (.type (.value x)) "")))
+        (set! (.cursor p) key)
+        (set! (.mode x) "unsigned")
+        (let [start (kernel/read-slot p x true)]
+          (require (q/int? start))
+          (set! (.value x) (q/integer (.code start) 0 (* 2 q/MAX-WORD)))))
+      (require (= (.cursor p) key))
+      (let [limit (expression p s (kid first 1) true)]
+        (require (and (q/int? limit) (<= (.hi limit) q/MAX-WORD))))
+      (let [guard (q/condition (expression p s test true))]
+        (body p s (kid n 1) q/SAFE (fmt "() ((not {}) {})" guard U))))))
+
+;;; One guarded append in a counted loop can grow geometrically. Reserve
+;;; a single slot, not the full length of an input scanned by a filter.
+;;; No array loads or other guest calls can observe intermediate changes.
+(defn push-value [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [target (resolve p s (kid (unwrap (kid n 0)) 0)) id (.id (.v target))
+        limit (.append-limit p) value (expression p s (kid (kid (kid n 1) 0) 0) false)]
+    (require (and (.appending p) (= (.loops p) 1) (!= limit "")
+                  (not (.local target)) (= (.writes target) 0) (= (.type (.value target)) "")
+                  (or (q/int? value) (q/bool? value))))
+    (let [push (fast/original (.u p) "Array.prototype" "push")]
+      (if (= (.append-index p) "")
+          (do
+            (kernel/check p (h3 op/ReserveAppend id "1" push))
+            (kernel/check p (fmt "(%fx-le/u (%fx-add/u {} {}) 4294967295)" (h1 op/Length id) limit))
+            (fmt "(%js-push-one {} {} {} {} js-array-guard 0 0)" (+ (* op/PushOne 8) 2)
+                 id (.code value) push))
+          (let [elements (fmt "(%js-elements {} js-array-guard)" id)]
+            ;; No callback can observe a partially initialized tail. Store
+            ;; the checked immediate values, then publish the length once.
+            (kernel/check p (h3 op/ReserveAppend id limit push))
+            (kernel/check p elements)
+            (let [base (kernel/input p "first" (h1 op/Length id))
+                  data (kernel/input p "target" elements)]
+              (str/format! (mut (.outputs p)) "(%js-commit-output!/u {} (%fx-add/u {} {}))"
+                           id base (.append-count p))
+              (fmt "(%js-store-immediate!/u {} (%fx-add/u {} {}) {})"
+                   data base (.append-index p) (.code value))))))))
+
+(defn statement [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [boundary (case (kind n) "For" true "While" true "Block" true "If" true false)]
+    (when boundary (set! (.block p) (+ (.block p) 1)))
+    (let [text (lower p s n)]
+      (when boundary (set! (.block p) (+ (.block p) 1)))
+      text)))
+(defn lower [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> String)
+  (case (kind n)
+    "For" (counted p n)
+    "Block" (statements p (b/scope (.u p) n) (kid n 0))
+    "None" U
+    "Empty" U
+    "While" (cond
+                (.walking p) (walk p s n)
+                (or (!= (.cursor p) "")
+                    (and (= (.next p) "") (= (kind (unwrap (kid n 0))) "Lt")))
+                  (scan p s n)
+                :else
+                ;; No trip-count proof for a general numeric predicate.
+                ;; The body may still use unboxed loop-carried doubles.
+                (let [test (q/condition (expression p s (kid n 0) false))]
+                  (body p s (kid n 1) q/SAFE (fmt "() ((not {}) {})" test U))))
+    "ExprStmt"
+      (let [expr (unwrap (kid n 0))]
+        (cond (and (not (.walking p)) (!= (.cursor p) "") (= (.lo expr) (.advance p))) (advance p s expr)
+              (and (= (kind expr) "CallExpr") (kernel/push? expr)) (push-value p s expr)
+              (and (= (kind expr) "CallExpr") (= (kind (unwrap (kid expr 0))) "Member"))
+                (dispatch/mutate p s expr (dispatch/mutator p expr false))
+              (= (kind expr) "CallExpr") (col/call p s expr)
+              :else (update p s expr)))
+    "If" (let [test (q/condition (expression p s (kid n 0) false))
+               consequent (statement p s (kid n 1))]
+           (set! (.block p) (+ (.block p) 1))
+           (fmt "(if {} {} {})" test consequent (statement p s (kid n 2))))
+    "Continue" (do (require (and (= (.cursor p) "") (absent? (kid n 0)))) (set! (.continues p) true)
+                   (fmt "({} {})" (.next p) U))
+    "Break" (do (require (absent? (kid n 0))) (set! (.breaks p) true)
+                (fmt "({} {})" (.exit p) U))
+    (miss)))
+
+(defn body [(p (ptr Plan)) (s (ptr Scope)) (n Node) (count i64) (clause String)] (-> String)
+  (let [old-next (.next p) old-exit (.exit p) old-break (.breaks p) old-cont (.continues p)
+        old-count (.trips p)]
+    (set! (.next p) (fresh (.u p) "next")) (set! (.exit p) (fresh (.u p) "end"))
+    (set! (.continues p) false) (set! (.breaks p) false)
+    (set! (.trips p) (if (> old-count (/ q/SAFE (max 1 count))) q/SAFE (* old-count count)))
+    (let [block (statement p s n)
+          inner (if (.continues p) (fmt "(%block {} {})" (.next p) block) block)
+          loop-code (fmt "(do {} {})" clause inner)
+          out (if (.breaks p) (fmt "(%block {} {})" (.exit p) loop-code) loop-code)]
+      (set! (.next p) old-next) (set! (.exit p) old-exit)
+      (set! (.continues p) old-cont) (set! (.breaks p) old-break)
+      (set! (.trips p) old-count)
+      out)))
+
+(defn invariant [(p (ptr Plan)) (s (ptr Scope)) (node Node)] (-> String)
+  (let [n (unwrap node) k (kind n)]
+    (cond
+      (= k "Num")
+        (let [literal (q/literal (.text n))]
+          (require (>= literal 0))
+          (fmt "{}.0" literal))
+      (= k "Ident")
+        (let [x (resolve p s n) id (.id (.v x))]
+          (require (and (not (.local x)) (= (.writes x) 0)))
+          (kernel/prepare p "number" (fmt "(and (or (fixnum? {}) (flonum? {})) (inexact {}))" id id id)))
+      (case k "Add" true "Sub" true "Mul" true "Div" true false)
+        (let [a (invariant p s (kid n 0)) b (invariant p s (kid n 1))]
+          (kernel/prepare p "bound"
+            (fmt "(and {} {} ({} (%flonum-check {}) (%flonum-check {})))" a b (mach/real-op k) a b)))
+      :else (miss))))
+
+;;; A Math call in a counted test is invariant only if its identity
+;;; and the primitive types of all inputs are stable for the whole loop.
+(defn limit-of [(p (ptr Plan)) (s (ptr Scope)) (node Node)] (-> Value)
+  (block :done
+    (let [n (unwrap node)]
+      (when (= (kind n) "CallExpr")
+        (let [callee (unwrap (kid n 0)) args (.kids (kid (kid n 1) 0))]
+          (when (and (= (kind callee) "Member") (dispatch/math? s callee) (= (len args) 1))
+            (let [name (.text (kid callee 1))
+                  method (case name "floor" "floor" "ceil" "ceiling" "trunc" "truncate" "")]
+              (when (!= method "")
+                (let [x (invariant p s (get args 0))
+                      checked (kernel/prepare p "count" (fmt "(and {} (%js-loop-index ({} {})))" x method x))]
+                  (kernel/check p (h1 op/StandardMath (lit name)))
+                  (kernel/check p checked)
+                  (return-from :done (q/between (fmt "(%fixnum/u {})" checked) 0 q/MAX-WORD checked))))))))
+      (expression p s n true))))
+
+(defn early-exit? [(n Node)] (-> bool)
+  (block :done
+    (when (or (= (kind n) "Break") (= (kind n) "Continue")) (return-from :done true))
+    (for kid (.kids n) (when (early-exit? kid) (return-from :done true)))
+    false))
+(defn unconditional? [(n Node)] (-> bool)
+  (block :done
+    (when (= (kind n) "ExprStmt")
+      (let [expr (unwrap (kid n 0))]
+        (return-from :done (and (= (kind expr) "CallExpr") (kernel/push? expr)))))
+    (when (= (kind n) "Block")
+      (for item (.kids (kid n 0))
+        (when (unconditional? item) (return-from :done true))))
+    false))
+
+(defn counted [(p (ptr Plan)) (n Node)] (-> String)
+  (let [s (b/scope (.u p) n) init (kid n 0) test (unwrap (kid n 1)) step (unwrap (kid n 2))
+        inclusive (= (kind test) "Le")]
+    (require (and (= (kind init) "LetInit") (= (len (.kids (kid init 0))) 1)
+                  (or inclusive (= (kind test) "Lt"))
+                  (or (= (kind step) "PostInc") (= (kind step) "PreInc")
+                      (and (= (kind step) "Assignment") (= (.text (kid step 1)) "+=")))))
+    (let [d (kid (kid init 0) 0) var (resolve p s (kid d 0)) id (.id (.v var))
+          lhs (unwrap (kid test 0)) shifted (= (kind lhs) "Add")
+          offset (if shifted (do (require (= (kind (kid lhs 1)) "Num")) (constant p (kid lhs 1))) (q/exact 0))]
+      (require (and (q/known? offset) (>= (.lo offset) 0) (<= (.hi offset) q/MAX-WORD)
+                    (= var (resolve p s (if shifted (kid lhs 0) lhs))) (= var (resolve p s (kid step 0)))
+                    (= (.writes var) 0) (not (.captured (.v var)))))
+      (let [start (expression p s (kid d 1) true)
+            stop (limit-of p s (kid test 1))
+            end (if shifted
+                  (do (require (and (q/int? stop) (>= (.lo stop) 0)))
+                      (q/between (fmt "(%fx-sub/u {} {})" (.code stop) (.code offset))
+                         (- (.lo stop) (.lo offset)) (- (.hi stop) (.lo offset))
+                         (if (= (.bound stop) "") "" (fmt "(%fx-sub/u {} {})" (.bound stop) (.code offset)))))
+                  stop)
+            delta (if (= (kind step) "Assignment") (expression p s (kid step 2) true) (q/exact 1))
+            last (- (.hi end) (if inclusive 0 1))
+            bound (if (= (.bound end) "") ""
+                    (if inclusive (.bound end) (fmt "(%fx-sub/u {} 1)" (.bound end))))]
+        (require (and (q/int? start) (q/int? end) (q/int? delta) (> (.lo delta) 0)
+                      (<= (+ last (.hi delta)) q/SAFE) (<= (.lo start) last)))
+        ;; A loop with stride d visits only start + k*d. Rounding its last
+        ;; index down to that progression proves adjacent unrolled accesses.
+        (let [first (.lo start) stride (.lo delta) count (+ 1 (/ (- last first) stride))
+              align (and (q/known? start) (q/known? delta) (> stride 1))
+              hi (if align (+ first (* (- count 1) stride)) last)
+              limit (if (and align (!= bound ""))
+                         (fmt "(%fx-add/u {} (%fx-mul/u {} (quotient (%fx-sub/u {} {}) {})))"
+                              first stride bound first stride)
+                         bound)]
+          (when (.appending p)
+            (require (and (>= first 0) (<= (.hi end) q/MAX-WORD)))
+            (when (and (not shifted) (not inclusive) (q/known? start) (= first 0)
+                       (q/known? delta) (= stride 1) (>= (.lo end) 0)
+                       (or (q/known? end)
+                           (and (!= (.bound end) "")
+                                (let [test-end (unwrap (kid test 1))]
+                                  (or (and (= (kind test-end) "Ident")
+                                           (= (.writes (resolve p s test-end)) 0))
+                                      (and (= (kind test-end) "CallExpr")
+                                           (= (kind (unwrap (kid test-end 0))) "Member")
+                                           (dispatch/math? s (unwrap (kid test-end 0)))
+                                           (case (.text (kid (unwrap (kid test-end 0)) 1))
+                                             "floor" true "trunc" true "ceil" true false))))))
+                       (unconditional? (kid n 3)) (not (early-exit? (kid n 3))))
+              (set! (.append-index p) id)
+              (set! (.append-count p) (if (q/known? end) (q/num (.lo end)) (.code end))))
+            (set! (.append-limit p) (if inclusive (fmt "(%fx-add/u {} 1)" (q/upper end)) (q/upper end))))
+          (set! (.value var) (q/between id first hi limit))
+          (let [scalar (body p s (kid n 3) count
+                        (fmt "(({} (%fixnum/u {}) (%fx-add/u {} {}))) ((not ({} {} {})) {})"
+                             id (.code start) id (.code delta) (mach/exact-test (kind test)) id (.code end) U))]
+            (if (and (not shifted) (q/known? delta) (= stride 1))
+                (vec/attempt p s (kid n 3) (.v var) (unwrap (kid test 1)) start end inclusive scalar)
+                scalar)))))))
+
+(defn attempt [(p (ptr Plan)) (s (ptr Scope)) (n Node) (fallback String)] (-> String)
+  (let [buf (esc/push!)]
+    (if (= (esc/_setjmp buf) 0)
+        (do
+          (set! (.entry p) s)
+          (kernel/collect p s n)
+          (let [result (kernel/finish p (statement p s n) fallback)]
+            (esc/pop!) result))
+        (do (esc/pop!) fallback))))
+
+(defn version [(p (ptr Plan)) (s (ptr Scope)) (n Node) (fallback String)] (-> String)
+  (let [result (attempt p s n fallback)]
+    (if (and (.flexible p) (= result fallback))
+        (let [small (kernel/new-plan (.u p))]
+          (set! (.narrow small) true)
+          (set! (.lane small) (.lane p))
+          (set! (.dense small) (.dense p))
+          (set! (.columnar small) (.columnar p))
+          (set! (.integral-fields small) (.integral-fields p))
+          (set! (.walking small) (.walking p))
+          (let [out (attempt small s n fallback)]
+            (set! (.ordinary p) (or (.ordinary p) (.ordinary small)))
+            (set! (.index-needed p) (or (.index-needed p) (.index-needed small)))
+            (set! (.alternatives p) (| (.alternatives p) (.alternatives small)))
+            out))
+        result)))
+
+(defn optimize [(u (ptr Unit)) (s (ptr Scope)) (n Node) (fallback String)] (-> String)
+  (if (or (not (.optimizing u)) (.compact u) (.dynamic u) (.embedded u)
+          (and (!= (kind n) "While") (!= (kind (kid n 0)) "LetInit")))
+      fallback
+      ;; Try each additional layout once. The number of versions is
+      ;; linear in the number of element kinds, even with aliased inputs.
+      (let [p (kernel/new-plan u) (mut out) (version p s n fallback)]
+        (for e (range 0 infer/LANES)
+          (when (!= (& (.alternatives p) (<< 1 e)) 0)
+            (let [other (kernel/new-plan u)]
+              (set! (.lane other) e)
+              (set! out (version other s n out)))))
+        (when (.ordinary p)
+          (for e (range kernel/BOOL-ARRAY 0)
+            (let [other (kernel/new-plan u)]
+              (set! (.dense other) e)
+              (set! out (version other s n out))
+              ;; If values from a dense array feed subscripts, prove
+              ;; closure under every store before removing the checks.
+              (when (.index-needed other)
+                (let [indices (kernel/new-plan u)]
+                  (set! (.dense indices) kernel/INDEX-ARRAY)
+                  (set! out (version indices s n out)))))))
+        (when (= out fallback)
+          (let [records (kernel/new-plan u)]
+            (set! (.columnar records) true)
+            (set! out (version records s n fallback))
+            (when (and (= out fallback) (.retry-fields records))
+              (let [words (kernel/new-plan u)]
+                (set! (.columnar words) true)
+                (set! (.integral-fields words) true)
+                (set! out (version words s n fallback))))))
+        (when (and (= out fallback) (= (kind n) "For"))
+          (set! out (translations/attempt u s n fallback)))
+        (when (and (= out fallback) (= (kind n) "While"))
+          (let [walk (kernel/new-plan u)]
+            (set! (.walking walk) true)
+            (set! out (attempt walk s n fallback))
+            (when (= out fallback)
+              (let [records (kernel/new-plan u)]
+                (set! (.walking records) true)
+                (set! (.columnar records) true)
+                (set! out (attempt records s n fallback))))))
+        out)))

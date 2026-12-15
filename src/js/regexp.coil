@@ -1,0 +1,343 @@
+;;; ECMAScript literal early errors. Check the grammar before lowering the
+;;; script, even for literals inside functions that will never be called.
+;;; The matcher remains responsible for compiling the validated pattern.
+(module js.regexp)
+(import "coil.alloc" :use [box!])
+(import "hl.rt" :use [value-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str :use [Rune])
+(import "js.text" :use [byte digit buffer strings fail fmt])
+(import "js.grammar" :use [Node])
+(import "js.bind" :use [Unit])
+(import "js.source" :as src)
+(import "js.properties" :as props)
+
+(defstruct Pattern
+  [(input String) (at i64) (base i64) (unit (ptr Unit))
+   (unicode bool) (sets bool) (named bool) (groups i64)
+   (names (ArrayList String)) (refs (ArrayList String))])
+
+(defn invalid [(p (ptr Pattern)) (message String)] (-> never)
+  (let [u (.unit p)]
+    (fail (.file u) (.source u) (+ (.base p) (.at p))
+          (fmt "SyntaxError: invalid regular expression: {}" message))))
+(defn peek [(p (ptr Pattern))] (-> i64)
+  (if (>= (.at p) (len (.input p))) -1 (byte (.input p) (.at p))))
+(defn step [(p (ptr Pattern))] (-> void) (set! (.at p) (+ (.at p) 1)) 0)
+(defn ahead? [(p (ptr Pattern)) (token String)] (-> bool)
+  ;; A byte prefix can end inside a non-ASCII scalar.
+  (starts-with? (sub (.input p) (.at p) (len (.input p))) token))
+(defn take? [(p (ptr Pattern)) (token String)] (-> bool)
+  (if (ahead? p token) (do (set! (.at p) (+ (.at p) (len token))) true) false))
+(defn expect [(p (ptr Pattern)) (token String)] (-> void)
+  (unless (take? p token) (invalid p (fmt "expected '{}'" token))) 0)
+(defn among? [(c i64) (chars String)] (-> bool)
+  (block :found
+    (for b (cast (slice u8) chars) (when (= (cast i64 b) c) (return-from :found true)))
+    false))
+(defn decimal? [(c i64)] (-> bool) (and (>= c 48) (<= c 57)))
+(defn alpha? [(c i64)] (-> bool)
+  (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))))
+(defn point [(p (ptr Pattern))] (-> i64)
+  (let [pos (.at p) s (.input p) c (peek p)]
+    (when (< c 0) (invalid p "unexpected end of pattern"))
+    (if (< c 128) (do (step p) c)
+      (do (set! (.at p) (next-boundary s pos))
+          (cast i64 (.value (rune-at s pos)))))))
+
+;;; Pass one supplies the grammar parameters N and NCapturingParens.
+;;; Both can affect the interpretation of escapes before the first group.
+(defn count-captures [(p (ptr Pattern))] (-> void)
+  (let [(mut depth) 0]
+    (while (>= (peek p) 0)
+      (let [c (point p)]
+        (cond (= c 92) (do (point p) 0)
+              (and (= c 91) (or (.sets p) (= depth 0))) (do (set! depth (+ depth 1)) 0)
+              (and (= c 93) (> depth 0)) (do (set! depth (- depth 1)) 0)
+              (and (= depth 0) (= c 40))
+                (let [named (and (ahead? p "?<") (not (or (ahead? p "?<=") (ahead? p "?<!"))))]
+                  (when named (set! (.named p) true))
+                  (when (or named (not (ahead? p "?"))) (set! (.groups p) (+ (.groups p) 1))) 0)
+              :else 0))))
+  (set! (.at p) 0) 0)
+
+(defn hex [(p (ptr Pattern)) (width i64)] (-> i64)
+  (block :read
+    (let [start (.at p) (mut v) 0]
+      (for i (range 0 width)
+        (let [d (digit (peek p))]
+          (when (< d 0) (set! (.at p) start) (return-from :read -1))
+          (step p) (set! v (+ (* 16 v) d))))
+      v)))
+
+(defn unicode-escape [(p (ptr Pattern)) (wide bool)] (-> i64)
+  (if (and wide (take? p "{"))
+      (let [(mut v) 0 start (.at p)]
+        (while (>= (digit (peek p)) 0)
+          (set! v (+ (* v 16) (digit (peek p))))
+          (when (> v 1114111) (invalid p "code point out of range"))
+          (step p))
+        (when (= start (.at p)) (invalid p "empty Unicode escape"))
+        (expect p "}") v)
+      (let [v (hex p 4) end (.at p)]
+        (when (and wide (< v 0)) (invalid p "invalid Unicode escape"))
+        (if (and wide (>= v 55296) (<= v 56319) (take? p "\\u"))
+            (let [trail (hex p 4)]
+              (if (and (>= trail 56320) (<= trail 57343))
+                  (+ 65536 (* (- v 55296) 1024) (- trail 56320))
+                  (do (set! (.at p) end) v)))
+            v))))
+
+(defn group-name [(p (ptr Pattern))] (-> String)
+  (let [(mut text) (buffer)]
+    (while (not (take? p ">"))
+      (let [cp (if (take? p "\\") (do (expect p "u") (unicode-escape p true)) (point p))
+            r (match (Rune::new (cast u32 cp)) (Some [r] r) (None [] (invalid p "surrogate in group name")))]
+        (unless (src/name-part? r (= (len text) 0)) (invalid p "invalid capture name"))
+        (push-rune! (mut text) r)))
+    (when (= (len text) 0) (invalid p "empty capture name"))
+    (finish! (mut text))))
+
+(defn known? [(names (ArrayList String)) (name String)] (-> bool)
+  (block :found
+    (for existing names (when (= existing name) (return-from :found true)))
+    false))
+
+(defn flags [(p (ptr Pattern)) (allowed String) (initial i64)] (-> i64)
+  (let [(mut mask) initial]
+    (while (among? (peek p) allowed)
+      (let [bit (<< 1 (- (peek p) 97))]
+        (when (!= (& mask bit) 0) (invalid p "duplicate flag"))
+        (set! mask (| mask bit)) (step p)))
+    mask))
+
+;;; An atom returns its code point or the class of values it may match.
+;;; A string property cannot be complemented, even if a subtraction
+;;; later makes the set empty.
+(const CLASS -1)
+(const STRINGS -2)
+(const BOUNDARY -3)
+
+(defn property-name [(p (ptr Pattern))] (-> String)
+  (let [start (.at p)]
+    (while (or (alpha? (peek p)) (decimal? (peek p)) (= (peek p) 95)) (step p))
+    (sub (.input p) start (.at p))))
+(defn property [(p (ptr Pattern)) (negative bool)] (-> i64)
+  (expect p "{")
+  (let [key (property-name p) (mut result) CLASS]
+    (cond (take? p "=")
+            (let [v (property-name p)]
+              (unless (cond (or (= key "gc") (= key "General_Category")) (props/category? v)
+                            (case key "sc" true "scx" true "Script" true "Script_Extensions" true false)
+                              (props/script? v)
+                            :else false)
+                (invalid p "invalid Unicode property value")) 0)
+          (or (props/category? key) (props/binary? key)) 0
+          (and (.sets p) (not negative) (props/strings? key)) (do (set! result STRINGS) 0)
+          :else (invalid p "invalid Unicode property"))
+    (expect p "}") result))
+(defn decimal [(p (ptr Pattern))] (-> i64)
+  ;; Only the comparison with the finite capture count needs a number.
+  (let [(mut n) 0]
+    (while (decimal? (peek p))
+      (when (<= n 2147483647) (set! n (+ (* n 10) (- (peek p) 48))))
+      (step p))
+    n))
+
+(defn character-escape [(p (ptr Pattern)) (inside bool)] (-> i64)
+  (let [c (point p) u (.unicode p)]
+    (cond
+      (among? c "dDsSwW") CLASS
+      (and (not inside) (among? c "bB")) BOUNDARY
+      (and inside (= c 98)) 8
+      (= c 102) 12 (= c 110) 10 (= c 114) 13 (= c 116) 9 (= c 118) 11
+      (and u (among? c "pP")) (property p (= c 80))
+      (and (or (.named p) u) (= c 107))
+        (do (when inside (invalid p "named reference in character class"))
+            (expect p "<") (push! (mut (.refs p)) (group-name p)) CLASS)
+      (decimal? c)
+        (let [pos (.at p)]
+          (cond
+            (and (= c 48) (not (decimal? (peek p)))) 0
+            (and (not inside) (!= c 48)
+                 (do (set! (.at p) (- pos 1)) (<= (decimal p) (.groups p)))) CLASS
+            u (invalid p "invalid decimal escape")
+            (> c 55) (do (set! (.at p) pos) c)
+            :else
+              (let [(mut v) (- c 48)]
+                (set! (.at p) pos)
+                (for i (range 0 (if (< c 52) 2 1))
+                  (unless (among? (peek p) "01234567") (break))
+                  (set! v (+ (* v 8) (- (peek p) 48))) (step p))
+                v)))
+      (= c 117)
+        (let [v (unicode-escape p u)] (if (< v 0) c v))
+      (= c 120)
+        (let [v (hex p 2)]
+          (when (and (< v 0) u) (invalid p "invalid hexadecimal escape"))
+          (if (< v 0) c v))
+      (and (= c 99) (or (alpha? (peek p))
+                          (and inside (not u) (or (decimal? (peek p)) (= (peek p) 95)))))
+        (& (point p) 31)
+      (or (not u) (among? c "^$\\.*+?()[]{}|/") (and inside (= c 45))
+          (and inside (.sets p) (among? c "&!#%,:;<=>@~`"))) c
+      :else (invalid p "invalid character escape"))))
+
+(defn class-char [(p (ptr Pattern))] (-> i64)
+  (if (take? p "\\") (character-escape p true)
+    (let [c (point p)]
+      (when (and (.sets p) (or (among? c "()[]{}-/|")
+                            (and (= c (peek p)) (among? c "!#$%&*+,.:;<=>?@^`~"))))
+        (invalid p "reserved set punctuator"))
+      c)))
+
+(defn strings-operand [(p (ptr Pattern))] (-> i64)
+  (expect p "{")
+  (let [(mut width) 0 (mut result) CLASS]
+    (while true
+      (cond (or (ahead? p "|") (ahead? p "}"))
+              (do (when (!= width 1) (set! result STRINGS))
+                  (when (take? p "}") (break))
+                  (step p) (set! width 0) 0)
+            :else (do (when (< (class-char p) 0) (invalid p "expected a set string character"))
+                      (set! width (+ width 1)) 0)))
+    result))
+
+(defn set-operand [(p (ptr Pattern))] (-> i64)
+  (cond (take? p "[") (set-expression p)
+        (take? p "\\q") (strings-operand p)
+        :else (class-char p)))
+
+;;; Unicode sets use either union, intersection, or subtraction at each
+;;; nesting level. A range is a term of a union only.
+(defn set-expression [(p (ptr Pattern))] (-> i64)
+  (let [negative (take? p "^") (mut op) "" (mut first) true (mut strings) false]
+    (unless (ahead? p "]")
+      (while true
+        (let [lhs (set-operand p) (mut term) lhs]
+          (when (and (not (ahead? p "--")) (take? p "-"))
+            (when (or (= op "&&") (= op "--") (< lhs 0)) (invalid p "invalid character range"))
+            (let [rhs (set-operand p)]
+              (when (< rhs lhs) (invalid p "invalid character range")))
+            (set! op "union") (set! term CLASS))
+          (cond first (do (set! strings (= term STRINGS)) (set! first false) 0)
+                (= op "&&") (do (set! strings (and strings (= term STRINGS))) 0)
+                (= op "union") (do (set! strings (or strings (= term STRINGS))) 0)
+                :else 0)
+          (when (ahead? p "]") (break))
+          (let [next (cond (take? p "&&") "&&" (take? p "--") "--" :else "union")]
+            (when (and (= next "&&") (ahead? p "&")) (invalid p "invalid intersection"))
+            (when (and (!= op "") (!= next op)) (invalid p "mixed set operators"))
+            (set! op next)))))
+    (expect p "]")
+    (when (and negative strings) (invalid p "cannot complement a set of strings"))
+    (if strings STRINGS CLASS)))
+
+(defn character-class [(p (ptr Pattern))] (-> void)
+  (if (.sets p) (do (set-expression p) 0)
+    (do
+      (take? p "^")
+      (while (not (take? p "]"))
+        (let [first (class-char p)]
+          (when (and (not (ahead? p "-]")) (take? p "-"))
+            (let [last (class-char p)]
+              (if (or (< first 0) (< last 0))
+                  (when (.unicode p) (invalid p "character set used as range endpoint"))
+                  (when (> first last) (invalid p "range out of order"))))))) 0)) 0)
+;;; Counted repetitions have unbounded decimal endpoints. Compare their
+;;; significant digits directly so large endpoints do not overflow.
+(defn digits [(p (ptr Pattern))] (-> String)
+  (while (take? p "0") 0)
+  (let [start (.at p)]
+    (while (decimal? (peek p)) (step p))
+    (sub (.input p) start (.at p))))
+(defn greater? [(a String) (b String)] (-> bool)
+  (block :cmp
+    (unless (= (len a) (len b)) (return-from :cmp (> (len a) (len b))))
+    (for i (range 0 (len a))
+      (unless (= (byte a i) (byte b i)) (return-from :cmp (> (byte a i) (byte b i)))))
+    false))
+
+(defn quantifier? [(p (ptr Pattern))] (-> bool)
+  (block :done
+    (when (among? (peek p) "*+?") (step p) (return-from :done true))
+    (let [start (.at p)]
+      (when (and (take? p "{") (decimal? (peek p)))
+        (let [lo (digits p)]
+          (when (take? p "}") (return-from :done true))
+          (when (take? p ",")
+            (when (take? p "}") (return-from :done true))
+            (let [hi (digits p)]
+              (when (take? p "}")
+                (when (greater? lo hi) (invalid p "quantifier range out of order"))
+                (return-from :done true))))))
+      (set! (.at p) start) false)))
+
+(defn group [(p (ptr Pattern))] (-> bool)
+  (let [(mut repeat) true]
+    (when (take? p "?")
+      (cond
+        (take? p ":") 0
+        (or (take? p "<=") (take? p "<!")) (do (set! repeat false) 0)
+        (or (take? p "=") (take? p "!")) (do (set! repeat (not (.unicode p))) 0)
+        (take? p "<")
+          (let [name (group-name p)]
+            (when (known? (.names p) name) (invalid p "duplicate capture name"))
+            (push! (mut (.names p)) name) 0)
+        :else
+          (let [added (flags p "ims" 0)]
+            (if (take? p "-")
+                (when (= (flags p "ims" added) 0) (invalid p "empty flag list"))
+                (when (= added 0) (invalid p "invalid group")))
+            (expect p ":") 0)))
+    (disjunction p)
+    (expect p ")")
+    repeat))
+
+(defn atom [(p (ptr Pattern))] (-> bool)
+  (cond
+    (take? p "[") (do (character-class p) true)
+    (take? p "(") (group p)
+    (take? p "\\") (!= (character-escape p false) BOUNDARY)
+    (or (take? p "^") (take? p "$")) false
+    (and (.unicode p) (among? (peek p) "{}]")) (invalid p "unescaped syntax character")
+    :else (do (point p) true)))
+
+(defn disjunction [(p (ptr Pattern))] (-> void)
+  ;; Names on different alternatives cannot both be reached. A later
+  ;; term outside this disjunction conflicts with names on every arm.
+  (let [prefix (len (.names p)) (mut other) (strings)]
+    (while (and (>= (peek p) 0) (not (ahead? p ")")))
+      (if (take? p "|")
+          (do (while (> (len (.names p)) prefix)
+                (push! (mut other) (get (.names p) (- (len (.names p)) 1)))
+                (pop! (mut (.names p)))) 0)
+          (do
+            (when (quantifier? p) (invalid p "nothing to repeat"))
+            (let [repeat (atom p)]
+              (when (quantifier? p)
+                (unless repeat (invalid p "quantified assertion"))
+                (take? p "?"))) 0)))
+    (for name other (push! (mut (.names p)) name))) 0)
+
+(defn validate [(u (ptr Unit)) (n Node) (pat String) (options String)] (-> void)
+  (let [p (box! (value-allocator) Pattern (zeroed Pattern))
+        unicode (contains? options "u") sets (contains? options "v")]
+    (set! (.unit p) u)
+    (set! (.input p) options)
+    (set! (.base p) (+ (.lo n) (len pat) 2))
+    (flags p "dgimsuvy" 0)
+    (when (or (!= (.at p) (len options)) (and unicode sets)) (invalid p "invalid flags"))
+    (set! (.at p) 0)
+    (set! (.base p) (+ (.lo n) 1))
+    (set! (.unicode p) (or unicode sets))
+    (set! (.sets p) sets)
+    (set! (.input p) pat)
+    (set! (.names p) (strings))
+    (set! (.refs p) (strings))
+    (when (or (contains? pat " ") (contains? pat " ")) (invalid p "line terminator"))
+    (count-captures p)
+    (disjunction p)
+    (when (!= (.at p) (len pat)) (invalid p "unmatched parenthesis"))
+    (for name (.refs p)
+      (unless (known? (.names p) name) (invalid p "unknown capture name")))) 0)

@@ -1,0 +1,312 @@
+;;; Select guarded operations, retaining the ordinary host call ABI. All
+;;; operands are evaluated in JS order before the fast/slow decision.
+(module js.intrinsics)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "js.bind" :as b :use [Unit Scope fresh])
+(import "js.grammar" :use [Node])
+(import "js.text" :use [fmt lit kind kid unwrap decoded buffer strings join])
+(import "js.emit" :use [GLOBAL U h0 h1 h2 h3 h4 host bind1 nullish])
+(import "js.enumeration" :as enum)
+(import "js.ops" :as op)
+(import "js.predicates" :as pred)
+(import "js.numtests" :as ints)
+(import "js.machine" :as mach)
+(import "js.dependencies" :as deps)
+(import "js.refs" :as r :use [Ref site])
+(import "js.expr" :as x)
+(import "js.locations" :as loc)
+
+(defn enabled? [(u (ptr Unit))] (-> bool)
+  (and (.optimizing u) (not (.dynamic u)) (not (.embedded u))))
+
+(defn shared [(u (ptr Unit)) (key String) (code String)] (-> String)
+  (let [label (fmt "intrinsic:{}" key)]
+    (match (get (.names u) label)
+      (Some [id] id)
+      (None [] (let [id (b/constant u code)] (set! (mut (.names u)) label id) id)))))
+
+(defn original [(u (ptr Unit)) (owner String) (name String)] (-> String)
+  (deps/intrinsic! (mut (.needs u)) owner name)
+  (case owner
+    "-" "0"
+    "empty" "\"\""
+    "hashes" (shared u owner (h0 op/HashCounter))
+    "descriptor" (shared u owner (h0 op/DescriptorLayout))
+    "regexp" (shared u owner (h0 op/RegExpGuard))
+    (if (starts-with? owner "js-") owner
+      (let [path (fmt "{}.{}" owner name)]
+        (shared u path (h1 op/IntrinsicValue (lit path)))))))
+
+(defn pristine [(u (ptr Unit)) (name String)] (-> String)
+  (shared u (fmt "global:{}" name) (h1 op/IntrinsicValue (lit name))))
+
+(defn conversion? [(name String) (arity i64)] (-> bool)
+  (if (= name "parseInt") (or (= arity 1) (= arity 2))
+    (and (= arity 1) (case name "String" true "Number" true "Boolean" true false))))
+
+(defn conversion [(u (ptr Unit)) (name String) (fn String) (a String)
+                  (b String) (fallback String)] (-> String)
+  (let [intrinsic (pristine u name)
+        code (case name
+               "String" (fmt "(%js-string-call {} {} js-undefined {} {} js-units 0)"
+                             (+ (* 8 op/Call) 3) fn a intrinsic)
+               "Boolean" (h1 op/Truthy a)
+               "Number" (fmt "(if (or (fixnum? {}) (flonum? {})) {} {})"
+                             a a a (h1 op/NumberValue a))
+               (h2 op/ParseInt a b))]
+    (fmt "(if (eq? {} {}) {} {})" fn intrinsic code fallback)))
+
+(defn convert-call [(u (ptr Unit)) (s (ptr Scope)) (callee Node) (args Node)] (-> String)
+  (block :done
+    (let [items (.kids (kid args 0)) name (.text callee)]
+      (unless (and (enabled? u) (conversion? name (len items))) (return-from :done ""))
+      (for item items (when (= (kind item) "Spread") (return-from :done "")))
+      (let [two (= (len items) 2) fn (fresh u "fn") a (fresh u "value")
+            b (if two (fresh u "radix") U)
+            slow (if two (h4 op/Call fn U a b) (h3 op/Call fn U a))]
+        (fmt "(let* (({} {})({} {}){}) {})" fn (x/expr u s callee) a (x/expr u s (get items 0))
+             (if two (fmt "({} {})" b (x/expr u s (get items 1))) "")
+             (conversion u name fn a b slow))))))
+
+(defn method-read [(r Ref)] (-> String)
+  (fmt "(%js-method {} {} {} 0 0 0 0)" (+ (* 8 op/GetName) 2) (.base r) (.key r)))
+
+;;; A fresh array consumed solely by .length or [0] need not escape.
+;;; Probes also check the iterator and next identities. Keep the source
+;;; evaluation outside the guard and run the complete protocol on a miss.
+(defn projection [(length bool) (array String)] (-> String)
+  (if length (h1 op/Length array) (h2 op/Get array "0")))
+(defn measure [(length bool) (value String)] (-> String)
+  (if length (fmt "(%js-spread-length {} js-array-guard)" value)
+      (fmt "(%js-spread-first {} js-array-guard js-units)" value)))
+
+(defn from-read [(u (ptr Unit)) (s (ptr Scope)) (n Node) (length bool)] (-> String)
+  (block :done
+    (let [callee (unwrap (kid n 0)) items (.kids (kid (kid n 1) 0))]
+      (unless (and (= (kind callee) "Member") (= (.text (kid callee 1)) "from")
+                   (!= (kind (kid callee 1)) "PrivateName") (!= (kind (kid callee 0)) "Super")
+                   (not (x/chain? n)) (= (len items) 1) (!= (kind (get items 0)) "Spread"))
+        (return-from :done ""))
+      (let [ref (r/address u s callee) ctor (.base ref) fn (fresh u "from") value (fresh u "input")
+            array (pristine u "Array")
+            from (original u "Array" "from")
+            fallback (projection length (h3 op/Call fn ctor value))]
+        (loc/at u s n (r/wrap ref
+          (fmt "(let* (({} {}) ({} {})) (or (and (eq? {} {}) (eq? {} {}) {}) {}))"
+               fn (method-read ref) value (x/expr u s (get items 0)) ctor array fn from
+               (measure length value) fallback)))))))
+
+(defn iterator-read [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (block :done
+    (let [key (kid n 1) length (= (kind n) "Member")]
+      (unless (and (enabled? u)
+                   (if length (= (.text key) "length") (and (= (kind key) "Num") (= (.text key) "0"))))
+        (return-from :done ""))
+      (let [obj (unwrap (kid n 0))]
+        (when (= (kind obj) "CallExpr") (return-from :done (from-read u s obj length)))
+        (unless (= (kind obj) "ArrayLit") (return-from :done ""))
+        (let [parts (.kids (kid obj 0))]
+          (unless (and (= (len parts) 1) (!= (kind (get parts 0)) "Hole")
+                       (= (kind (kid (get parts 0) 0)) "Spread"))
+            (return-from :done ""))
+          (let [value (fresh u "input") source (x/expr u s (kid (kid (get parts 0) 0) 0))]
+            (bind1 value source (fmt "(or {} {})" (measure length value)
+              (projection length (h2 op/IteratorToArray value U))))))))))
+
+(defn key-method? [(name String) (arity i64)] (-> bool)
+  (case name "keys" (= arity 1) "hasOwnProperty" (= arity 1)
+             "hasOwn" (= arity 2) "call" (= arity 2) false))
+
+;; An absent entry (EOF) is distinct from a miss (DEFAULT). A miss
+;; does not run JavaScript. Keep the ordinary ownership test and the
+;; subsequent property read so conversions and accessors still run.
+(defn own-property [(obj String) (key String) (hint enum/Ordinal) (id String)] (-> String)
+  (let [ordinary (enum/property op/HasOwn obj key hint)]
+    (if (= id "") ordinary
+      (fmt "(begin (set! {} (%js-try-own {} {} js-cache)) (if (eq? {} (%js-temporal)) {} (not (eof-object? {}))))"
+           id obj key id ordinary id))))
+
+;; No original binding is assumed immutable. Even a call of the form
+;; someFunction.call(obj, key) must test both functions at the call site.
+(defn key-method [(u (ptr Unit)) (name String) (base String) (method String)
+                  (a String) (b String) (slow String) (mode i64) (hint enum/Ordinal) (id String)] (-> String)
+  (let [has (= name "hasOwnProperty") call (= name "call")
+        holder (cond has "Object.prototype" call "Function.prototype" :else "Object")
+        target (original u holder name)
+        guard (fmt "(eq? {} {})" method target)]
+    (cond
+      (= name "keys")
+        (fmt "(if {} {} {})" guard (h1 mode a) (if (= mode op/OwnKeyCount) (h1 op/Length slow) slow))
+      call (fmt "(if (and {} (eq? {} {})) {} {})" guard base
+                (original u "Object.prototype" "hasOwnProperty") (own-property a b hint id) slow)
+      has (fmt "(if {} {} {})" guard (own-property base a hint id) slow)
+      ;; Static Object.hasOwn must box or throw before coercing the key.
+      :else (fmt "(if (and {} (%js-object? {})) {} {})" guard a (own-property a b hint id) slow))))
+
+(defn key-call [(u (ptr Unit)) (ref Ref) (operands (ArrayList String)) (mode i64) (hint enum/Ordinal) (id String)] (-> String)
+  (let [two (= (len operands) 2) fn (fresh u "fn") a (fresh u "arg") b (fresh u "arg")
+        base (.base ref) slow (if two (h4 op/Call fn base a b) (h3 op/Call fn base a))
+        method (if (= (.name ref) "call")
+                 (let [guard (shared u "own-call-guard" (h0 op/OwnCallGuard))]
+                   ;; Resolve the method before evaluating user arguments.
+                   ;; A write to either function permanently retires the guard.
+                   (fmt "(if (and (eq? {} (%vector-ref/u {} 1)) (%vector-ref/u {} 0)) (%vector-ref/u {} 2) {})"
+                        base guard guard guard (method-read ref)))
+                 (method-read ref))]
+    (fmt "(let* (({} {}) ({} {}){}) {})" fn method a (get operands 0)
+         (if two (fmt " ({} {})" b (get operands 1)) "")
+         (key-method u (.name ref) base fn a b slow mode hint id))))
+
+(defn keys? [(n Node)] (-> bool)
+  (and (= (kind n) "CallExpr") (not (x/chain? n))
+    (let [callee (unwrap (kid n 0)) items (.kids (kid (kid n 1) 0))]
+      (and (= (kind callee) "Member") (= (.text (kid callee 1)) "keys")
+           (!= (kind (kid callee 0)) "Super") (!= (kind (kid callee 1)) "PrivateName")
+           (= (len items) 1) (!= (kind (get items 0)) "Spread")))))
+
+(defn keys [(u (ptr Unit)) (s (ptr Scope)) (call Node) (mode i64)] (-> String)
+  (let [ref (r/address u s (unwrap (kid call 0))) (mut operands) (strings)]
+    (push! (mut operands) (x/expr u s (kid (kid (kid call 1) 0) 0)))
+    (r/wrap ref (key-call u ref operands mode (zeroed enum/Ordinal) ""))))
+
+;; PushOne does its own lookup on a miss. Its value operand therefore
+;; precedes a possible getter. Only move a read that cannot throw or
+;; change across that getter. Mapped arguments can expose a parameter
+;; to user code even when no nested function captures it.
+(defn stable-argument? [(s (ptr Scope)) (node Node) (code String)] (-> bool)
+  (let [n (unwrap node)]
+    (and (>= (.lo n) 0)
+      (case (kind n)
+        "Num" true "Str" true "Null" true "True" true "False" true
+        "This" (not (.derived (b/receiver-scope s)))
+        "Ident"
+          (and (pred/local? s n) (> (.level s) 0)
+            (let [v (b/lookup s (.text n))]
+              (and (= (.level v) (.level s)) (= code (.id v))
+                   (not (.captured v)) (or (.strict s) (not (.uses-args (b/frame s)))))))
+        false))))
+
+(defn method [(u (ptr Unit)) (s (ptr Scope)) (ref Ref) (args Node)] (-> String)
+  (block :done
+    (let [items (.kids (kid args 0)) n (len items) name (.name ref) expected (mach/method-arity name)
+          read (method-read ref) base (.base ref) (mut operands) (strings)]
+      (when (> n 4) (return-from :done (x/invoke u s read base args)))
+      (for item items
+        (when (= (kind item) "Spread") (return-from :done (x/invoke u s read base args))))
+      (for item items (push! (mut operands) (x/expr u s item)))
+      (when (and (= name "push") (= n 1) (stable-argument? s (get items 0) (get operands 0)))
+        (return-from :done
+          (fmt "(%js-push-one {} {} {} {} js-array-guard 0 0)" (+ (* op/PushOne 8) 2)
+               base (get operands 0) (original u "Array.prototype" "push"))))
+      (when (key-method? name n)
+        (let [probe (.own-probe u)
+              id (if (and (= (.lo args) (.args probe)) (= (.hi args) (.end probe))) (.id probe) "")]
+          (return-from :done (key-call u ref operands op/OwnKeys (enum/ordinal u s (get items (- n 1))) id))))
+      (let [known (or (= n expected) (and (= expected -2) (<= n 2)))
+            prim (if known (mach/method-prim name) "%js-method-call")]
+        (when known
+          (let [holder (mach/method-holder name) aux (mach/method-aux name)]
+            (when (or (= expected -2) (= holder "Map.prototype") (= holder "Set.prototype"))
+              (while (< (len operands) 2) (push! (mut operands) U)))
+            (push! (mut operands) (original u holder name))
+            (push! (mut operands) (original u aux name))))
+        (while (< (len operands) 4) (push! (mut operands) U))
+        ;; A mutation of String.prototype permanently invalidates the
+        ;; guard. Capture the method before executing user arguments.
+        (let [method (if (and known (= (mach/method-holder name) "String.prototype")
+                              (!= name "slice"))
+                        (fmt "(%js-original-string-method {} {} {} {} {} 0 0)"
+                             (+ (* op/GetName 8) 2) base (.key ref) (original u "String.prototype" name)
+                             (shared u "utf16" (h0 op/StringGuard)))
+                        read)]
+          (fmt "({} {} {} {} {})" prim (+ (* op/Call 8) 2 n) method base (join operands " ")))))))
+
+;;; A class requiring new.target, a foreign realm, proxy, bound function,
+;;; or derived constructor goes through [[Construct]]. The scheme-function
+;;; guard only accepts closures with the ordinary allocation convention.
+(defn construct [(u (ptr Unit)) (args (ArrayList String))] (-> String)
+  ;; A constructor expands to guards, allocation, capacity feedback and
+  ;; a generic fallback. A compact unit shares the native implementation.
+  (if (or (.compact u) (not (enabled? u)) (> (len args) 5)) (host op/Construct args)
+    (let [target (fresh u "target") self (fresh u "instance") result (fresh u "result")
+          (mut slow) (strings) (mut fast) (strings) (mut bindings) (buffer)]
+      (push! (mut slow) target) (push! (mut fast) target) (push! (mut fast) self)
+      (str/format! (mut bindings) "({} {})" target (get args 0))
+      (for i (range 1 (len args))
+        (let [arg (fresh u "arg")]
+          (str/format! (mut bindings) "({} {})" arg (get args i))
+          (push! (mut slow) arg) (push! (mut fast) arg)))
+      (let [receiver (h3 op/Receiver (r/name-read u target "prototype") "js-object-proto" target)
+            done (fmt "(begin (%js-note-capacity {} {}) (if (%js-object? {}) {} {}))"
+                      self target result result self)]
+        (fmt "(let* ({}) (if (%js-scheme-function? {}) {} {}))" (as-str bindings) target
+             (bind1 self receiver (bind1 result (host op/Initialize fast) done))
+             (host op/Construct slow))))))
+
+(defn instance [(u (ptr Unit)) (a String) (b String)] (-> String)
+  (let [value (fresh u "obj") ctor (fresh u "rhs")
+        guard (shared u "instance" (h0 op/InstanceGuard))
+        fast (fmt "(%js-inherits {} {} {} {} 0 0 0)" (+ (* 8 op/Inherits) 3)
+                  value ctor (site u "\"prototype\""))]
+    (fmt "(let* (({} {}) ({} {})) (if (%js-default-instance? {} {}) (and (%js-object? {}) {}) {}))"
+         value a ctor b ctor guard value fast (h2 op/InstanceOf value ctor))))
+
+(defn typeof-operand [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [arg (unwrap (kid n 0))]
+    (if (and (= (kind arg) "Ident") (>= (.lo arg) 0) (not (b/found? (r/static-slot s (.text arg)))))
+        (let [ref (r/address u s arg) fallback (h3 op/GlobalRead GLOBAL (r/global-site u (.text arg)) "#t")]
+          (r/wrap ref (if (= (.env ref) "") fallback
+              (fmt "(if {} {} {})" (.env ref) (h3 op/WithGet (.env ref) (lit (.text arg)) "#f") fallback))))
+        (x/expr u s arg))))
+
+(defn compare-type [(u (ptr Unit)) (s (ptr Scope)) (test Node) (literal Node)] (-> String)
+  (let [tag (match (decoded literal) (Some [text] text) (None [] ""))
+        id (fresh u "typeof") operand (typeof-operand u s test)]
+    (bind1 id operand
+      (case tag
+        "undefined" (fmt "(eq? {} js-undefined)" id)
+        "number" (fmt "(or (fixnum? {}) (flonum? {}))" id id)
+        "string" (fmt "(%js-string? {})" id)
+        "object" (fmt "(%js-type-object? {})" id)
+        "symbol" (fmt "(%js-symbol? {})" id)
+        "bigint" (fmt "(%js-bigint? {})" id)
+        "function" (fmt "(%js-function? {})" id)
+        "boolean" (fmt "(or (eq? {} #t) (eq? {} #f))" id id)
+        "#f"))))
+
+;;; Both signed and unsigned word operators observe only the low
+;;; 32 bits of a number. A safe integer quotient can supply them
+;;; without allocating the division result. Evaluate the operands once,
+;;; retaining ordinary division for coercions, BigInt and non-integers.
+(defn word-operand [(u (ptr Unit)) (s (ptr Scope)) (node Node)] (-> String)
+  (let [n (unwrap node)]
+    (if (and (enabled? u) (= (kind n) "Div"))
+        (let [a (fresh u "dividend") b (fresh u "divisor")]
+          (bind1 a (x/expr u s (kid n 0))
+            (bind1 b (x/expr u s (kid n 1))
+              (fmt "(or (%js-div-int32 {} {}) {})" a b
+                   (loc/expression u s n (h2 op/Div a b))))))
+        (x/expr u s node))))
+
+(defn binary [(u (ptr Unit)) (s (ptr Scope)) (n Node) (id i64)] (-> String)
+  (let [lhs (unwrap (kid n 0)) rhs (unwrap (kid n 1))
+        cmp (and (enabled? u) (or (= id op/StrictEqual) (= id op/Equal)))
+        numeric (if (and cmp (= id op/StrictEqual)) (ints/compare u s lhs rhs) "")]
+    (cond
+      (!= numeric "") numeric
+      (and cmp (= (kind rhs) "Ident") (= (.text rhs) (.text lhs)) (pred/local? s lhs))
+        (fmt "(%js-reflexive? {})" (r/ident u s lhs))
+      (and cmp (= id op/StrictEqual) (= (kind lhs) "Null")) (fmt "(null? {})" (x/expr u s rhs))
+      (and cmp (= id op/StrictEqual) (= (kind rhs) "Null")) (fmt "(null? {})" (x/expr u s lhs))
+      (and cmp (= id op/StrictEqual) (or (pred/identity? s lhs) (pred/identity? s rhs)))
+        (fmt "(eq? {} {})" (x/expr u s lhs) (x/expr u s rhs))
+      (and cmp (= id op/Equal) (or (pred/nullish-literal? s lhs) (pred/nullish-literal? s rhs)))
+        (let [subject (fresh u "value") other (if (pred/nullish-literal? s lhs) rhs lhs)]
+          (bind1 subject (x/expr u s other) (nullish subject)))
+      (and cmp (= (kind lhs) "TypeOf") (= (kind rhs) "Str")) (compare-type u s lhs rhs)
+      (and cmp (= (kind rhs) "TypeOf") (= (kind lhs) "Str")) (compare-type u s rhs lhs)
+      (and (not (.compact u)) (enabled? u) (= id op/InstanceOf)) (instance u (x/expr u s lhs) (x/expr u s rhs))
+      (and (!= (mach/word-op (kind n)) "") (or (= (kind lhs) "Div") (= (kind rhs) "Div")))
+        (h2 id (word-operand u s lhs) (word-operand u s rhs))
+      :else (h2 id (x/expr u s lhs) (x/expr u s rhs)))))

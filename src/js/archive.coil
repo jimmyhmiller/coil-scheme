@@ -1,0 +1,74 @@
+;;; Function.prototype.toString can observe any range of the original
+;;; UTF-8. Large sources share independently decodable blocks. Byte offsets
+;;; stay valid even when a block boundary splits a code point.
+(module js.archive)
+(import "coil.alloc" :use [box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.slice" :use [sort])
+(import "coil.cc" :as cc)
+(import "coil.string" :as str)
+(import "hl.rt" :use [value-allocator])
+(import "js.text" :use [buffer utf8-literal])
+
+(extern compress2 :cc (cc/NativeCc::C) [(ptr u8) (ptr u64) (ptr u8) u64 i32] (-> i32))
+(const BLOCK 65536)
+;;; The source is decoded only if user code asks for it. Level five keeps
+;;; the fast build path while compressing repeated declarations across a block.
+(const LEVEL (: 5 i32))
+
+(defn packed [(source String)] (-> String)
+  (let [src (cast (slice u8) source)
+        digits (cast (slice u8) "0123456789abcdef")
+        (mut scratch) (zeroed (array u8 65664))
+        bytes (: (mut scratch) (slice u8))
+        size (box! (value-allocator) u64 (cast u64 0))
+        (mut out) (buffer) (mut start) 0 (mut total) 0]
+    (str/format! (mut out) "#({} {}" (len src) BLOCK)
+    (while (< start (len src))
+      (let [n (min BLOCK (- (len src) start))]
+        (store! size (cast u64 (len bytes)))
+        (unless (= (compress2 (data bytes) size (index (data src) start) (cast u64 n) LEVEL) 0)
+          (panic "coil-js: could not compress source text"))
+        (let [count (cast i64 (load size))]
+          (set! total (+ total count))
+          (push-str! (mut out) " #u8x\"")
+          (for j (range 0 count)
+            (let [b (cast i64 (get bytes j))]
+              (push! (mut out) (get digits (>> b 4)))
+              (push! (mut out) (get digits (& b 15)))))
+          (push! (mut out) #\"))
+        (set! start (+ start n))))
+    (push! (mut out) #\))
+    (if (< total (- (len src) (/ (len src) 8)))
+        (finish! (mut out))
+        (utf8-literal source))))
+
+(defn literal [(source String)] (-> String)
+  (if (< (len source) 16384) (utf8-literal source) (packed source)))
+
+;;; Keep the union of the ranges that the runtime can actually read. Two
+;;; live functions may straddle a whole discarded library. Nested functions
+;;; and long literals can also share an enclosing function's exact bytes.
+;;; Sort only the ranges, never the identities already used in generated code.
+(defstruct Range [(lo i64) (hi i64) (id i64)])
+(defstruct Index [(ranges (ArrayList Range)) (offsets (ArrayList i64))])
+(defn new [] (-> Index)
+  (let [a (value-allocator)]
+    (Index :ranges (ArrayList::new [Range] a) :offsets (ArrayList::new [i64] a))))
+(defn add! [(table (mut Index)) (lo i64) (hi i64)] (-> i64)
+  (let [id (len (.ranges table))]
+    (push! (mut (.ranges table)) (Range :lo lo :hi hi :id id))
+    (push! (mut (.offsets table)) 0)
+    id))
+(defn by-start [(a Range) (b Range)] (-> i64)
+  (- (.lo a) (.lo b)))
+(defn compact! [(table (mut Index)) (source String)] (-> String)
+  (let [(mut out) (buffer) (mut cursor) 0]
+    (sort (slice (.ranges table)) (fnptr-of by-start))
+    (for part (.ranges table)
+      (when (> (.lo part) cursor) (set! cursor (.lo part)))
+      (set! (mut (.offsets table)) (.id part) (- (len out) cursor))
+      (when (> (.hi part) cursor)
+        (push-str! (mut out) (sub source cursor (.hi part)))
+        (set! cursor (.hi part))))
+    (literal (finish! (mut out)))))

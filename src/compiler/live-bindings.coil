@@ -1,0 +1,121 @@
+;;; Reachability of lexical bindings after expansion. Names and macro
+;;; hygiene have already been resolved to variable IDs. In particular,
+;;; an otherwise unreachable recursive group cannot keep itself alive.
+(module scheme.live-bindings)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "scheme.ast" :as a)
+(import "scheme.prims" :as prim)
+(import "scheme.objects" :as o)
+
+(defstruct Walk [(world (ptr a/World)) (pending (ArrayList i64)) (trim (ArrayList i64))])
+
+;;; This is a totality proof as well as a side-effect check. Global and
+;;; lexical reads can fail before initialization. Calls and allocations
+;;; with observable identity must keep their ordinary evaluation.
+(defn inert? [(w (ptr a/World)) (index i64)] (-> bool)
+  (block :done
+    (let [n (a/node w index) k (.kind n)]
+      (cond
+        (or (= k a/N-CONST) (= k a/N-LAMBDA)) true
+        (and (= k a/N-PRIM) (prim/word-only? (.a n)))
+          (do (for j (range 0 (.count n))
+                (unless (inert? w (a/kid w n j)) (return-from :done false)))
+              true)
+        :else false))))
+
+(defn demand! [(s (ptr Walk)) (id i64)] (-> void)
+  (let [v (a/var (.world s) id)]
+    (unless (.needed v)
+      (set! (.needed v) true)
+      (when (>= (.deferred v) 0) (push! (mut (.pending s)) (.deferred v))))) 0)
+
+(defn bindings! [(s (ptr Walk)) (index i64) (n a/Node)] (-> void)
+  (let [w (.world s) count (/ (.count n) 2) (mut candidates) false]
+    ;; Register the complete group before traversing an effectful
+    ;; initializer. Such a use can select a later letrec binding.
+    (unless (and (= (.kind n) a/N-LET) (= (.a n) a/LET-ESCAPE))
+      (for j (range 0 count)
+        (let [v (a/var w (a/kid w n (* 2 j))) init (a/kid w n (+ (* 2 j) 1))]
+          (when (and (not (.needed v)) (inert? w init))
+            (set! (.deferred v) init)
+            (set! candidates true)))))
+    (when candidates (push! (mut (.trim s)) index))
+    (for j (range 0 count)
+      (let [v (a/var w (a/kid w n (* 2 j)))]
+        (when (< (.deferred v) 0) (visit! s (a/kid w n (+ (* 2 j) 1))))))
+    (visit! s (.b n))))
+
+(defn visit! [(s (ptr Walk)) (index i64)] (-> void)
+  (let [w (.world s) n (a/node w index) k (.kind n)]
+    (cond
+      (or (= k a/N-CONST) (= k a/N-GLOBAL)) (do)
+      (= k a/N-LOCAL) (demand! s (.a n))
+      (= k a/N-SET-LOCAL) (do (demand! s (.a n)) (visit! s (.b n)))
+      (or (= k a/N-SET-GLOBAL) (= k a/N-DEFINE)) (visit! s (.b n))
+      (= k a/N-IF)
+        (let [test (a/node w (.a n))]
+          (if (= (.kind test) a/N-CONST)
+              (do (push! (mut (.trim s)) index)
+                  (visit! s (if (= (.value test) o/FALSE) (.c n) (.b n))))
+              (do (visit! s (.a n)) (visit! s (.b n)) (visit! s (.c n)))))
+      (= k a/N-DO)
+        (do (for j (range 0 (/ (.count n) 3))
+              (visit! s (a/kid w n (+ (* j 3) 1)))
+              (visit! s (a/kid w n (+ (* j 3) 2))))
+            (visit! s (.a n)) (visit! s (.b n)) (visit! s (.c n)))
+      (= k a/N-LAMBDA)
+        (let [lam (a/lam w (.a n))]
+          (unless (.reachable lam)
+            (set! (.reachable lam) true)
+            (for c (.clauses lam) (visit! s (.body (a/clause w c))))))
+      (or (= k a/N-LET) (= k a/N-LETREC)) (bindings! s index n)
+      (or (= k a/N-CALL) (= k a/N-PRIM) (= k a/N-RECORD))
+        (do (when (= k a/N-CALL) (visit! s (.a n)))
+            (for j (range 0 (.count n)) (visit! s (a/kid w n j))))
+      (= k a/N-SEQ)
+        (let [(mut count) 0]
+          (for j (range 0 (.count n))
+            (let [kid (a/kid w n j)]
+              (when (or (= j (- (.count n) 1)) (not (inert? w kid)))
+                (visit! s kid)
+                (when (!= count j) (set! (mut (.kids w)) (+ (.first n) count) kid))
+                (set! count (+ count 1)))))
+          (set! (.count (elem (mut (.nodes w)) index)) count))
+      :else (panic "scheme: unknown expanded expression {}" k))) 0)
+
+;;; Compact the existing child slices without changing variable IDs or
+;;; reordering the initializers. Visit children before copying a body
+;;; over an eliminated binder or conditional.
+(defn trim! [(w (ptr a/World)) (index i64)] (-> void)
+  (let [n (a/node w index)]
+    (if (= (.kind n) a/N-IF)
+        (let [yes (!= (.value (a/node w (.a n))) o/FALSE)]
+          (set! (mut (.nodes w)) index (a/node w (if yes (.b n) (.c n)))))
+        (let [(mut count) 0]
+          (for j (range 0 (/ (.count n) 2))
+            (let [id (a/kid w n (* j 2)) v (a/var w id)]
+              (when (or (< (.deferred v) 0) (.needed v))
+                (when (!= count (* j 2))
+                  (set! (mut (.kids w)) (+ (.first n) count) id)
+                  (set! (mut (.kids w)) (+ (.first n) (+ count 1)) (a/kid w n (+ (* j 2) 1))))
+                (set! count (+ count 2)))))
+          (if (= count 0)
+              (set! (mut (.nodes w)) index (a/node w (.b n)))
+              (set! (.count (elem (mut (.nodes w)) index)) count))))) 0)
+
+(defn select! [(w (ptr a/World)) (root i64)] (-> void)
+  (let [a (malloc-allocator)
+        (mut walk) (Walk :world w :pending (ArrayList::new [i64] a) :trim (ArrayList::new [i64] a))
+        s (p/cast (ptr Walk) (mut walk))]
+    (visit! s root)
+    (while (> (len (.pending s)) 0)
+      (let [node (get (.pending s) (- (len (.pending s)) 1))]
+        (pop! (mut (.pending s)))
+        (visit! s node)))
+    (while (> (len (.trim s)) 0)
+      (trim! w (get (.trim s) (- (len (.trim s)) 1)))
+      (pop! (mut (.trim s))))
+    (free! (mut (.pending s)))
+    (free! (mut (.trim s)))))

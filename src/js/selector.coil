@@ -1,0 +1,47 @@
+;;; Build the instruction selectors together. In particular an array
+;;; kind uses the same ABI number for guards, loads and stores.
+(module js.selector)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.string" :as str :use [StringBuilder])
+(reader-provider "js.selector" machine)
+
+(defn table [(src String) (out (mut StringBuilder)) (name String) (row String)
+             (key i64) (val i64) (integer bool)] (-> void)
+  (let [num-key (and (= row "view") (= key 2))]
+    (str/format! (mut out) "(defn {} [(x {})] (-> {}) (case x "
+                 name (if num-key "i64" "String") (if integer "i64" "String"))
+    (for line (split src "\n")
+      (unless (or (= line "") (starts-with? line "#"))
+        (let [(mut parts) (ArrayList::new [String] (malloc-allocator))]
+          (for part (split line " ") (push! (mut parts) part))
+          (let [tag (get parts 0)]
+          (unless (= (len parts) (case tag "view" 8 "arithmetic" 5 "word" 4 "compare" 4 "math" 3 "call" 6 0))
+            (p/error "malformed instruction selector"))
+          (when (or (= tag row) (and (= row "operator") (or (= tag "arithmetic") (= tag "word"))))
+            (let [k (get parts key) v (get parts val)]
+              (if num-key (str/format! (mut out) "{} " k) (str/format! (mut out) "\"{}\" " k))
+              (if integer (str/format! (mut out) "{} " v) (str/format! (mut out) "\"{}\" " v))))))))
+    (push-str! (mut out) (if integer "-1))\n" "\"\"))\n"))) 0)
+
+(defn machine [(context Code)] (-> Code)
+  (let [src (p/code-str (get context 2)) (mut out) (StringBuilder::new (malloc-allocator))]
+    (table src (mut out) "element" "view" 1 2 true)
+    (table src (mut out) "load-kind" "view" 2 3 false)
+    (table src (mut out) "store-kind" "view" 2 4 false)
+    (table src (mut out) "width" "view" 2 5 true)
+    (table src (mut out) "lower" "view" 2 6 true)
+    (table src (mut out) "upper" "view" 2 7 true)
+    (table src (mut out) "operator" "operator" 2 1 false)
+    (table src (mut out) "real-op" "arithmetic" 1 3 false)
+    (table src (mut out) "exact-op" "arithmetic" 1 4 false)
+    (table src (mut out) "word-op" "word" 1 3 false)
+    (table src (mut out) "math-code" "math" 1 2 true)
+    (table src (mut out) "method-arity" "call" 1 2 true)
+    (table src (mut out) "method-prim" "call" 1 3 false)
+    (table src (mut out) "method-holder" "call" 1 4 false)
+    (table src (mut out) "method-aux" "call" 1 5 false)
+    (table src (mut out) "real-test" "compare" 1 2 false)
+    (table src (mut out) "exact-test" "compare" 1 3 false)
+    (p/code-read (finish! (mut out)) `(reader-config))))

@@ -1,0 +1,100 @@
+;;; Native entry from VM::runSource. Convert UTF-16 to UTF-8 before parsing,
+;;; without asking the guest for conversions or allocating in its heap.
+(module js.embedded)
+(import "scheme.startup" :as startup)
+(import "hl.rt" :as rt)
+(import "scheme.escape" :as esc)
+(import "scheme.data" :as d)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "scheme.read" :as rd)
+(import "js.pool" :as pool)
+(import "js.text" :use [buffer hex!])
+(import "js.evaluate" :as eval)
+(import "js.modules" :as modules)
+
+(defn source-at [(s u64) (literals (ptr pool/Pool)) (start i64)] (-> String)
+  (let [(mut out) (buffer) (mut i) 0 n (o/string-length s)]
+    (while (< i n)
+      (let [(mut c) (cast i64 (o/string-ref s i))]
+        (set! i (+ i 1))
+        (when (and (>= c 55296) (< c 56320) (< i n))
+          (let [lo (cast i64 (o/string-ref s i))]
+            (when (and (>= lo 56320) (< lo 57344))
+              (set! c (+ 65536 (* 1024 (- c 55296)) (- lo 56320)))
+              (set! i (+ i 1)))))
+        (if (and (>= c 55296) (< c 57344))
+            (do (when (pool/active? literals)
+                  (push! (mut (.units literals)) (pool/Surrogate :at (+ start (len out)) :code c)))
+                (push-str! (mut out) "\\u") (hex! (mut out) c))
+            (d/encode! (mut out) c))))
+    (finish! (mut out))))
+
+(defn source-text [(s u64)] (-> String)
+  (source-at s (pool/empty) 0))
+
+;;; Only the procedure text is compiled. Materialize the literal vector
+;;; as ordinary collectable data in a root reserved by the caller.
+(defn translate! [(ctx (ptr h/Ctx)) (kind u64) (params u64) (body u64)
+                  (layout u64) (values (ptr u64))] (-> u64)
+  (let [data (pool/create) syntax (source-text kind)
+        literal (or (= syntax "script") (= syntax "indirect") (= syntax "eval") (= syntax "strict"))
+        prefix (+ 2 (len syntax)) args (source-at params data prefix)
+        source (source-at body data (if literal 0 (+ prefix (len args) 5)))
+        result (eval/translate-with syntax args source (source-text layout) data false)]
+    (when (> (.count data) 0)
+      (let [(mut out) (buffer)]
+        (push-str! (mut out) "#(")
+        (push-str! (mut out) (as-str (.values data)))
+        (push-str! (mut out) ")")
+        (let [(mut reader) (rd/reader-new (cast (slice u8) (as-str out)) "<literals>")]
+          (store! values (rd/read-datum! ctx (mut reader)))
+          (rd/reader-free! (mut reader)))))
+    (d/string-from-utf8! ctx false (cast (slice u8) result))))
+
+;;; Syntax trees, bindings, generated strings and temporary analyses live
+;;; only until the result has crossed into the Scheme heap. Both success
+;;; and an escape must restore the enclosing compilation's storage.
+(export-c scheme_js_translate)
+(defn scheme_js_translate [(ctx (ptr h/Ctx)) (kind u64) (params u64) (body u64) (layout u64) (values (ptr u64))] (-> u64)
+  (let [region (rt/scratch-enter!) previous (esc/message) buf (esc/push!)
+        out (if (= (esc/_setjmp buf) 0)
+                (translate! ctx kind params body layout values)
+                o/FALSE)]
+    (esc/pop!)
+    (set! (.message (esc/state)) previous)
+    (rt/region-leave!)
+    (rt/scratch-dispose! region)
+    out))
+
+;;; Read the already-linked modules as opaque namespace references. No
+;;; guest allocation occurs until all inputs have been copied or consumed.
+(defn extension [(origin u64) (name u64) (attribute u64) (linked u64)] (-> String)
+  (let [graph (modules/new-graph)]
+    (for i (range 0 (o/vector-length linked))
+      (let [record (o/vector-ref linked i)
+            id (o/fixnum-value (o/vector-ref record 0))
+            type (source-text (o/vector-ref record 2))]
+        (when (>= id (.next graph)) (set! (.next graph) (+ id 1)))
+        (unless (or (= type "script") (= type "source") (= type "host"))
+          (let [path (source-text (o/vector-ref record 1)) keys (o/vector-ref record 3)
+                m (modules/linked graph id path type)]
+            (for j (range 0 (o/vector-length keys))
+              (push! (mut (.explicit m)) (source-text (o/vector-ref keys j))))))))
+    (modules/extend graph (source-text origin) (source-text name) (source-text attribute))))
+
+(export-c scheme_js_extend)
+(defn scheme_js_extend [(ctx (ptr h/Ctx)) (origin u64) (name u64) (attribute u64)
+                        (linked u64) (status (ptr i64))] (-> u64)
+  (let [region (rt/scratch-enter!) previous (esc/message) buf (esc/push!)
+        result (if (= (esc/_setjmp buf) 0)
+                 (do (store! status 0) (extension origin name attribute linked))
+                 (let [message (cast String (esc/message))]
+                   (store! status (if (contains? message ": resolution TypeError:") 1 2))
+                   message))
+        out (d/string-from-utf8! ctx false (cast (slice u8) result))]
+    (esc/pop!)
+    (set! (.message (esc/state)) previous)
+    (rt/region-leave!)
+    (rt/scratch-dispose! region)
+    out))

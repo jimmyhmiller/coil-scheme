@@ -866,3 +866,55 @@
              (vc-msg (lambda () (vector-copy #(1 2 3) 0 4)))
              (vc-msg (lambda () (vector-copy "abc" 0 1)))))
 (newline)
+
+;; A remembered slot can be overwritten many times between minor
+;; collections. Distinct slots with the same referent must all survive
+;; promotion even when the collector discards redundant entries.
+(define remembered (make-vector 4 #f))
+(%collect)
+(let ((p (list 'shared 'young)))
+  (let loop ((i 0))
+    (when (< i 256)
+      (vector-set! remembered 0 p)
+      (vector-set! remembered 1 p)
+      (vector-set! remembered 2 p)
+      (vector-set! remembered 3 (cons i p))
+      (loop (+ i 1))))
+  (vector-set! remembered 1 7))
+(collections! 3)
+(write (list (eq? (vector-ref remembered 0) (vector-ref remembered 2))
+             (vector-ref remembered 1)
+             (vector-ref remembered 3)
+             (eq? (cdr (vector-ref remembered 3)) (vector-ref remembered 0))))
+(newline)
+; An annotation on every assignment permits a mutable flonum register.
+; The value must survive ordinary calls, control flow and conversion to a box.
+(define (checked-sum n)
+  (let ((sum (%flonum-check 0.0)))
+    (do ((i 0 (%fx-add/u i 1))) ((not (%fx-lt/u i n)) sum)
+      (set! sum (%flonum-check (+ sum (inexact (%fixnum/u i)))))
+      (if (= i 3) (%collect)))))
+(write (= (checked-sum 100) 4950.0)) (newline)
+; Captured slots and mixed assignments need their ordinary representation.
+(define (checked-closure x)
+  (let ((v (%flonum-check x)))
+    (let ((get (lambda () v)))
+      (set! v (%flonum-check (* v v)))
+      (get))))
+(write (= (checked-closure 7.0) 49.0)) (newline)
+(define (maybe-float x)
+  (let ((v (%flonum-check 1.0)))
+    (if x (set! v (%flonum-check (* v 2.0))) (set! v 'other))
+    v))
+(write (list (= (maybe-float #t) 2.0) (maybe-float #f))) (newline)
+(write (guard (e (else 'checked))
+         (let ((v (%flonum-check 1.0)))
+           (set! v (%flonum-check (if (number? v) 3 v))) v))) (newline)
+
+;; The dynamic numeric fallback and the statically unboxed path both
+;; preserve negative zero. Scheme round uses ties to even.
+(define (rounds x)
+  (write (list (floor x) (ceiling x) (truncate x) (round x))) (newline))
+(for-each rounds '(-0.0 -0.5 0.5 -1.5 2.5))
+(write (list (floor -0.0) (ceiling -0.25) (truncate -0.5) (round -0.5)))
+(newline)

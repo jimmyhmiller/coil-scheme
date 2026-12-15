@@ -1,0 +1,131 @@
+;;; An eval environment is a layout string and a private vector of
+;;; bindings. The same layout is used for ahead-of-time compilation of
+;;; literal eval calls and for the runtime compilation of computed strings.
+;;; Accessors refer to the original variables, so a returned function
+;;; observes later writes. Making the packet never reads a lexical binding.
+(module js.capture)
+(import "coil.string" :as str)
+(import "coil.arraylist" :use [ArrayList])
+(import "hl.rt" :use [value-allocator])
+(import "js.grammar" :as g :use [Node])
+(import "js.bind" :as b :use [Scope Unit Binding fresh valid? found?])
+(import "js.text" :use [kind kid buffer strings lit fmt join fail reject])
+(import "js.emit" :use [U GLOBAL bind1 h1 h2 h3 h4 vector-of])
+(import "js.ops" :as op)
+(import "js.refs" :as ref)
+(import "js.locations" :as loc)
+(import "js.trees" :as t)
+
+(defstruct Packet [(layout String) (values String)])
+(defn reader [(code String)] (-> String)
+  (if (= code "") "#f" (fmt "(lambda () {})" code)))
+(defn pack [(u (ptr Unit)) (s (ptr Scope)) (args Node)] (-> Packet)
+  (let [(mut fields) (strings) (mut layout) (strings) (mut scope) s
+        receiver (b/receiver-scope s) f (b/variable-scope s)
+        target (or (not (.top receiver)) (.has-target receiver))
+        flags (fmt "C{}{}{}" (if target "t" "") (if (.initializer receiver) "i" "")
+                  (if (= (.home receiver) "") "" "h"))]
+    (push! (mut layout) flags)
+    (push! (mut layout) (fmt "M{}" (.module-id u)))
+    (push! (mut fields) (reader (if (.derived receiver) (h1 op/CheckDerived (.this receiver)) (.this receiver))))
+    (push! (mut fields) (reader (if target (.target receiver) "")))
+    (push! (mut fields) (reader (.home receiver)))
+    (push! (mut fields) (if (= (.extension f) "") GLOBAL (.extension f)))
+    ;; An image can pack many original scripts into one compiled unit.
+    ;; Carry the actual caller as data, keeping filenames out of the eval
+    ;; cache key. Nested eval inherits it via the outer lexical packet.
+    (when (or (!= (.referrer u) "") (> (len (.origins u)) 0))
+      (push! (mut layout) "R")
+      (push! (mut fields)
+        (if (!= (.referrer u) "") (.referrer u)
+            (lit (.file (loc/position u (.lo args)))))))
+    (while (valid? scope)
+      (push! (mut layout)
+             (cond (and (= scope f) (.parameters f)) "@p"
+                   (or (.function scope) (= scope f)) "@f" :else "@"))
+      (unless (= (.object scope) "")
+        (push! (mut layout) "+") (push! (mut fields) (.object scope)))
+      (unless (= (.extension scope) "")
+        (push! (mut layout) "-") (push! (mut fields) (.extension scope)))
+      (for v (.order scope)
+        (let [key (.key v) storage (.storage v)]
+          (unless (or (.global v) (!= (.backing v) "") (and (= storage "arguments") (not (.uses-args scope))))
+            (set! (.captured v) true)
+            (push! (mut layout) (fmt "{}={}" storage key))
+            (if (= storage "private")
+                (do (push! (mut fields) (.id v)) 0)
+                (let [getter (ref/read-var u s v) setter (ref/set-var u s v "next" false)]
+                  (push! (mut fields) (reader getter))
+                  (push! (mut fields) (fmt "(lambda (next) {})" setter))
+                  0)))))
+      (set! scope (.parent scope)))
+    (let [spec (join layout "|")]
+      (Packet :layout spec :values (fmt "(vector {} {})" (lit spec) (join fields " "))))))
+
+(defn slot [(index i64)] (-> String) (fmt "(vector-ref js-env {})" index))
+(defn unpack [(u (ptr Unit)) (top (ptr Scope)) (layout String)] (-> void)
+  (unless (= layout "")
+    (let [(mut last) top (mut index) 5 (mut outside) false (mut i) -1]
+      (set! (.dynamic u) true)
+      (for part (split layout "|")
+        (cond
+          (starts-with? part "C")
+            (do (set! (.has-target top) (contains? part "t"))
+                (set! (.initializer top) (contains? part "i"))
+                (set! (.this top) "((vector-ref js-env 1))")
+                (when (.has-target top) (set! (.target top) "((vector-ref js-env 2))"))
+                (when (contains? part "h") (set! (.home top) "((vector-ref js-env 3))"))
+                0)
+          (starts-with? part "M")
+            (match (parse-int (sub part 1 (len part)))
+              (Some [id] (set! (.module-id u) id))
+              (None [] (reject "invalid source module id")))
+          (= part "R")
+            (do (set! (.referrer u) (slot index)) (set! index (+ index 1)) 0)
+          (starts-with? part "@")
+            (let [(mut fake) (zeroed Node)]
+              ;; Synthetic scopes never share an offset with a source node.
+              (set! (.lo fake) i) (set! i (- i 1))
+              (let [scope (b/new-scope u top fake false)]
+                (set! (.parent scope) (b/no-scope))
+                (set! (.strict scope) false)
+                (set! (.eval-frame scope) (not outside))
+                (set! (.parameters scope) (= part "@p"))
+                (when (or (= part "@f") (= part "@p")) (set! outside true))
+                (set! (.parent last) scope)
+                (set! last scope) 0))
+          (or (= part "+") (= part "-"))
+            (do (if (= part "+") (set! (.object last) (slot index)) (set! (.extension last) (slot index)))
+                (set! index (+ index 1)) 0)
+          :else
+            (let [(mut pos) 0]
+              (while (and (< pos (len part)) (!= (byte-at part pos) #\=)) (set! pos (+ pos 1)))
+              (when (= pos (len part)) (reject "invalid eval frame"))
+              (let [storage (sub part 0 pos) key (sub part (+ pos 1) (len part))
+                    n (t/leaf (zeroed Node) (g/Kind::KBindName) key)
+                    v (b/add-binding u last n storage)]
+                (set! (.external v) true)
+                (if (= storage "private")
+                    (do (set! (.id v) (slot index)) (set! index (+ index 1)) 0)
+                    (do (set! (.reference v) (fmt "({})" (slot index)))
+                        (set! (.setter v) (slot (+ index 1)))
+                        (set! index (+ index 2)) 0)))))))) 0)
+
+;;; Sloppy eval creates deletable bindings in the caller's variable
+;;; environment. An existing parameter or var stays in its original cell.
+(defn redirect [(top (ptr Scope)) (v (ptr Binding)) (backing String)] (-> bool)
+  (block :created
+    (let [(mut scope) (.parent top)]
+      (set! (.external v) true) (set! (.global v) false)
+      (while (and (valid? scope) (.eval-frame scope))
+        (let [existing (b/own scope (.key v))]
+          (when (found? existing)
+            (when (.parameters scope) (reject "eval declaration conflicts with a parameter"))
+            (when (and (b/lexical? (.storage existing)) (!= (.storage existing) "catch"))
+              (reject "conflicting lexical declaration"))
+            (unless (= (.storage existing) "catch")
+              (set! (.reference v) (.reference existing))
+              (set! (.setter v) (.setter existing))
+              (return-from :created false))))
+        (set! scope (.parent scope)))
+      (set! (.backing v) backing) true)))

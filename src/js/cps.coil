@@ -1,0 +1,307 @@
+;;; Continuation lowering for generator bodies and async functions.
+;;; Straight-line expressions without a suspension use the regular emitter.
+;;; A handler is entered only for a protected region and its resumptions.
+(module js.cps)
+(import "coil.string" :as str)
+(import "js.grammar" :use [Node])
+(import "js.liveness" :as live)
+(import "js.text" :use [kind kid fmt absent? buffer strings])
+(import "js.bind" :as b :use [Unit Scope fresh])
+(import "js.emit" :use [U GLOBAL bind1 h0 h1 h2 h3 h4 h5 truth])
+(import "js.ops" :as op)
+(import "js.data" :as d)
+(import "js.patterns" :as pat)
+(import "js.classes" :as classes)
+(import "js.expr" :as x)
+(import "js.stmt" :as st)
+(import "js.disposal" :as cleanup)
+(import "js.resume" :as r :use [Flow deliver delay-step value protect suspends?])
+
+(defn sequence [(u (ptr Unit)) (s (ptr Scope)) (list Node) (after String) (flow Flow)] (-> String)
+  (let [(mut tail) after (mut i) (len (.kids list))]
+    (while (> i 0)
+      (set! i (- i 1))
+      (let [n (kid list i)]
+        (if (b/declared? (kind n))
+            (let [assign (st/annex-binding u s n)]
+              (unless (= assign "") (set! tail (fmt "(begin {} {})" assign tail))))
+            (set! tail (stmt u s n tail flow)))))
+    tail))
+(defn region [(u (ptr Unit)) (s (ptr Scope)) (list Node) (after String) (flow Flow)] (-> String)
+  (let [head (st/hoist u s) plan (cleanup/prepare u s after flow)
+        body (sequence u s list (cleanup/enter plan) (.inner plan))]
+    (st/enclose s (fmt "(begin {} {})" head (cleanup/wrap u plan body after)))))
+
+(defn declarations [(u (ptr Unit)) (s (ptr Scope)) (n Node) (after String) (flow Flow)] (-> String)
+  (let [decls (kid n 0) (mut i) (len (.kids decls)) (mut tail) after]
+    (while (> i 0)
+      (set! i (- i 1))
+      (let [decl (kid decls i) target (kid decl 0) init (kid decl 1) tmp (fresh u "init")]
+        (unless (or (and (absent? init) (starts-with? (kind n) "Var")) (live/omitted? s target))
+          (if (or (suspends? init) (suspends? target))
+              (set! tail (value u s init tmp (pat/pattern u s target (st/acquire s n tmp) true tail flow) flow))
+              (let [rhs (x/named u s init (.text target))]
+                (set! tail (fmt "(begin {} {})" (d/destructure u s target (st/acquire s n rhs) true) tail))))
+          (when (= (kind target) "BindName")
+            (let [v (b/lookup s (.text target))]
+              (when (and (b/found? v) (b/lexical? (.storage v))) (set! (.ready v) false)))))))
+    tail))
+
+(defn loop-body [(u (ptr Unit)) (s (ptr Scope)) (n Node) (after String) (flow Flow)] (-> String)
+  (let [k (kind n) classic (= k "For") post (= k "DoWhile")
+        test (kid n (if (or classic post) 1 0))
+        body (kid n (cond classic 3 post 0 :else 1))
+        end (fresh u "done") loop (fresh u "loop") again (fresh u "step")
+        work (fresh u "body") tmp (fresh u "cond") entry (fresh u "iteration")
+        (mut inner) (r/loop-labels flow n again) (mut args) (buffer)]
+    (set! (.stop inner) end) (set! (.next inner) again)
+    ;; Passing the loop-carried values into a tail-called iteration
+    ;; creates fresh lexical cells before the update or the first test.
+    (when classic
+      (for item (.order s)
+        (when (and (= (.storage item) "let") (or (.captured item) (.dynamic u)))
+          (str/format! (mut args) " {}" (.id item)))))
+    (let [carry (as-str args) captured (!= carry "")
+          start (if captured (fmt "({} #f{} jg jd)" entry carry) (deliver (if post work loop) U))
+          test-code (if (absent? test) (deliver work U)
+            (value u s test tmp (fmt "(if {} {} {})" (truth tmp) (deliver work U) (deliver end U)) flow))
+          run (stmt u s body (deliver again U) inner)
+          update (if classic (value u s (kid n 2) (fresh u "step") (deliver loop U) flow)
+                             (deliver loop U))
+          init (cond (not classic) start
+                     (ends-with? (kind (kid n 0)) "Init") (stmt u s (kid n 0) start flow)
+                     :else (value u s (kid n 0) (fresh u "init") start flow))
+          step (if captured (fmt "({} #t{} jg jd)" entry carry) update)
+          procs (fmt "({} (lambda (v jg jd) {})) ({} (lambda (v jg jd) {})) ({} (lambda (v jg jd) {}))"
+                     loop test-code work run again step)]
+      (bind1 end (fmt "(lambda (v jg jd) {})" after)
+        (if captured
+          (fmt "(letrec (({} (lambda (step{} jg jd) (letrec ({}) (if step {} {}))))) {})"
+               entry carry procs update (deliver loop U) init)
+          (fmt "(letrec ({}) {})" procs init))))))
+(defn loop-code [(u (ptr Unit)) (outer (ptr Scope)) (n Node) (after String) (flow Flow)] (-> String)
+  (if (= (kind n) "For")
+    (let [s (b/scope u n) plan (cleanup/prepare u s after flow)
+          run (loop-body u s n (cleanup/enter plan) (.inner plan))]
+      (st/enclose s (cleanup/wrap u plan run after)))
+    (loop-body u outer n after flow)))
+
+(defn close-async [(u (ptr Unit)) (flow Flow) (cursor String) (tail String) (throwing bool)] (-> String)
+  (let [task (fresh u "closing") result (fresh u "closed")
+        action (if (.async-gen flow) op/Await op/Yield)
+        next (if throwing tail (fmt "(begin {} {})" (h1 op/CheckIterResult result) tail))
+        close (h1 op/AsyncIterClose cursor)]
+    (bind1 task close
+      (fmt "(if (eq? {} js-hole) {} {})" task tail (r/pause flow action task result next)))))
+(defn close-iterator [(u (ptr Unit)) (flow Flow) (cursor String) (tail String) (how i64) (async bool)] (-> String)
+  (let [action (if async
+                  (cond (= how 0) tail
+                        (= how 2)
+                          ;; An existing throw takes precedence over both
+                          ;; synchronous and deferred iterator close errors.
+                          (let [(mut inner) flow fail (fresh u "ignore")]
+                            (set! (.err inner) fail)
+                            (bind1 fail (fmt "(lambda (ignored jg jd) {})" (protect flow tail))
+                              (protect inner (close-async u inner cursor (deliver fail U) true))))
+                        :else (close-async u flow cursor tail false))
+                   (fmt "(begin {} {})" (h3 op/SuspendedClose cursor (fmt "{}" how) "jg") tail))]
+    (delay-step (protect flow action))))
+
+;;; The loop head and each iteration have distinct lexical environments.
+;;; The head remains uninitialized while evaluating the iterable.
+(defn iterator-source [(u (ptr Unit)) (s (ptr Scope)) (right Node) (id String)
+                       (body String) (flow Flow)] (-> String)
+  (for binding (.order s)
+    (when (b/lexical? (.storage binding)) (set! (.ready binding) false)))
+  (st/enclose s (value u s right id body flow)))
+
+(defn enumerate [(u (ptr Unit)) (n Node) (after String) (flow Flow)] (-> String)
+  (let [s (b/scope u n) left (kid n 0) legacy (= (kind left) "VarLeftInit")
+        bind (or legacy (ends-with? (kind left) "Left"))
+        target (if bind (kid left 0) left) end (fresh u "end") step (fresh u "step")
+        obj (fresh u "object") keys (fresh u "keys") index (fresh u "index")
+        key (fresh u "key") (mut inner) (r/loop-labels flow n step)]
+    (set! (.stop inner) end) (set! (.next inner) step)
+    (let [advance (deliver step U)
+          run (st/enclose s (pat/pattern u s target key bind (stmt u s (kid n 2) advance inner) inner))
+          read (h3 op/ForInNext obj keys index)
+          loop (fmt "(letrec (({} (lambda (v jg jd) {}))
+                      ({} (lambda (v jg jd) (let (({} {})) (set! {} (+ {} 1))
+                          (cond ((not {}) {}) ((eq? {} js-hole) {}) (else {})))))) {})"
+                    end after step key read index index key (deliver end U) key advance run advance)
+          source (iterator-source u s (kid n 1) obj (bind1 keys (h1 op/ForInKeys obj) (bind1 index "0" loop)) flow)]
+      (if legacy
+          (let [v (fresh u "initial")]
+            (value u s (kid left 1) v (pat/pattern u s target v true source flow) flow))
+          source))))
+
+(defn iterate [(u (ptr Unit)) (n Node) (after String) (flow Flow)] (-> String)
+  (let [s (b/scope u n) left (kid n 1)
+        target (if (ends-with? (kind left) "Left") (kid left 0) left)
+        async (not (absent? (kid n 0)))
+        stop (fresh u "break") ret (fresh u "return") err (fresh u "error")
+        next (fresh u "next") end (fresh u "done") raw (fresh u "result")
+        list (fresh u "list") item (fresh u "item") cursor (fresh u "it")
+        (mut inner) (r/loop-labels (r/cross-labels u flow) n next)]
+    (set! (.stop inner) stop) (set! (.next inner) next) (set! (.ret inner) ret)
+    (when (or async (.async-gen flow) (!= (.err flow) "")) (set! (.err inner) err))
+    (let [plan (cleanup/prepare u s (deliver next U) inner)
+          body (stmt u s (kid n 3) (cleanup/enter plan) (.inner plan))
+          init (pat/pattern u s target (st/acquire s left item) (ends-with? (kind left) "Left")
+                            body (.inner plan))
+          run (st/enclose s (cleanup/wrap u plan init (deliver next U)))
+          finish (close-iterator u flow cursor (deliver end U) 0 async)
+          selected (fmt "(if (eq? {} js-hole) {} {})" item finish run)
+          step (if async
+            (r/pause inner (if (.async-gen flow) op/Await op/Yield) (h1 op/AsyncIterStep cursor) raw
+              (bind1 item (h2 op/AsyncIterRead cursor raw) selected))
+            (bind1 item (st/next-item u cursor true) selected))
+          leave (close-iterator u flow cursor
+                  (if (= (len (.labels flow)) 0) (deliver end U)
+                      (fmt "(if (procedure? v) {} {})" (deliver "v" U) (deliver end U))) 1 async)
+          escape (close-iterator u flow cursor (deliver (.ret flow) "v") 1 async)
+          fail (close-iterator u flow cursor (h1 op/Throw "v") 2 async)
+          advance (if (= (.err inner) "") step (delay-step (protect inner step)))
+          controls (fmt "(letrec (({} (lambda (v jg jd) {})) ({} (lambda (v jg jd) {}))
+                         ({} (lambda (v jg jd) {})) ({} (lambda (v jg jd) {}))
+                         ({} (lambda (v jg jd) {})){}) {})"
+                    end after stop leave ret escape err fail next advance (r/exits flow inner stop 0) (deliver next U))
+          open (if async (h1 op/AsyncIterOpen list) (h2 op/SuspendedIterator list "jg"))]
+      (iterator-source u s (kid n 2) list (bind1 cursor open controls) flow))))
+
+;;; A transfer out of a protected region is returned as a thunk. The
+;;; trampoline runs it after the dynamic handler has been popped. Thus
+;;; exceptions in a catch/finally or after a try cannot reenter that try.
+(defn attempt [(u (ptr Unit)) (s (ptr Scope)) (n Node) (after String) (flow Flow)] (-> String)
+  (let [handler (kid n 1) cleanup (kid n 2)
+        leave (fresh u "leave") ret (fresh u "return") stop (fresh u "break")
+        again (fresh u "continue") err (fresh u "uncaught") catch (fresh u "handler")
+        code (fresh u "why") answer (fresh u "completion") (mut inner) (r/cross-labels u flow)]
+    (set! (.ret inner) ret) (set! (.err inner) err)
+    (when (!= (.stop flow) "") (set! (.stop inner) stop))
+    (when (!= (.next flow) "") (set! (.next inner) again))
+    (let [result (fmt "(cond ((= {} 1) {}) ((= {} 2) {}) ((= {} 3) {}) ((= {} 4) {}) ((= {} 5) {}) (else {}))"
+                      code (deliver (.ret flow) answer) code (h1 op/Throw answer)
+                      code (if (= (.stop flow) "") U (deliver (.stop flow) U))
+                      code (if (= (.next flow) "") U (deliver (.next flow) U))
+                      code (deliver answer U) after)
+          final (if (absent? cleanup) result (stmt u s cleanup result flow))
+          normal (delay-step (fmt "({} 0 js-undefined jg jd)" leave))
+          on-error (if (absent? handler) (deliver err "v")
+            (let [t (b/scope u handler) param (kid handler 0)
+                  h (stmt u t (kid handler 1) normal inner)
+                  body (if (absent? param) h (pat/pattern u t (kid param 0) "v" true h inner))]
+              (protect inner (st/enclose t body))))
+          (mut out) (buffer)]
+      (set! (.err inner) catch)
+      (str/format! (mut out) "(let* (({} (lambda ({} {} jg jd) {}))" leave code answer (protect flow final))
+      (push-str! (mut out) (r/exits flow inner leave 5))
+      (str/format! (mut out) "({} (lambda (v jg jd) {}))" ret (delay-step (fmt "({} 1 v jg jd)" leave)))
+      (str/format! (mut out) "({} (lambda (v jg jd) {}))" err (delay-step (fmt "({} 2 v jg jd)" leave)))
+      (str/format! (mut out) "({} (lambda (v jg jd) {}))" stop (delay-step (fmt "({} 3 v jg jd)" leave)))
+      (str/format! (mut out) "({} (lambda (v jg jd) {}))" again (delay-step (fmt "({} 4 v jg jd)" leave)))
+      (str/format! (mut out) "({} (lambda (v jg jd) {}))) {})" catch on-error
+        (protect inner (stmt u s (kid n 0) normal inner)))
+      (finish! (mut out)))))
+
+;;; Case expressions are evaluated in source order until a match. Each
+;;; body is a continuation shared by a match and by fall-through.
+(defn switch-code [(u (ptr Unit)) (outer (ptr Scope)) (n Node) (after String) (flow Flow)] (-> String)
+  (let [s (b/scope u n) cases (.kids (kid n 1)) end (fresh u "done")
+        subject (fresh u "subject") (mut inner) flow (mut ids) (strings)
+        (mut cases-code) (buffer) head (st/hoist u s)]
+    (set! (.stop inner) end)
+    (let [done (deliver end U) plan (cleanup/prepare u s done inner)
+          inside (.inner plan) normal (cleanup/enter plan)
+          (mut test) normal (mut i) (len cases)]
+      (for clause cases
+        (let [id (fresh u "case")]
+          (push! (mut ids) id)
+          (when (= (kind clause) "Default") (set! test (deliver id U)))))
+      (while (> i 0)
+        (set! i (- i 1))
+        (let [clause (get cases i) id (get ids i) default (= (kind clause) "Default")
+              next (if (= (+ i 1) (len cases)) normal (deliver (get ids (+ i 1)) U))
+              body (sequence u s (kid clause (if default 0 1)) next inside)]
+          (str/format! (mut cases-code) "({} (lambda (v jg jd) {}))" id body)
+          (unless default
+            (let [v (fresh u "match")]
+              (set! test (value u s (kid clause 0) v
+                (fmt "(if {} {} {})" (h2 op/StrictEqual subject v) (deliver id U) test) inside))))))
+      (let [choose (fmt "(letrec ({}) {})" (as-str cases-code) test)
+            run (st/enclose s (fmt "(begin {} {})" head (cleanup/wrap u plan choose done)))]
+        (bind1 end (fmt "(lambda (v jg jd) {})" after)
+          (value u outer (kid n 0) subject run flow))))))
+
+(defn stmt [(u (ptr Unit)) (s (ptr Scope)) (n Node) (after String) (flow Flow)] (-> String)
+  (let [k (kind n) v (fresh u "v")]
+    (cond
+      (or (= k "Block") (= k "TryBlock")) (region u (b/scope u n) (kid n 0) after flow)
+      (or (= k "VarDecl") (= k "LetDecl") (= k "ConstDecl")
+          (= k "UsingDecl") (= k "AwaitUsingDecl") (= k "UsingInit") (= k "AwaitUsingInit")
+          (= k "VarInit") (= k "LetInit") (= k "ConstInit"))
+        (declarations u s n after flow)
+      (= k "ExprStmt") (value u s (kid n 0) v after flow)
+      (= k "With")
+        (let [t (b/scope u n)]
+          (value u s (kid n 0) v (bind1 (.object t) (h1 op/ToObject v) (stmt u t (kid n 1) after flow)) flow))
+      (= k "ConditionalFunction") (fmt "(begin {} {})" (st/statement u s n "") after)
+      (= k "Return")
+        (let [arg (kid n 0) result (fresh u "awaited")
+              tail (if (and (.async-gen flow) (not (absent? arg)))
+                       (r/pause flow op/Await v result (deliver (.ret flow) result))
+                       (deliver (.ret flow) v))]
+          (value u s arg v tail flow))
+      (= k "Throw") (value u s (kid n 0) v (h1 op/Throw v) flow)
+      (= k "If")
+        (let [end (fresh u "after") then (deliver end U)]
+          (bind1 end (fmt "(lambda (v jg jd) {})" after)
+            (value u s (kid n 0) v
+              (fmt "(if {} {} {})" (truth v) (stmt u s (kid n 1) then flow) (stmt u s (kid n 2) then flow)) flow)))
+      (= k "Try") (attempt u s n after flow)
+      (= k "ForOf") (iterate u n after flow)
+      (= k "ForIn") (enumerate u n after flow)
+      (or (= k "For") (= k "DoWhile") (= k "While")) (loop-code u s n after flow)
+      (= k "Switch") (switch-code u s n after flow)
+      (= k "Labeled")
+        (let [end (fresh u "exit") (mut target) (kid n 1)]
+          (while (= (kind target) "Labeled") (set! target (kid target 1)))
+          (bind1 end (fmt "(lambda (v jg jd) {})" after)
+            (stmt u s (kid n 1) (deliver end U) (r/labeled flow (.text (kid n 0)) (.lo target) end))))
+      (or (= k "Break") (= k "Continue")) (r/jump u n flow)
+      (or (= k "None") (= k "Empty") (= k "Debugger")) after
+      (= k "ClassDecl")
+        (let [key (kid n 0)]
+          (if (live/omitted? s key) after
+              (let [set (d/destructure u s key v true)]
+                (classes/lower u s n (.text key) "" v (fmt "(begin {} {})" set after) flow))))
+      (suspends? n) (b/unsupported u n)
+      :else (value u s n v after flow))))
+
+(defn direct? [(n Node)] (-> bool)
+  ;; Delegation may forward an arbitrary iterator result. Suspended array
+  ;; patterns need the runtime to detach their nested cursor stack.
+  (block :done
+    (let [k (kind n)]
+      (when (or (= k "YieldStar") (and (or (= k "ArrayPattern") (= k "ArrayLit")) (suspends? n)))
+        (return-from :done false))
+      (for child (.kids n) (unless (direct? child) (return-from :done false)))
+      true)))
+(defn generator [(u (ptr Unit)) (s (ptr Scope)) (body Node) (proto String) (async-gen bool)] (-> String)
+  (let [flow (r/initial async-gen) name (fresh u "result")
+        code (if (= (kind body) "ExprBody")
+               (value u s (kid body 0) name (deliver (.ret flow) name) flow)
+               (region u s (kid body 0) (deliver (.ret flow) U) flow))
+        entry (fmt "(lambda (input mode jg jd env) (js-steps {} jg jd))" code)]
+    (set! (.suspends u) true)
+    (if (and (.optimizing u) (not async-gen) (direct? body))
+        (h4 op/Generator "0" entry proto "#t")
+        (h3 (if async-gen op/AsyncGenerator op/Generator) "0" entry proto))))
+
+(defn async-module [(u (ptr Unit)) (s (ptr Scope)) (list Node)] (-> String)
+  (let [flow (r/initial false) end (deliver (.ret flow) U) plan (cleanup/prepare u s end flow)
+        code (cleanup/wrap u plan (sequence u s list (cleanup/enter plan) (.inner plan)) end)
+        entry (fmt "(lambda (input mode jg jd env) (js-steps {} jg jd))" code)
+        state (h3 op/Generator "0" entry U)]
+    (set! (.suspends u) true)
+    (h2 op/Spawn (h4 op/Function (fmt "(lambda (ignored) {})" state) "0" "(vector \"\" js-undefined)" "8") U)))

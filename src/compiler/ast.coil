@@ -24,17 +24,20 @@
 (const N-SEQ 8)        ; kids: exprs
 (const N-CALL 9)       ; a: operator, kids: operands
 (const N-PRIM 10)      ; a: prim, kids: operands
-(const N-LET 11)       ; kids: var, init, var, init…; b: body
+(const N-LET 11)       ; a: kind of binding, b: body, kids: var, init, var, init…
+(const LET-ESCAPE 1)   ; lexical exit, no first-class value or storage
 (const N-LETREC 12)    ; the same, the vars in scope for the inits, inits run in order
 (const N-DO 13)        ; a: test, b: result, c: body; kids: var, init, step…
 (const N-RECORD 14)    ; kids: type, field0, field1…
 
-(defstruct Node [(kind i64) (a i64) (b i64) (c i64) (value u64) (first i64) (count i64)])
+(defstruct Node [(location u64) (kind i64) (a i64) (b i64) (c i64) (value u64) (first i64) (count i64)])
 
 (defstruct Var
   [(name u64)
    (lam i64)          ; the procedure whose frame it is in
+   (needed bool) (deferred i64)
    (mutated bool)
+   (float-writes bool) ; all explicit writes require a checked flonum
    (captured bool)
    (slot i64)
    ; The procedure it is bound to (a let or letrec of a lambda), or -1: if it
@@ -43,10 +46,13 @@
 
 ;;; One clause of a procedure: its parameters (kids from `first`), a rest
 ;;; parameter or -1, and its body.
-(defstruct Clause [(first i64) (count i64) (rest i64) (body i64)])
+;;; After capture analysis, the shape of this clause and its bindings
+;;; stay fixed. Cache its inlining classification across call sites.
+(const INLINE-UNKNOWN -2)
+(defstruct Clause [(first i64) (count i64) (rest i64) (body i64) (inline-kind i64)])
 
 (defstruct Lam
-  [(parent i64)
+  [(startup bool) (reachable bool) (parent i64)
    (name u64)
    (clauses (ArrayList i64))
    ; Its free variables, in the order its closure holds them.
@@ -58,15 +64,21 @@
 (const B-MACRO 1)     ; a: which macro
 (const B-LOCAL 2)     ; a: var
 (const B-GLOBAL 3)    ; value: cell
+(const B-CONSTANT 6)  ; value: literal, no run-time cell
+(const B-DEFERRED 7)  ; value: expansion-time constant provider (closed AOT only)
+(const B-FRAME 5)     ; a: lexical vector variable, value: fixnum slot
 (const B-PRIM 4)      ; a: prim, value: the cell holding it as a procedure
 
 (defstruct Binding [(kind i64) (a i64) (value u64)])
 
-(defstruct Entry [(id u64) (prev i64) (binding Binding)])
+(defstruct Entry [(id u64) (prev i64) (owner i64) (binding Binding)])
 
 ;;; A frame of names; one with parent -1 is the top of its environment, and
 ;;; looks the names it does not have up in `globals`.
-(defstruct Frame [(parent i64) (last i64) (globals i64) (lam i64)])
+(defstruct BindingIndex [(table (HashMap u64 Binding))])
+(defstruct Frame [(parent i64) (last i64) (globals i64) (lam i64)
+                  (count i64) (index (ptr BindingIndex)) (source-names u64) (source-frames u64)
+                  (fragments u64) (available i64)])
 
 (defstruct Globals [(table (HashMap u64 Binding)) (name (slice u8))])
 
@@ -79,6 +91,7 @@
    (lams (ArrayList (ptr Lam)))
    (frames (ArrayList Frame))
    (entries (ArrayList Entry))
+   (lexicals (HashMap u64 i64))
    (globals (ArrayList (ptr Globals)))])
 
 (defn world-new [(ctx (ptr h/Ctx))] (-> (ptr World))
@@ -87,6 +100,7 @@
                 (World :ctx ctx :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [i64] a)
                        :vars (ArrayList::new [Var] a) :clauses (ArrayList::new [Clause] a)
                        :lams (ArrayList::new [(ptr Lam)] a) :frames (ArrayList::new [Frame] a)
+                       :lexicals (HashMap::new [u64 i64] a)
                        :entries (ArrayList::new [Entry] a) :globals (ArrayList::new [(ptr Globals)] a)))))
 
 (defn node [(w (ptr World)) (i i64)] (-> Node) (get (.nodes w) i))
@@ -100,7 +114,7 @@
   (- (len (.nodes w)) 1))
 
 (defn simple [(kind i64) (a i64) (b i64) (c i64) (value u64)] (-> Node)
-  (Node :kind kind :a a :b b :c c :value value :first 0 :count 0))
+  (Node :location 0 :kind kind :a a :b b :c c :value value :first 0 :count 0))
 
 (defn const! [(w (ptr World)) (v u64)] (-> i64) (add-node! w (simple N-CONST 0 0 0 v)))
 
@@ -108,27 +122,27 @@
 (defn with-kids! [(w (ptr World)) (kind i64) (a i64) (b i64) (xs (slice i64))] (-> i64)
   (let [first (len (.kids w))]
     (for x xs (push! (mut (.kids w)) x))
-    (add-node! w (Node :kind kind :a a :b b :c 0 :value 0 :first first :count (len xs)))))
+    (add-node! w (Node :location 0 :kind kind :a a :b b :c 0 :value 0 :first first :count (len xs)))))
 
 (defn do! [(w (ptr World)) (test i64) (result i64) (body i64) (bindings (slice i64))] (-> i64)
   (let [first (len (.kids w))]
     (for x bindings (push! (mut (.kids w)) x))
-    (add-node! w (Node :kind N-DO :a test :b result :c body :value 0 :first first :count (len bindings)))))
+    (add-node! w (Node :location 0 :kind N-DO :a test :b result :c body :value 0 :first first :count (len bindings)))))
 
 (defn var! [(w (ptr World)) (name u64) (lam i64)] (-> i64)
-  (push! (mut (.vars w)) (Var :name name :lam lam :mutated false :captured false :slot -1 :known -1))
+  (push! (mut (.vars w)) (Var :name name :lam lam :needed false :deferred -1 :mutated false :float-writes true :captured false :slot -1 :known -1))
   (- (len (.vars w)) 1))
 
 (defn lam! [(w (ptr World)) (parent i64) (name u64)] (-> i64)
   (let [a (malloc-allocator)]
-    (push! (mut (.lams w)) (alloc/box! a Lam (Lam :parent parent :name name :clauses (ArrayList::new [i64] a)
+    (push! (mut (.lams w)) (alloc/box! a Lam (Lam :startup false :reachable false :parent parent :name name :clauses (ArrayList::new [i64] a)
                                                   :free (ArrayList::new [i64] a))))
     (- (len (.lams w)) 1)))
 
 (defn clause! [(w (ptr World)) (l i64) (params (slice i64)) (rest i64) (body i64)] (-> i64)
   (let [first (len (.kids w))]
     (for p params (push! (mut (.kids w)) p))
-    (push! (mut (.clauses w)) (Clause :first first :count (len params) :rest rest :body body))
+    (push! (mut (.clauses w)) (Clause :first first :count (len params) :rest rest :body body :inline-kind INLINE-UNKNOWN))
     (let [c (- (len (.clauses w)) 1)]
       (push! (mut (.clauses (lam w l))) c)
       c)))
@@ -144,15 +158,44 @@
   (- (len (.globals w)) 1))
 
 (defn frame! [(w (ptr World)) (parent i64) (globals i64) (lam i64)] (-> i64)
-  (push! (mut (.frames w)) (Frame :parent parent :last -1 :globals globals :lam lam))
+  (push! (mut (.frames w)) (Frame :parent parent :last -1 :lam lam :count 0
+                                  :globals (if (< parent 0) globals (.globals (get (.frames w) parent)))
+                                  :index (primitive/cast (ptr BindingIndex) 0)
+                                  :fragments (if (< parent 0) 0 (.fragments (get (.frames w) parent)))
+                                  :available (if (< parent 0) 0 (.available (get (.frames w) parent)))
+                                  :source-frames (if (< parent 0) 0 (.source-frames (get (.frames w) parent)))
+                                  :source-names (if (< parent 0) 0 (.source-names (get (.frames w) parent)))))
   (- (len (.frames w)) 1))
 
 (defn frame [(w (ptr World)) (i i64)] (-> Frame) (get (.frames w) i))
 
+;;; Most scopes are tiny. In a wide lexical scope (a module, or a
+;;; large mutually recursive group), scanning the entire binding chain
+;;; for each global reference would make expansion quadratic. Promote
+;;; only such scopes. The original order is retained for image writing.
+(const INDEX-THRESHOLD 16)
 (defn bind! [(w (ptr World)) (f i64) (id u64) (b Binding)] (-> void)
   (let [fr (elem (mut (.frames w)) f)]
-    (push! (mut (.entries w)) (Entry :id id :prev (.last fr) :binding b))
-    (set! (.last fr) (- (len (.entries w)) 1))))
+    (when (= (.count fr) INDEX-THRESHOLD)
+      (let [a (malloc-allocator)
+            table (alloc/box! a BindingIndex (BindingIndex :table (HashMap::new [u64 Binding] a)))
+            (mut i) (.last fr)]
+        (while (>= i 0)
+          (let [entry (get (.entries w) i)]
+            ; Newest binding wins, as in the linked lookup.
+            (unless (contains? (.table table) (.id entry))
+              (set! (mut (.table table)) (.id entry) (.binding entry)))
+            (set! i (.prev entry))))
+        (set! (.index fr) table)))
+    (when (>= (.count fr) INDEX-THRESHOLD)
+      (set! (mut (.table (.index fr))) id b))
+    ; Most generated names have a single binder, and most global names
+    ; are never bound locally. A second binder switches resolution back
+    ; to the ordinary lexical walk, including for shadowed syntax.
+    (set! (mut (.lexicals w)) id (if (contains? (.lexicals w) id) -1 (len (.entries w))))
+    (push! (mut (.entries w)) (Entry :id id :prev (.last fr) :owner f :binding b))
+    (set! (.last fr) (- (len (.entries w)) 1))
+    (set! (.count fr) (+ (.count fr) 1))))
 
 (defn global-table [(w (ptr World)) (g i64)] (-> (ptr Globals)) (get (.globals w) g))
 
@@ -164,8 +207,10 @@
 
 ;;; The binding `id` has in frame `f`'s own entries, if any.
 (defn own-binding [(w (ptr World)) (f i64) (id u64)] (-> (Option Binding))
-  (let [(mut e) (.last (frame w f))]
+  (let [scope (frame w f) (mut e) (.last scope)]
     (block :found
+      (when (> (.count scope) INDEX-THRESHOLD)
+        (return-from :found (get (.table (.index scope)) id)))
       (while (>= e 0)
         (let [entry (get (.entries w) e)]
           (when (= (.id entry) id) (return-from :found (Some (.binding entry))))
@@ -174,9 +219,7 @@
 
 ;;; The globals at the top of frame `f`'s environment.
 (defn top-globals [(w (ptr World)) (f i64)] (-> i64)
-  (let [(mut x) f]
-    (while (>= (.parent (frame w x)) 0) (set! x (.parent (frame w x))))
-    (.globals (frame w x))))
+  (.globals (frame w f)))
 
 ;;; The procedure frame `f` is in (-1 at the top level).
 (defn frame-lam [(w (ptr World)) (f i64)] (-> i64) (.lam (frame w f)))

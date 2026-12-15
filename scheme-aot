@@ -1,0 +1,111 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+if [ "$(uname -sm)" != "Darwin arm64" ]; then
+  echo 'scheme-aot requires Apple Silicon macOS' >&2
+  exit 1
+fi
+js=false
+build=${SCHEME_AOT_BUILD:-"$root/build"}
+runtime="$build/scheme-runtime.a"
+coil_js=false
+if [ "${1:-}" = --with-coil-js ]; then
+  js=true
+  coil_js=true
+  runtime=${COIL_JS_RUNTIME:-"$build/js-scheme-runtime.a"}
+  shift
+elif [ "${1:-}" = --with-js-runtime ]; then
+  js=true
+  shift
+fi
+compact=
+if [ "${1:-}" = --compact ]; then
+  compact=--compact
+  shift
+fi
+if [ "$#" != 3 ] || [ "$2" != -o ]; then
+  echo 'usage: scheme-aot [--with-js-runtime|--with-coil-js] [--compact] program.scm -o executable' >&2
+  exit 2
+fi
+if [ ! -f "$1" ]; then
+  echo "scheme-aot: cannot read $1" >&2
+  exit 1
+fi
+if [ "$1" -ef "$3" ]; then
+  echo 'scheme-aot: source and output must differ' >&2
+  exit 2
+fi
+if [ -n "${SCHEME_AOT_BUILD:-}" ]; then
+  # A test or benchmark may pin a single prebuilt toolchain for all cases.
+  test -x "$build/scheme-asm" && test -f "$runtime" || {
+    echo "scheme-aot: incomplete toolchain in $build" >&2
+    exit 1
+  }
+elif "$coil_js"; then
+  if [ -z "${COIL_JS_RUNTIME:-}" ]; then
+    make -s -C "$root" aot build/js-runtime.a build/js-scheme-runtime.a
+  else
+    make -s -C "$root" build/scheme-asm build/js-runtime.a
+  fi
+elif "$js"; then
+  make -s -C "$root" aot build/js-runtime.a
+else
+  make -s -C "$root" aot
+fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/scheme-aot.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+# Direct Mach-O is the normal path. Older pinned toolchains may provide
+# only the textual assembly interface. A caller can explicitly select
+# either writer for comparison.
+format=${SCHEME_AOT_FORMAT:-object}
+if [ -n "${SCHEME_AOT_BUILD:-}" ] && [ -z "${SCHEME_AOT_FORMAT:-}" ] &&
+   [ -z "$compact" ] && [ ! -f "$build/scheme-abi.h" ]; then
+  format=assembly
+fi
+# Ask the compiler which runtime the generated image needs. Older
+# snapshots or explicitly supplied runtimes keep their original linkage.
+assemble() {
+  if "$coil_js" && [ -z "${COIL_JS_RUNTIME:-}" ] && [ -f "$build/scheme-runtime.a" ] &&
+     grep -q '^#define SC_LINK_INFO 1$' "$build/scheme-abi.h" 2>/dev/null; then
+    set -- "$@" --link-info "$tmp/link-info"
+  fi
+  "$build/scheme-asm" "$@"
+}
+case "$format" in
+  object)
+    input="$tmp/program.o"
+    assemble "$1" $compact --object "$input" ;;
+  assembly)
+    input="$tmp/program.s"
+    assemble "$1" $compact > "$input" ;;
+  *) echo 'scheme-aot: expected SCHEME_AOT_FORMAT=object or assembly' >&2; exit 2 ;;
+esac
+if [ -f "$tmp/link-info" ]; then
+  case "$(cat "$tmp/link-info")" in
+    closed) runtime="$build/scheme-runtime.a" ;;
+    open) ;;
+    *) echo 'scheme-aot: invalid compiler link information' >&2; exit 1 ;;
+  esac
+fi
+# Generated code walks the frame, cell and line sections by address.
+# Only toolchains that mark them live can safely use ld's dead stripping.
+strip=
+if grep -q '^#define SC_RETAINED_IMAGE_SECTIONS 1$' "$build/scheme-abi.h" 2>/dev/null; then
+  strip='-Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-x'
+fi
+if "$js"; then
+  # Legacy hosts used weak imports. The current ABI supplies explicit
+  # linker edges for every entry point the image actually uses.
+  imports=
+  if [ "$runtime" = "$build/scheme-runtime.a" ] &&
+     ! grep -q '^#define SC_HOST_LINKS 1$' "$build/scheme-abi.h" 2>/dev/null; then
+    imports='-Wl,-U,_scheme_js_translate -Wl,-U,_scheme_js_extend'
+  fi
+  c++ $strip $imports "$input" "$build/js-runtime.a" "$runtime" "${PCRE2_PREFIX:-/opt/homebrew/opt/pcre2}/lib/libpcre2-32.a" \
+    "${ADA_PREFIX:-/opt/homebrew/opt/ada-url}/lib/libada.dylib" \
+    "${ICU_PREFIX:-/opt/homebrew/opt/icu4c}/lib/libicuuc.dylib" \
+    "${ICU_PREFIX:-/opt/homebrew/opt/icu4c}/lib/libicui18n.dylib" \
+    -lz -framework CoreFoundation -o "$3"
+else
+  cc $strip "$input" "$root/src/entry.c" "$runtime" -o "$3"
+fi

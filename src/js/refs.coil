@@ -1,0 +1,254 @@
+;;; A reference keeps the base and computed key alive through the read,
+;;; right-hand side and write. Method calls also need the original base.
+(module js.refs)
+(import "coil.string" :as str)
+(import "js.enumeration" :as enum)
+(import "js.grammar" :use [Node])
+(import "js.bind" :as b :use [Unit Scope Binding lookup found? fresh constant])
+(import "js.fields" :as fields)
+(import "js.ops" :as op)
+(import "js.text" :use [fmt lit kind kid unwrap buffer])
+(import "js.emit" :use [h1 h2 h3 h4 h5 boolean bind1 U GLOBAL nullish])
+(import "js.expr" :as x)
+(import "js.functions" :as fn)
+(import "js.locations" :as loc)
+
+(defstruct Ref [(bindings String) (base String) (key String) (name String) (slot (ptr Binding))
+                (global bool) (resolved String) (named bool) (super bool) (parent String) (layout String) (ordinal i64) (strict bool) (env String)])
+
+(defn site [(u (ptr Unit)) (key String)] (-> String)
+  (b/property-site u key))
+(defn global-site [(u (ptr Unit)) (name String)] (-> String)
+  (match (get (.names u) name)
+    (Some [id] id)
+    (None [] (let [id (b/eager-site u (lit name))]
+               (set! (mut (.names u)) name id) id))))
+(defn name-read [(u (ptr Unit)) (base String) (name String)] (-> String)
+  (if (= name "length") (h1 op/Length base)
+      (h2 op/GetName base (site u (lit name)))))
+(defn global-read [(u (ptr Unit)) (name String)] (-> String)
+  (case name "undefined" U "NaN" "+nan.0" "Infinity" "+inf.0"
+        (h2 op/GlobalRead GLOBAL (global-site u name))))
+;;; A lexical initialization in a forward statement list dominates
+;;; later expressions, including the creation of nested closures. Hoisted
+;;; functions are emitted before the list. In a switch any case can be
+;;; entered directly, and CPS builds continuations in reverse order.
+;;; Neither of those scopes can infer initialization from emission order.
+(defn needs-check? [(s (ptr Scope)) (v (ptr Binding))] (-> bool)
+  (and (or (.temporal v) (b/lexical? (.storage v)))
+       (or (not (b/initialized? v))
+           (and (> (.level s) (.level v)) (or (.temporal v) (= (.storage v) "catch"))))))
+(defn read-var [(u (ptr Unit)) (s (ptr Scope)) (v (ptr Binding))] (-> String)
+  (when (and (.private-worker v) (= (.worker-object v) ""))
+    (set! (.worker-object v)
+          (fn/function-object u (.decl v) (.key v) false (.worker v) (fn/arity (.decl v)) 0)))
+  (cond (!= (.backing v) "") (h3 op/WithGet (.backing v) (lit (.key v)) (boolean (.strict s)))
+        (!= (.reference v) "") (.reference v)
+        (.global v) (global-read u (.key v))
+        (needs-check? s v)
+          (h1 op/CheckLet (.id v))
+        :else (.id v)))
+(defn ident [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  ;; A name lookup can raise a ReferenceError before a subsequent
+  ;; member access or call. Mark the lookup itself, leaving local loads
+  ;; without runtime checks free of source attributes.
+  (if (.dynamic u)
+      (let [ref (address u s n)] (loc/at u s n (wrap ref (read-ref u s ref))))
+      (let [v (lookup s (.text n))]
+        (if (found? v)
+            (let [read (read-var u s v)]
+              (if (or (= read (.id v)) (= read (.reference v))) read (loc/at u s n read)))
+            (loc/at u s n (global-read u (.text n)))))))
+
+(defn set-var [(u (ptr Unit)) (s (ptr Scope)) (v (ptr Binding)) (value String) (init bool)] (-> String)
+  (let [id (.id v) key (.key v)]
+    (cond
+      (!= (.backing v) "") (h4 op/WithSet (.backing v) (lit key) value (boolean (.strict s)))
+      (!= (.setter v) "") (fmt "({} {})" (.setter v) value)
+      (.global v) (h4 op/GlobalWrite GLOBAL (site u (lit key)) value (boolean (.strict s)))
+      init (do (when (or (.ordered s) (.temporal v) (= (.storage v) "catch"))
+                 (set! (.ready v) true))
+               (fmt "(set! {} {})" id value))
+      (= (.storage v) "import") (h2 op/ConstWrite value U)
+      (or (= (.storage v) "const")
+          (and (= (.storage v) "self") (.strict s))) (h2 op/ConstWrite value id)
+      (= (.storage v) "self") value
+      (needs-check? s v)
+        (bind1 "rhs" value (fmt "(begin {} (set! {} rhs) rhs)" (h1 op/CheckLet id) id))
+      :else (fmt "(begin (set! {} {}) {})" id value id))))
+
+(defn member? [(k String)] (-> bool)
+  (or (= k "Member") (= k "Index") (= k "OptMember") (= k "OptIndex")))
+(defn private-key [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [v (lookup s (.text n))]
+    (unless (and (found? v) (= (.storage v) "private"))
+      (b/error-at u n (fmt "undeclared private name '{}'" (.text n))))
+    (.id v)))
+
+;;; Eval declarations newly installed in a variable environment are
+;;; deletable. After delete, resolve a later reference against the next
+;;; outer binding. Their actual cells are found by resolve-objects!.
+(defn static-slot [(s (ptr Scope)) (key String)] (-> (ptr Binding))
+  (block :done
+    (let [(mut t) s]
+      (while (b/valid? t)
+        (let [v (b/own t key)]
+          (when (and (found? v) (= (.backing v) "")) (return-from :done v)))
+        (set! t (.parent t)))
+      (b/no-binding))))
+;;; Check an object environment once when constructing a reference.
+;;; The right side of an assignment can change @@unscopables or delete
+;;; a property. A variable environment never supplies a call receiver.
+(defn resolve-objects! [(u (ptr Unit)) (s (ptr Scope)) (key String) (r (mut Ref))] (-> void)
+  (let [(mut t) s (mut clauses) (buffer) (mut receivers) (buffer)]
+    (while (b/valid? t)
+      (let [v (b/own t key)] (when (and (found? v) (= (.backing v) "")) (break)))
+      (let [object (.object t) env (if (= object "") (.extension t) object)]
+        (unless (= env "")
+          (str/format! (mut clauses) "({} {})" (h2 op/WithHas env (lit key)) env)
+          (unless (= object "") (str/format! (mut receivers) "(eq? {} {})" "current" object))))
+      (set! t (.parent t)))
+    (when (> (len clauses) 0)
+      (let [id (fresh u "env")]
+        (set! (.env r) id)
+        (set! (.bindings r) (fmt "({} (cond {} (else #f)))" id (as-str clauses)))
+        (when (> (len receivers) 0)
+          (set! (.base r) (fmt "(let ((current {})) (if (or {}) current js-undefined))" id (as-str receivers)))))))
+  0)
+(defn address [(u (ptr Unit)) (s (ptr Scope)) (target Node)] (-> Ref)
+  (let [n (unwrap target) k (kind n) (mut r) (zeroed Ref)]
+    (set! (.strict r) (.strict s))
+    (cond
+      (or (= k "Ident") (= k "BindName"))
+        (let [v (static-slot s (.text n))]
+          (set! (.slot r) v)
+          (set! (.name r) (.text n))
+          (set! (.base r) U)
+          (set! (.global r) (not (found? v)))
+          (when (.global r) (set! (.key r) (global-site u (.text n))))
+          (when (.dynamic u) (resolve-objects! u s (.text n) (mut r))) 0)
+      (member? k)
+        (let [obj (kid n 0) key (kid n 1)
+              named (or (= k "Member") (= k "OptMember"))
+              super (= (kind obj) "Super")
+              base (fresh u "base")
+              value (if super (let [receiver (b/receiver-scope s)]
+                                (if (.derived receiver) (h1 op/CheckDerived (.this receiver)) (.this receiver)))
+                              (x/expr u s obj))
+              bindings (fmt "({} {})" base value)]
+          (when (and super (= (.home (b/receiver-scope s)) ""))
+            (b/error-at u obj "super property outside method"))
+          (set! (.base r) base) (set! (.super r) super)
+          (set! (.name r) (.text key))
+          (set! (.named r) named)
+          (when named
+            (let [v (fields/receiver s n) i (fields/ordinal v (.text key))]
+              (when (>= i 0)
+                (set! (.layout r) (.token (.access v))) (set! (.ordinal r) i))))
+          (cond (= (kind key) "PrivateName")
+              (do (set! (.bindings r) bindings) (set! (.named r) false)
+                  (set! (.key r) (private-key u s key)) 0)
+              named
+              (do (set! (.bindings r) bindings)
+                  (set! (.key r) (if super (lit (.text key)) (site u (lit (.text key))))) 0)
+              :else
+              (let [id (fresh u "key")]
+                (set! (.key r) id)
+                (set! (.bindings r) (fmt "{}({} {})" bindings id (x/expr u s key))) 0))
+          ;; GetSuperBase follows evaluation of the computed expression,
+          ;; but precedes key conversion, getters and the right-hand side.
+          (when super
+            (let [parent (fresh u "parent")]
+              (set! (.parent r) parent)
+              (set! (.bindings r) (fmt "{}({} {})" (.bindings r) parent
+                                     (h1 op/ClassParent (.home (b/receiver-scope s))))))) 0)
+      :else (b/error-at u n "invalid assignment target"))
+    r))
+(defn wrap [(r Ref) (body String)] (-> String)
+  (if (= (len (.bindings r)) 0) body (fmt "(let* ({}) {})" (.bindings r) body)))
+
+(defn read-ref [(u (ptr Unit)) (s (ptr Scope)) (r Ref)] (-> String)
+  (let [fallback (read-direct u s r)]
+    (if (= (.env r) "") fallback
+        (fmt "(if {} {} {})" (.env r) (h3 op/WithGet (.env r) (lit (.name r)) (boolean (.strict r))) fallback))))
+(defn read-direct [(u (ptr Unit)) (s (ptr Scope)) (r Ref)] (-> String)
+  (cond (found? (.slot r)) (read-var u s (.slot r))
+        (.global r) (global-read u (.name r))
+        (and (.super r) (.named r)) (h3 op/SuperName (.parent r) (site u (.key r)) (.base r))
+        (.super r) (h3 op/SuperGet (.parent r) (.key r) (.base r))
+        (!= (.layout r) "") (fields/read (.base r) (.key r) (.ordinal r) (.layout r))
+        :else (h2 (if (.named r) op/GetName op/Get) (.base r) (.key r))))
+(defn store [(u (ptr Unit)) (s (ptr Scope)) (r Ref) (value String)] (-> String)
+  (if (= (.env r) "") (store-direct u s r value)
+      (fmt "(if {} {} {})" (.env r) (h4 op/WithSet (.env r) (lit (.name r)) value (boolean (.strict r)))
+           (store-direct u s r value))))
+(defn store-direct [(u (ptr Unit)) (s (ptr Scope)) (r Ref) (value String)] (-> String)
+  (cond (found? (.slot r)) (set-var u s (.slot r) value false)
+        (.global r)
+          (let [key (site u (lit (.name r)))]
+            (if (= (.resolved r) "") (h4 op/GlobalWrite GLOBAL key value (boolean (.strict r)))
+              (let [rhs (fresh u "assigned")]
+                (bind1 rhs value (fmt "(if {} {} {})" (.resolved r)
+                  (h4 op/GlobalWrite GLOBAL key rhs "#t")
+                  (h1 op/ReferenceError (lit (fmt "{} is not defined" (.name r)))))))))
+        (.super r) (h5 op/SuperPut (.parent r) (.key r) (.base r) value (boolean (.strict r)))
+        ;; A read hit only establishes that a data slot exists. A write
+        ;; cache also guarantees it is writable, even for the same key.
+        (!= (.layout r) "") (fields/write (.base r) (site u (lit (.name r))) (.ordinal r) (.layout r) value (.strict r))
+        (.named r) (h4 op/PutName (.base r) (site u (lit (.name r))) value (boolean (.strict r)))
+        :else (h4 op/Put (.base r) (.key r) value (boolean (.strict r)))))
+(defn compound [(symbol String)] (-> i64)
+  (case symbol "+=" op/Add "-=" op/Sub "*=" op/Mul "/=" op/Div "%=" op/Mod "**=" op/Pow
+        "&=" op/And "|=" op/Or "^=" op/Xor "<<=" op/Shl ">>=" op/Shr ">>>=" op/LShr
+        (panic "invalid assignment operator: {}" symbol)))
+;;; GetValue records ToPropertyKey's result in the reference for a
+;;; subsequent PutValue. Primitive keys are already safe to reuse and
+;;; integer indices stay unboxed. A null base throws before coercion.
+;;; Simple "=" converts its key only when storing, after evaluating RHS.
+(defn modify [(u (ptr Unit)) (s (ptr Scope)) (target Node) (sym String)] (-> Ref)
+  (let [(mut ref) (address u s target)]
+    ;; Resolve the LHS first. A strict assignment to a missing name
+    ;; still evaluates the RHS, even if that creates the property.
+    (when (and (.global ref) (.strict ref) (= sym "="))
+      (let [id (fresh u "resolved") lookup (h1 op/ResolveGlobal (.key ref))]
+        (set! (.resolved ref) id)
+        (set! (.bindings ref) (fmt "{}({} {})" (.bindings ref) id
+          (if (= (.env ref) "") lookup (fmt "(or {} {})" (.env ref) lookup))))))
+    (when (and (!= sym "=") (= (kind (unwrap target)) "Index"))
+      (let [raw (.key ref) id (fresh u "property")
+            obj (if (.super ref) (.parent ref) (.base ref))
+            key (fmt "(if (and (%js-object? {}) (not {})) {} {})" raw (nullish obj) (h1 op/ToPropertyKey raw) raw)]
+        (set! (.bindings ref) (fmt "{}({} {})" (.bindings ref) id key))
+        (set! (.key ref) id)))
+    ref))
+(defn update [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (update-ref u s (modify u s (kid n 0) (kind n)) (kind n)))
+(defn update-ref [(u (ptr Unit)) (s (ptr Scope)) (r Ref) (k String)] (-> String)
+  (let [post (or (= k "PostInc") (= k "PostDec"))
+        id (if (or (= k "PreInc") (= k "PostInc")) op/Increment op/Decrement)
+        old (fresh u "old") next (h2 id old "1")
+        written (store u s r next)
+        slow (bind1 old (h1 op/ToNumeric (read-ref u s r))
+               (if post (fmt "(begin {} {})" written old) written))]
+    (wrap r (if (= (.layout r) "") slow
+              (fmt "(or (%js-step-field {} {} {} {} {}) {})" (.base r) (.layout r)
+                   (.ordinal r) (if (= id op/Increment) 1 -1) (boolean post) slow)))))
+(defn assignment [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [lhs (kid n 0) sym (.text (kid n 1)) rhs (kid n 2)]
+    (if (or (= (kind lhs) "ArrayLit") (= (kind lhs) "ObjectLit"))
+        (x/assign-pattern u s lhs (x/expr u s rhs) false)
+        (let [r (modify u s lhs sym)
+              keys (enum/initializer u s lhs rhs)
+              value (if (= keys "") (x/named u s rhs (if (= (kind lhs) "Ident") (.text lhs) "")) keys)]
+          (assign-ref u s r sym value)))))
+(defn assign-ref [(u (ptr Unit)) (s (ptr Scope)) (r Ref) (sym String) (value String)] (-> String)
+  (wrap r
+    (if (= sym "=")
+        (store u s r value)
+        (let [old (fresh u "old") read (read-ref u s r)]
+          (bind1 old read
+            (case sym
+              "&&=" (fmt "(if {} {} {})" (h1 op/Truthy old) (store u s r value) old)
+              "||=" (fmt "(if {} {} {})" (h1 op/Truthy old) old (store u s r value))
+              "??=" (fmt "(if {} {} {})" (nullish old) (store u s r value) old)
+              (store u s r (h2 (compound sym) old value))))))))

@@ -128,3 +128,14 @@ ok
 (1000 1000 #t)
 (7 -7 4611686018427387903 -4611686018427387904 ("fixnum: not a fixnum" (4611686018427387904)) ("fixnum: not a fixnum" (-4611686018427387905)) ("fixnum: not a fixnum" (1.5)) 4950)
 (#() #(2) #(1 2 3) #() (64 3 66) (65 2 66) #(b c) #(a b c) #((young)) "vector-copy: a range out of bounds" "vector-copy: a range out of bounds" "vector-copy: a range out of bounds" "vector-copy: not a vector")
+(#t 7 (255 shared young) #t)
+#t
+#t
+(#t other)
+checked
+(-0.0 -0.0 -0.0 -0.0)
+(-1.0 -0.0 -0.0 -0.0)
+(0.0 1.0 0.0 0.0)
+(-2.0 -1.0 -1.0 -2.0)
+(2.0 3.0 2.0 2.0)
+(-0.0 -0.0 -0.0 -0.0)

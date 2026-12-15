@@ -1,0 +1,184 @@
+;;; Scalar replacement across pure JavaScript calls. Keep literal fields
+;;; as compiler values until a local store requires a snapshot. No record
+;;; can be exposed by identity, passed to guest code, or escape a region.
+(module js.scalar)
+(import "coil.alloc" :use [box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "hl.rt" :use [value-allocator])
+(import "js.bind" :as b :use [Unit Scope fresh lookup found?])
+(import "js.units" :as units)
+(import "js.grammar" :use [Node])
+(import "js.text" :use [kind kid fmt unwrap absent? buffer])
+(import "js.infer" :as infer)
+(import "js.data" :as data)
+(import "js.kernel" :as k :use [Plan Slot resolve])
+(import "js.numeric" :as q :use [Value Field require miss])
+(import "js.loops" :as loop-ir)
+(import "js.columns" :as col)
+
+(defn record [] (-> Value)
+  (let [(mut v) (zeroed Value)]
+    (set! (.type v) "record")
+    (set! (.fields v) (ArrayList::new [Field] (value-allocator))) v))
+(defn append [(v (mut Value)) (name String) (value Value)] (-> void)
+  (push! (mut (.fields v)) (Field :name name :value (box! (value-allocator) Value value))) 0)
+(defn literal [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> Value)
+  (let [(mut v) (record) items (kid n 0)]
+    (require (and (data/shape? items) (<= (len (.kids items)) 24)))
+    (for prop (.kids items)
+      (let [key (kid prop 0) rhs (if (= (kind prop) "Prop") (kid prop 1) key)]
+        (append (mut v) (.text key) (loop-ir/expression p s rhs false))))
+    v))
+(defn field [(v Value) (name String)] (-> Value)
+  (block :found
+    (require (= (.type v) "record"))
+    (for f (.fields v)
+      (when (= name (.name f)) (return-from :found (load (.value f)))))
+    ;; An absent key could have a getter on Object.prototype.
+    (miss)))
+(defn member [(p (ptr Plan)) (s (ptr Scope)) (n Node)] (-> Value)
+  (block :done
+    (let [base (unwrap (kid n 0)) name (.text (kid n 1))]
+      (require (= (kind (kid n 1)) "PropName"))
+      (when (and (or (= (kind base) "This") (col/named? base)) (col/from-column? p s n))
+        (return-from :done (col/load-field (col/field p s n))))
+      (when (or (= (kind base) "This") (= (kind base) "NewExpr") (= (kind base) "CallExpr") (= (kind base) "ObjectLit") (= (kind base) "Member"))
+        (return-from :done (field (loop-ir/expression p s base false) name)))
+      (when (= (kind base) "Ident")
+        (let [v (.value (resolve p s base))]
+          (when (= (.type v) "record") (return-from :done (field v name)))))
+      (cond
+        (and (= name "length") (.unit-reads (.v (resolve p s base))))
+          (units/length-of p s base)
+        (= name "length")
+          (if (and (.columnar p) (= (.type (.value (resolve p s base))) "")
+                   (= (& infer/MASK (.type (.v (resolve p s base)))) 0))
+              (col/length-of p s base) (k/length-of p s base))
+        :else (col/load-field (col/field p s n))))))
+(defn snapshot [(p (ptr Plan)) (v Value) (out (mut str/StringBuilder))] (-> Value)
+  (if (= (.type v) "record")
+      (let [(mut copy) (record)]
+        (set! (.allocation copy) (.allocation v))
+        (for f (.fields v)
+          (append (mut copy) (.name f) (snapshot p (load (.value f)) (mut out))))
+        copy)
+      (let [id (fresh (.u p) "scalar")]
+        (str/format! (mut out) "({} {})" id (if (q/fp? v) (q/checked v) (.code v)))
+        (q/use-code v id))))
+
+;;; Only simple, known declaration workers can be transparent. All
+;;; arguments are lowered before installing the callee's scope. Aliasing
+;;; a read-only parameter retains array guards on the original owner.
+(defn argument [(p (ptr Plan)) (s (ptr Scope)) (arg Node)] (-> (ptr Slot))
+  (if (= (kind arg) "Ident")
+    (let [actual (resolve p s arg)]
+      (if (.local actual)
+        (require (or (!= (.type (.value actual)) "") (!= (.row actual) "")))
+        (k/check p (fmt "(not (eq? {} js-hole))" (.id (.v actual)))))
+      actual)
+    (let [slot (box! (value-allocator) Slot (zeroed Slot))]
+      (set! (.local slot) true)
+      (set! (.value slot) (loop-ir/expression p s arg false))
+      slot)))
+(defn locals [(p (ptr Plan)) (t (ptr Scope)) (body Node) (first i64)] (-> void)
+  (for i (range first (- (len (.kids body)) 1))
+    (let [statement (kid body i)]
+      (require (or (= (kind statement) "ConstDecl") (= (kind statement) "LetDecl")))
+      (for d (.kids (kid statement 0))
+        (let [target (resolve p t (kid d 0))]
+          (require (and (not (.written (.v target))) (not (absent? (kid d 1)))))
+          (set! (.value target) (loop-ir/expression p t (kid d 1) false)))))) 0)
+
+(defn call [(p (ptr Plan)) (s (ptr Scope)) (callee Node) (args (ArrayList Node))] (-> Value)
+  (let [(mut setup) (buffer) result (expand p s callee args (mut setup))]
+    (require (= (len setup) 0)) result))
+(defn expand [(p (ptr Plan)) (s (ptr Scope)) (callee Node) (args (ArrayList Node))
+              (setup (mut str/StringBuilder))] (-> Value)
+  (require (not (b/valid? (.method-scope p))))
+  (require (and (= (kind callee) "Ident") (< (.inlines p) 24)))
+  (set! (.inlines p) (+ (.inlines p) 1))
+  (let [v (lookup s (.text callee))]
+    (require (and (found? v) (!= (.worker v) "") (not (.written v))))
+    (let [decl (.decl v) t (b/scope (.u p) decl) body (kid (b/fun-body decl) 0)
+          params (.kids (kid (b/param-list decl) 0)) count (len (.kids body))
+          (mut inputs) (ArrayList::new [(ptr Slot)] (value-allocator))]
+      (require (and (> count 0) (<= count 12) (= (kind (kid body (- count 1))) "Return")
+                    (= (.body t) t) (not (.uses-args t)) (not (.uses-this t))
+                    (= (len params) (len args))))
+      (for arg args (push! (mut inputs) (argument p s (unwrap arg))))
+      (for local (.order t)
+        (require (not (contains? (.slots p) (.id local))))
+        (set! (.local (k/slot p local)) true))
+      (for j (range 0 (len args))
+        (let [formal (b/own t (.text (kid (get params j) 0))) actual (get inputs j)]
+          (require (and (found? formal) (not (.redeclared formal)) (not (.written formal))))
+          (unless (found? (.v actual)) (set! (.v actual) formal))
+          (set! (mut (.slots p)) (.id formal) actual)))
+      (let [tail (unwrap (kid (kid body (- count 1)) 0))
+            result (if (= (kind (kid body 0)) "If")
+                       (fold p t v body params tail (mut setup))
+                       (do (locals p t body 0) (loop-ir/expression p t tail false)))]
+        (require (<= (len (.code result)) 8192))
+        (for local (.order t) (remove! (mut (.slots p)) (.id local)))
+        result))))
+;;; Turn an induction variable and a nonescaping product carried through
+;;; self-tail calls into one counted Scheme loop. Every next component is
+;;; computed before installing any of them (parallel assignment).
+(defn parameter [(t (ptr Scope)) (node Node)] (-> (ptr b/Binding))
+  (let [n (unwrap node)]
+    (require (= (kind n) "Ident"))
+    (let [v (b/own t (.text n))]
+      (require (and (found? v) (= (.storage v) "param"))) v)))
+(defn bind [(p (ptr Plan)) (v (ptr b/Binding)) (val Value)] (-> void)
+  (let [slot (box! (value-allocator) Slot (zeroed Slot))]
+    (set! (.v slot) v) (set! (.value slot) val) (set! (.local slot) true)
+    (set! (mut (.slots p)) (.id v) slot)) 0)
+(defn fold [(p (ptr Plan)) (t (ptr Scope)) (worker (ptr b/Binding)) (body Node)
+            (params (ArrayList Node)) (tail Node) (setup (mut str/StringBuilder))] (-> Value)
+  (let [test (kid body 0) predicate (unwrap (kid test 0)) ret (kid test 1)
+        inclusive (= (kind predicate) "Gt")]
+    (require (and (or inclusive (= (kind predicate) "Ge")) (= (kind ret) "Return") (absent? (kid test 2))
+                  (= (kind tail) "CallExpr") (= (kind (kid tail 0)) "Ident")
+                  (= (lookup t (.text (kid tail 0))) worker)))
+    (let [cursor (parameter t (kid predicate 0)) end (parameter t (kid predicate 1))
+          carried (parameter t (kid ret 0)) args (.kids (kid (kid tail 1) 0))
+          state (loop-ir/expression p t (kid ret 0) false) (mut next) (zeroed Node) (mut step) 0
+          initial (loop-ir/expression p t (kid predicate 0) true) limit (loop-ir/expression p t (kid predicate 1) true)
+          last (- (.hi limit) (if inclusive 0 1)) induction (fresh (.u p) "index")
+          (mut registers) (record)]
+      (require (and (!= cursor end) (!= cursor carried) (!= end carried) (= (len params) (len args))
+                    (q/int? initial) (q/int? limit) (>= (.lo initial) 0) (>= (.lo limit) 0)
+                    (= (.type state) "record") (> (len (.fields state)) 0)))
+      (for i (range 0 (len args))
+        (let [v (b/own t (.text (kid (get params i) 0))) arg (unwrap (get args i))]
+          (cond
+            (= v carried) (do (set! next arg) 0)
+            (= v cursor)
+              (do
+                (require (and (= (kind arg) "Add") (= (parameter t (kid arg 0)) cursor)
+                              (= (kind (kid arg 1)) "Num")))
+                (set! step (q/literal (.text (kid arg 1)))) 0)
+            :else (require (= (parameter t arg) v)))))
+      (require (and (> step 0) (<= step q/MAX-WORD) (<= (+ last step) q/SAFE) (<= (.lo initial) last)))
+      (for f (.fields state)
+        (let [id (fresh (.u p) "component")]
+          (str/format! (mut setup) "({} {})" id (q/checked (load (.value f))))
+          (append (mut registers) (.name f) (q/real id))))
+      (bind p carried registers)
+      (bind p cursor (q/between induction (.lo initial) last
+                       (if inclusive (q/upper limit) (fmt "(%fx-sub/u {} 1)" (q/upper limit)))))
+      (locals p t body 1)
+      (let [result (loop-ir/expression p t next false)
+            (mut advance) (buffer) (mut stores) (buffer)]
+        (require (and (= (.type result) "record") (= (len (.fields result)) (len (.fields state)))))
+        (for f (.fields registers)
+          (let [temp (fresh (.u p) "next")]
+            (str/format! (mut advance) "({} {})" temp (q/checked (field result (.name f))))
+            (str/format! (mut stores) "(set! {} {})" (.code (.value f)) temp)))
+        (str/format! (mut setup)
+          "({} (do (({} (%fixnum/u {}) (%fx-add/u {} {}))) ((not ({} {} {})) js-undefined)
+                (let* ({}) {})))"
+          (fresh (.u p) "fold") induction (.code initial) induction step
+          (if inclusive "%fx-le/u" "%fx-lt/u") induction (.code limit) (as-str advance) (as-str stores))
+        registers))))

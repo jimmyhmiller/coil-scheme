@@ -1,0 +1,39 @@
+;;; Capture a primitive string and check the intrinsic method without
+;;; executing a property getter. Code-unit reads stay relative to the
+;;; traced string, so a GC cannot invalidate an interior pointer.
+(module js.units)
+(import "js.bind" :as b :use [Scope])
+(import "js.grammar" :use [Node])
+(import "js.text" :use [kind kid unwrap fmt])
+(import "js.kernel" :as k :use [Plan resolve check prepare])
+(import "js.loops" :as loops)
+(import "js.numeric" :as q :use [Value require])
+(import "js.intrinsics" :as fast)
+(import "js.refs" :as ref)
+(import "js.ops" :as op)
+(import "js.emit" :use [h3])
+
+(defn extent [(p (ptr Plan)) (id String)] (-> String)
+  (match (get (.units p) id)
+    (Some [length] length)
+    (None []
+      (let [length (prepare p "units" (fmt "(%js-unit-count {})" id))
+            u (.u p) site (ref/site u "\"charCodeAt\"")
+            expected (fast/original u "String.prototype" "charCodeAt")]
+        (check p (fmt "(%js-index-in-range? {} 4294967296)" length))
+        (check p (h3 op/CheckStringMethod id site expected))
+        (set! (mut (.units p)) id length)
+        length))))
+(defn string-id [(p (ptr Plan)) (s (ptr Scope)) (base Node)] (-> String)
+  (let [x (resolve p s base)]
+    (require (and (= (.writes x) 0) (not (.local x)) (= (.type (.value x)) "")))
+    (.id (.v x))))
+(defn length-of [(p (ptr Plan)) (s (ptr Scope)) (base Node)] (-> Value)
+  (let [length (extent p (string-id p s base))]
+    (q/between (fmt "(%fixnum/u {})" length) 0 q/MAX-WORD length)))
+(defn code-at [(p (ptr Plan)) (s (ptr Scope)) (base Node) (index Node)] (-> Value)
+  (let [id (string-id p s base) length (extent p id) i (loops/expression p s index true)]
+    (require (q/int? i))
+    (if (and (>= (.lo i) 0) (= (.bound i) (fmt "(%fx-sub/u {} 1)" length)))
+      (q/integer (fmt "(%js-string-unit/u {} {})" id (.code i)) 0 65535)
+      (q/unit (fmt "(%js-unit-or-nan/u {} {})" id (.code i))))))

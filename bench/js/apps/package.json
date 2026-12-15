@@ -1,0 +1,17 @@
+{
+  "private": true,
+  "dependencies": {
+    "acorn": "8.19.2",
+    "big.js": "7.0.1",
+    "diff": "9.0.0",
+    "esbuild": "0.25.12",
+    "fast-deep-equal": "3.1.3",
+    "fast-json-stable-stringify": "2.1.0",
+    "js-yaml": "4.1.1",
+    "lodash-es": "4.18.1",
+    "marked": "12.0.2",
+    "path-to-regexp": "6.3.0",
+    "semver": "7.6.3",
+    "zod": "3.25.76"
+  }
+}

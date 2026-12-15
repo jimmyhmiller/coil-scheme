@@ -10,10 +10,10 @@
 (import "coil.math" :as math)
 (import "coil.cc" :as cc)
 
-(extern malloc :cc (cc/C) [u64] (-> (ptr i8)))
-(extern free :cc (cc/C) [(ptr i8)] (-> void))
-(extern memcpy :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
-(extern memset :cc (cc/C) [(ptr i8) i32 u64] (-> (ptr i8)))
+(extern malloc :cc (cc/NativeCc::C) [u64] (-> (ptr i8)))
+(extern free :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(extern memcpy :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+(extern memset :cc (cc/NativeCc::C) [(ptr i8) i32 u64] (-> (ptr i8)))
 
 (defstruct Big [(neg bool) (mag (ArrayList u64))])
 

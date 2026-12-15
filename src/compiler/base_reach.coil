@@ -1,0 +1,178 @@
+;;; The AOT base library is normally a collection of pure procedure
+;;; definitions. Mark references in the input and follow them through
+;;; those definitions. A lexical name collision retains too much, never
+;;; too little. Follow macro templates only when the syntax is used. Treat
+;;; a record and its generated bindings as one declaration. Preserve the
+;;; execution order of every remaining top-level form.
+(module scheme.base-reach)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "scheme.heap" :as h)
+(import "scheme.data" :as d)
+(import "scheme.objects" :as o)
+(import "scheme.escape" :as esc)
+
+(defstruct Plan
+  [(all bool) (marked (HashMap u64 bool)) (seen (HashMap u64 bool))
+   (work (ArrayList u64)) (definitions (HashMap u64 u64))])
+(defn mark! [(p (mut Plan)) (sym u64)] (-> void)
+  (unless (contains? (.marked p) sym)
+    (set! (mut (.marked p)) sym true)
+    (push! (mut (.work p)) sym)) 0)
+
+;;; Visit the reader's graph, including dotted tails and cyclic data. A
+;;; syntax-rules template can use identifiers nested in quoted structure.
+(defn scan! [(p (mut Plan)) (form u64)] (-> void)
+  (block :done
+    (let [(mut v) form]
+      (while (o/pair? v)
+        (when (contains? (.seen p) v) (return-from :done 0))
+        (set! (mut (.seen p)) v true)
+        (scan! (mut p) (o/car v))
+        (set! v (o/cdr v)))
+      (cond (o/symbol? v) (mark! (mut p) v)
+            (and (o/vector? v) (not (contains? (.seen p) v)))
+              (do (set! (mut (.seen p)) v true)
+                  (for i (range 0 (o/vector-length v)) (scan! (mut p) (o/vector-ref v i))) 0)
+            :else 0))) 0)
+
+;;; Only the compiler's own prelude passes through here. Never hide
+;;; diagnostics, effects or redefinitions in an application or library.
+(defn register! [(p (mut Plan)) (sym u64) (form u64)] (-> void)
+  (if (or (not (o/symbol? sym)) (contains? (.definitions p) sym))
+      (set! (.all p) true)
+      (set! (mut (.definitions p)) sym form)) 0)
+
+(defn record! [(p (mut Plan)) (form u64)] (-> void)
+  (let [args (o/cdr form) ctor (o/car (o/cdr args)) rest (o/cdr (o/cdr args))
+        (mut fields) (o/cdr rest)]
+    (register! (mut p) (o/car args) form)
+    (unless (= ctor o/FALSE)
+      (register! (mut p) (if (o/pair? ctor) (o/car ctor) ctor) form))
+    (register! (mut p) (o/car rest) form)
+    (while (o/pair? fields)
+      (let [spec (o/car fields)]
+        (when (o/pair? spec)
+          (let [(mut names) (o/cdr spec)]
+            (while (o/pair? names)
+              (register! (mut p) (o/car names) form)
+              (set! names (o/cdr names))))))
+      (set! fields (o/cdr fields)))) 0)
+
+;;; An AOT frontend can certify a top-level binding as private and its
+;;; initializer as safe to discard. Track those definitions in the same
+;;; worklist as the prelude. Keep ordinary application definitions, even
+;;; when unused, and retain the complete set for open images and bundles.
+(defn provided [(form u64) (marker u64)] (-> bool)
+  (and (o/pair? form) (= (o/car form) marker)))
+(defn provided-name [(form u64)] (-> u64)
+  (let [args (o/cdr form)]
+    (unless (and (o/pair? args) (o/symbol? (o/car args)) (o/pair? (o/cdr args))
+                 (= (o/cdr (o/cdr args)) o/NULL))
+      (esc/fail! "%define-if-used: expected a name and initializer"))
+    (o/car args)))
+
+(defn follow! [(p (mut Plan))] (-> void)
+  (let [(mut i) 0]
+    (while (< i (len (.work p)))
+      (match (get (.definitions p) (get (.work p) i))
+        (Some [form] (scan! (mut p) form))
+        (None [] 0))
+      (set! i (+ i 1)))) 0)
+
+;;; Some base references come from expansion or the runtime ABI. Give
+;;; those references to the construct that introduces them, including
+;;; constructs reached through other definitions and macro templates.
+(defn marked? [(p (mut Plan)) (ctx (ptr h/Ctx)) (name String)] (-> bool)
+  (contains? (.marked p) (d/intern! ctx name)))
+
+(defn follow-base! [(p (mut Plan)) (ctx (ptr h/Ctx))] (-> void)
+  (let [(mut size) -1]
+    (while (!= size (len (.work p)))
+      (set! size (len (.work p)))
+      (follow! (mut p))
+      (when (marked? (mut p) ctx "quasiquote")
+        (for name ["append" "list->vector"] (mark! (mut p) (d/intern! ctx name))))
+      (when (marked? (mut p) ctx "define-values")
+        (for name ["call-with-values" "list" "car" "cdr"] (mark! (mut p) (d/intern! ctx name))))
+      (when (or (marked? (mut p) ctx "let-values") (marked? (mut p) ctx "let*-values"))
+        (for name ["call-with-values" "%values-is?" "%values-mismatch" "%values-ref" "%values?"]
+          (mark! (mut p) (d/intern! ctx name))))
+      (when (marked? (mut p) ctx "define-record-type")
+        (for name ["%make-record-type" "%record-ref" "%record-set!" "%record?" "%record-new"]
+          (mark! (mut p) (d/intern! ctx name))))
+      (when (marked? (mut p) ctx "%call/cc")
+        (for name ["%winders" "%wind-to"] (mark! (mut p) (d/intern! ctx name))))
+      ;; Boot installs the uncaught-error entry unconditionally. The
+      ;; Scheme handler adds dynamic handlers and flushes the current
+      ;; output parameter. Both require installing the full handler.
+      (when (or (marked? (mut p) ctx "%handlers") (marked? (mut p) ctx "current-output-port"))
+        (mark! (mut p) (d/intern! ctx "%raise")))
+      ;; The apply entry has a guarded call to string-append.
+      (when (marked? (mut p) ctx "apply") (mark! (mut p) (d/intern! ctx "string-append"))))) 0)
+
+;;; The three standard port parameters register themselves in the private
+;;; parameter table. Only these built-in initializers can be dropped. An
+;;; explicit client of that table must still see every registration.
+(defn standard-port? [(ctx (ptr h/Ctx)) (rhs u64)] (-> bool)
+  (and (o/pair? rhs) (= (o/car rhs) (d/intern! ctx "make-parameter"))
+       (o/pair? (o/cdr rhs)) (= (o/cdr (o/cdr rhs)) o/NULL)
+       (let [arg (o/car (o/cdr rhs))]
+         (and (o/pair? arg) (= (o/car arg) (d/intern! ctx "%standard-port"))
+              (o/pair? (o/cdr arg)) (= (o/cdr (o/cdr arg)) o/NULL)
+              (o/fixnum? (o/car (o/cdr arg)))))))
+
+(defn select! [(p (mut Plan)) (ctx (ptr h/Ctx)) (forms (slice u64)) (base (slice u64))] (-> void)
+  (let [a (malloc-allocator)
+        def (d/intern! ctx "define") lam (d/intern! ctx "lambda") cases (d/intern! ctx "case-lambda")
+        syntax (d/intern! ctx "define-syntax") record (d/intern! ctx "define-record-type")
+        quote (d/intern! ctx "quote") marker (d/intern! ctx "%define-if-used")]
+    (set! (.marked p) (HashMap::new [u64 bool] a))
+    (set! (.seen p) (HashMap::new [u64 bool] a))
+    (set! (.definitions p) (HashMap::new [u64 u64] a))
+    (set! (.work p) (ArrayList::new [u64] a))
+    (for form forms
+      (if (provided form marker)
+          (register! (mut p) (provided-name form) form)
+          (scan! (mut p) form)))
+    ;; The base library has its own environment. It cannot refer back
+    ;; to a private program binding, even when it uses the same spelling.
+    (when (> (len (.definitions p)) 0)
+      (follow! (mut p))
+      (clear! (mut (.definitions p))))
+    ;; These constructs obtain identifiers outside this compilation unit.
+    (for name ["import" "define-library" "include" "include-ci" "include-library-declarations"]
+      (when (contains? (.marked p) (d/intern! ctx name)) (set! (.all p) true)))
+    (when (marked? (mut p) ctx "%parameters")
+      (for name ["current-input-port" "current-output-port" "current-error-port"]
+        (mark! (mut p) (d/intern! ctx name))))
+    (for form base
+      (let [tag (if (o/pair? form) (o/car form) o/FALSE)]
+        (cond
+          (= tag record) (record! (mut p) form)
+          (= tag syntax) (register! (mut p) (o/car (o/cdr form)) form)
+          (= tag def)
+            (let [head (o/car (o/cdr form)) rhs (o/car (o/cdr (o/cdr form)))]
+              (cond (o/pair? head) (register! (mut p) (o/car head) form)
+                    (or (o/symbol? rhs) (standard-port? ctx rhs)
+                        (and (o/pair? rhs) (or (= (o/car rhs) lam) (= (o/car rhs) cases) (= (o/car rhs) quote))))
+                     (register! (mut p) head form)
+                    :else (scan! (mut p) form)))
+          :else (scan! (mut p) form))))
+    (follow-base! (mut p) ctx)
+    (for name ["%compile" "%environment" "interaction-environment"]
+      (when (contains? (.marked p) (d/intern! ctx name)) (set! (.all p) true)))) 0)
+(defn keep? [(p (mut Plan)) (form u64)] (-> bool)
+  (or (.all p) (contains? (.seen p) form)))
+
+(defn program [(p (mut Plan)) (ctx (ptr h/Ctx)) (forms (slice u64))] (-> (slice u64))
+  (let [marker (d/intern! ctx "%define-if-used") def (d/intern! ctx "define")
+        (mut live) (ArrayList::new [u64] (malloc-allocator))]
+    (for form forms
+      (if (provided form marker)
+          (when (keep? (mut p) form)
+            (provided-name form)
+            (push! (mut live) (h/immortal-pair! ctx def (o/cdr form))))
+          (push! (mut live) form)))
+    (slice live)))

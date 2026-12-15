@@ -1,0 +1,411 @@
+;;; Entry point of a statically linked program. No reader, expander, code
+;;; allocator or compiler is initialized until Scheme requests dynamic code.
+(module scheme.startup)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.args" :as args)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.thread" :use [Thread ThreadConfig])
+(import "scheme.ast" :as a)
+(import "scheme.boot" :as boot)
+(import "scheme.heap" :as h)
+(import "scheme.data" :as d)
+(import "scheme.objects" :as o)
+(import "scheme.runtime" :as rt)
+(import "scheme.compile" :as comp)
+(import "scheme.expand" :as ex)
+(import "scheme.syntax-rules" :as sr)
+(import "scheme.chibi-test" :as chibi)
+
+(defstruct Cursor [(p (ptr u64))])
+(defn next! [(s (ptr Cursor))] (-> u64)
+  (let [v (load (.p s))]
+    (set! (.p s) (index (.p s) 1))
+    v))
+(defn number! [(s (ptr Cursor))] (-> i64) (primitive/cast i64 (next! s)))
+(defn values! [(s (ptr Cursor))] (-> (ArrayList u64))
+  (let [(mut xs) (ArrayList::new [u64] (malloc-allocator)) n (number! s)]
+    (for i (range 0 n) (push! (mut xs) (next! s)))
+    xs))
+(defn relocate [(ctx (ptr h/Ctx)) (v u64)] (-> u64)
+  (if (o/cell? v) (primitive/iadd v (.cell-delta ctx)) v))
+
+(defn image-cells! [(s (ptr Cursor)) (ctx (ptr h/Ctx))] (-> (ArrayList u64))
+  (let [(mut xs) (ArrayList::new [u64] (malloc-allocator)) n (number! s)]
+    (for i (range 0 n) (push! (mut xs) (relocate ctx (next! s))))
+    xs))
+
+(defn binding! [(s (ptr Cursor)) (ctx (ptr h/Ctx))] (-> a/Binding)
+  (let [k (number! s) j (number! s) v (next! s)]
+    (a/Binding :kind k :a j :value (relocate ctx v))))
+
+(defn restore! [(ctx (ptr h/Ctx))] (-> void)
+  (let [vm (boot/the-vm)]
+    (when (!= (.metadata vm) 0)
+      (let [(mut cursor) (Cursor :p (primitive/cast (ptr u64) (.metadata vm)))
+            s (primitive/cast (ptr Cursor) (mut cursor))
+            w (a/world-new ctx)
+            x (ex/empty-expander w)
+            c (comp/compiler-new w 2 (relocate ctx (next! s)))]
+        (set! (.metadata vm) 0)
+        (set! (.compiler vm) c)
+        (set! (.w vm) w)
+        (set! (.x vm) x)
+        (set! (.winders-cell c) (load (rt/tls-winders)))
+        (set! (.tail-return c) (next! s))
+        (set! (.tail-forward c) (next! s))
+        (set! (.callcc-code c) (next! s))
+        (set! (.vector-code c) (next! s))
+        (set! (.vector-closure c) (next! s))
+        (set! (.list-closure c) (next! s))
+        (set! (.runner x) (primitive/cast (ptr i8) vm))
+        (set! (.run x) (fnptr-of boot/run-form))
+        (push! (mut (.bundled-names x)) "(chibi test)")
+        (push! (mut (.bundled-sources x)) chibi/SOURCE)
+        (set! (.directory x) (d/utf8-of (next! s)))
+        (set! (.gensyms x) (number! s))
+        (set! (.nary-cells x) (image-cells! s ctx))
+        (set! (.arity-cells x) (image-cells! s ctx))
+        (let [n (number! s)]
+          (for i (range 0 n)
+            (let [g (a/globals! w (d/utf8-of (next! s))) (mut sym) (next! s)]
+              (while (!= sym 0)
+                (a/bind-global! w g sym (binding! s ctx))
+                (set! sym (next! s))))))
+        (let [n (number! s)]
+          (for i (range 0 n)
+            (let [parent (number! s) globals (number! s) count (number! s)
+                  f (a/frame! w parent globals -1)]
+              (for j (range 0 count)
+                (let [id (next! s) b (binding! s ctx)] (a/bind! w f id b))))))
+        (let [n (number! s)]
+          (for i (range 0 n)
+            (let [ls (values! s) ps (values! s) ts (values! s) ell (next! s) env (number! s)]
+              (push! (mut (.macros x))
+                     (sr/Macro :literals ls :patterns ps :templates ts :ellipsis ell :env env
+                               :is-ellipsis (fnptr-of ex/ellipsis?) :is-underscore (fnptr-of ex/underscore?)
+                               :resolver (ex/fn-of-resolve x))))))
+        (let [n (number! s)]
+          (for i (range 0 n)
+            (push! (mut (.library-names x)) (d/utf8-of (next! s)))
+            (push! (mut (.library-globals x)) (number! s))
+            (let [count (number! s) (mut exports) (ArrayList::new [ex/Export] (malloc-allocator))]
+              (for j (range 0 count)
+                (let [name (next! s) b (binding! s ctx)]
+                  (push! (mut exports) (ex/Export :name name :binding b))))
+              (push! (mut (.library-exports x)) (alloc/box! (malloc-allocator) (ArrayList ex/Export) exports)))))))))
+
+(export-c scheme_compile_datum)
+(defn scheme_compile_datum [(ctx (ptr h/Ctx)) (datum u64) (env u64)] (-> u64)
+  (restore! ctx)
+  (boot/compile-datum ctx datum env))
+(export-c scheme_make_environment)
+(defn scheme_make_environment [(ctx (ptr h/Ctx)) (specs u64)] (-> u64)
+  (restore! ctx)
+  (boot/make-environment ctx specs))
+
+;;; Guard slots are conservative invalidation bits. Independently
+;;; compiled units can share slot numbers by accumulating invalidations
+;;; and registering every dependency. A set bit can only disable a fast path.
+(defn read-guards! [(s (ptr Cursor)) (ctx (ptr h/Ctx))] (-> void)
+    (let [n (number! s)]
+      (for i (range 1 n)
+        (when (>= i (.guard-count ctx)) (h/guard-slot! ctx))
+        (let [slot (index (.guards ctx) i)]
+          (store! slot (| (load slot) (next! s))))))
+    (let [(mut cell) (next! s)]
+      (while (!= cell 0)
+        (h/guard-depend! ctx (relocate ctx cell) (number! s))
+        (set! cell (next! s))))
+)
+
+(defn run-actions! [(s (ptr Cursor)) (vm (ptr boot/Vm)) (ctx (ptr h/Ctx)) (base bool)] (-> u64)
+    (let [n (number! s) end (primitive/cast u64 (index (.p s) (* 2 n))) (mut result) o/UNSPECIFIED]
+      (when base (set! (.metadata vm) end))
+      ; A continuation captured by an earlier top-level thunk may return
+      ; through this call with that thunk's saved registers. The image
+      ; cursor survives outside the captured stack. Use it as the single
+      ; position in the action list, never a separate register counter.
+      (while (!= (primitive/cast u64 (.p s)) end)
+        (let [cell (relocate ctx (next! s)) v (relocate ctx (next! s))]
+          (if (= cell 0)
+              (let [value (boot/call-closure vm v)]
+                (when (= (primitive/cast u64 (.p s)) end) (set! result value)))
+              (do
+                ; Static redefinitions already invalidated earlier static
+                ; guards at build time. Eval may have added new dependents.
+                (when (and (= (.metadata vm) 0) (o/flag? cell o/FLAG-WATCHED))
+                  (rt/invalidate-cell! ctx cell))
+                (o/set-cell-value! cell v)))))
+      result))
+
+(defn run-part! [(p u64) (vm (ptr boot/Vm)) (ctx (ptr h/Ctx))] (-> u64)
+  (let [(mut cursor) (Cursor :p (primitive/cast (ptr u64) p))
+        s (primitive/cast (ptr Cursor) (mut cursor))
+        n (number! s)]
+    (for i (range 0 n) (push! (mut (.cells ctx)) (relocate ctx (next! s))))
+    (read-guards! s ctx)
+    (run-actions! s vm ctx false)))
+
+; The linker may keep selected components out of the startup table.
+; Their owner activates each one once, retaining the final expression.
+(export-c scheme_load_component)
+(defn scheme_load_component [(p u64)] (-> u64)
+  (let [vm (boot/the-vm)]
+    (run-part! p vm (.ctx vm))))
+
+;;; The caller owns a fresh context for each VM thread. Its root stores
+;;; live until the embedder has destroyed its callbacks and native handles.
+(export-c scheme_context_new)
+(defn scheme_context_new [] (-> (ptr h/Ctx))
+  (h/ctx-new 2097152 67108864))
+
+;;; The main program learns its options during JS bootstrap. Bound its
+;;; live old generation after collecting any transient bootstrap objects.
+;;; Workers can supply the same budget before their first allocation.
+(defn install-budget! [(ctx (ptr h/Ctx)) (bytes i64) (notify (ptr i8))] (-> void)
+  (when (> bytes 0)
+    (set! (.old-budget ctx) (/ bytes 8))
+    (set! (.exhausted ctx) notify)
+    (h/constrain-old! ctx 0)))
+
+(export-c scheme_set_old_budget)
+(defn scheme_set_old_budget [(ctx (ptr h/Ctx)) (bytes i64) (notify (ptr i8))] (-> void)
+  (h/major-collect! ctx 0)
+  (install-budget! ctx bytes notify))
+
+(export-c scheme_heap_limit)
+(defn scheme_heap_limit [(ctx (ptr h/Ctx))] (-> i64)
+  (if (> (.old-budget ctx) 0)
+      (+ (* (.old-budget ctx) 8) (cast i64 (.nursery-bytes ctx)))
+      0))
+
+(export-c scheme_context_limited)
+(defn scheme_context_limited [(young i64) (old i64) (notify (ptr i8))] (-> (ptr h/Ctx))
+  ; Two quarter-size survivor spaces share the young budget with eden.
+  (let [words (if (> young 0) (if (< young 49152) 4096 (/ young 12)) 2097152)
+        ctx (h/ctx-new words 67108864)]
+    (install-budget! ctx old notify)
+    ctx))
+
+(export-c scheme_context_free)
+(defn scheme_context_free [(ctx (ptr h/Ctx))] (-> void)
+  (store! (boot/tls-vm) 0)
+  (h/ctx-free! ctx))
+
+(export-c scheme_run_context)
+(defn scheme_run_context [(ctx (ptr h/Ctx)) (data (ptr i8))] (-> void)
+  (let [(mut cursor) (Cursor :p (primitive/cast (ptr u64) data))
+        s (primitive/cast (ptr Cursor) (mut cursor))
+        first (next! s) end (next! s)
+        (mut machine) (zeroed boot/Vm)
+        vm (primitive/cast (ptr boot/Vm) (mut machine))]
+    (when (!= first end)
+      (let [bytes (- end first)
+            copy (h/immortal-words! ctx (cast i64 (/ bytes 8)))]
+        (h/memcpy (primitive/cast (ptr i8) copy) (primitive/cast (ptr i8) first) bytes)
+        (set! (.cell-delta ctx) (primitive/isub (primitive/cast u64 copy) first))))
+    (set! (.ctx vm) ctx)
+    (store! (boot/tls-vm) (primitive/cast u64 vm))
+    (let [n (number! s)]
+      (unless (and (> n 0) (<= n (.rt-cap ctx))) (panic "scheme: invalid runtime table"))
+      (for i (range 0 n) (store! (index (.rt-table ctx) i) (next! s)))
+      (set! (.rt-count ctx) n))
+    (let [code (next! s) winders (next! s) wind-to (next! s)]
+      (rt/set-continuation-entries! code (relocate ctx winders) (relocate ctx wind-to)))
+    (rt/set-features! (next! s))
+    ; The image owns both links to the compiler. If the program cannot
+    ; expand new Scheme code, the linker can remove the compiler entirely.
+    (let [compile (next! s) environment (next! s) interaction (next! s)]
+      (rt/set-evaluator! (primitive/cast (ptr i8) compile)
+                         (primitive/cast (ptr i8) environment) interaction))
+    (let [(mut table) (Cursor :p (primitive/cast (ptr u64) (next! s)))
+          roots (primitive/cast (ptr Cursor) (mut table))]
+      (free! (mut (.cells ctx)))
+      (set! (.cells ctx) (image-cells! roots ctx))
+      (set! (.image-symbols ctx) (.p roots)))
+    (read-guards! s ctx)
+    (let [parts (next! s)]
+      (run-actions! s vm ctx true)
+      (when (!= parts 0)
+        (let [(mut table) (Cursor :p (primitive/cast (ptr u64) parts))
+              t (primitive/cast (ptr Cursor) (mut table))
+              (mut part) (next! t)]
+          (while (!= part 0)
+            (run-part! part vm ctx)
+            (set! part (next! t))))))
+    (rt/flush-all!)))
+
+(defn run [(data (ptr i8))] (-> (ptr i8))
+  (scheme_run_context (scheme_context_new) data)
+  data)
+
+;;; Nonrecursive, allocation-free top-level thunks use the regular code
+;;; ABI. Each procedure already fits STACK-SLACK. The checked table and
+;;; closure literals are immutable and the actions run on the caller's
+;;; stack. No GC, thread, arguments, VM registration or port setup.
+(export-c scheme_start_leaf)
+(defn scheme_start_leaf [(argc i32) (argv (ptr (ptr i8))) (data (ptr i8))] (-> i32)
+  (let [(mut storage) (zeroed (array u64 h/STACK-SLACK))
+        (mut context) (zeroed h/Ctx) ctx (primitive/cast (ptr h/Ctx) (mut context))
+        (mut machine) (zeroed boot/Vm) vm (primitive/cast (ptr boot/Vm) (mut machine))
+        (mut cursor) (Cursor :p (primitive/cast (ptr u64) data))
+        s (primitive/cast (ptr Cursor) (mut cursor)) n (number! s)]
+    (set! (.ctx vm) ctx)
+    (set! (.top ctx) (primitive/cast (ptr u64) (mut storage)))
+    (set! (.stack-base ctx) (.top ctx))
+    (set! (.stack-limit ctx) (index (.top ctx) (len storage)))
+    (set! (.rt-table ctx) (.p s))
+    (set! (.rt-count ctx) n)
+    (set! (.p s) (index (.p s) n))
+    (let [count (number! s)]
+      (for i (range 0 count) (boot/call-closure vm (next! s))))
+    (: 0 i32)))
+
+(export-c scheme_start)
+(defn scheme_start [(argc i32) (argv (ptr (ptr i8))) (data (ptr i8))] (-> i32)
+  (args/init! argc argv)
+  (let [(mut thread) (zeroed Thread)
+        (mut cl) (ArrayList::new [(slice u8)] (malloc-allocator))]
+    (for i (range 0 (args/count)) (push! (mut cl) (args/nth i)))
+    (rt/set-command-line! cl)
+    (unless (= (Thread::spawn-configured (mut thread) (fnptr-of run) data (ThreadConfig::new 1073741824 -1)) (: 0 i32))
+      (panic "scheme: cannot start a thread"))
+    (Thread::join (mut thread))))
+
+;;; Narrow C ABI for AOT extension procedures. Use the Scheme allocation
+;;; and barrier slow paths, including for collections forced by GC stress.
+(export-c scheme_install_host)
+(defn scheme_install_host [(fn (ptr i8))] (-> void)
+  (set rt/HOST (primitive/cast u64 fn)))
+
+(export-c scheme_install_host_overflow)
+(defn scheme_install_host_overflow [(fn (ptr i8))] (-> void)
+  (set rt/HOST-OVERFLOW (primitive/cast u64 fn)))
+
+(export-c scheme_install_host_try)
+(defn scheme_install_host_try [(fn (ptr i8))] (-> void)
+  (set rt/HOST-TRY (primitive/cast u64 fn)))
+
+(defn bytevector-bytes [(start (ptr u64)) (end (ptr u64))] (-> i64)
+  (let [(mut scan) start (mut bytes) 0]
+    (while (< (primitive/cast u64 scan) (primitive/cast u64 end))
+      (let [word (load (index scan 0))]
+        (if (o/header? word)
+            (do (when (= (o/header-kind word) o/KIND-BYTEVECTOR)
+                  (set! bytes (+ bytes (o/header-length word))))
+                (set! scan (index scan (o/object-words word))))
+            (set! scan (index scan 2)))))
+    bytes))
+
+;;; Sample both generations at an allocation boundary. Like the allocation
+;;; pointers themselves this includes garbage until the next collection.
+;;; Nonmoving string buffers count towards old-space use and capacity.
+(export-c scheme_heap_stats)
+(defn scheme_heap_stats [(ctx (ptr h/Ctx)) (out (ptr i64))] (-> void)
+  (let [nursery (primitive/cast i64 (.space ctx))
+        old (primitive/cast i64 (.old-space ctx))]
+    (store! out (+ (primitive/cast i64 (.nursery-bytes ctx))
+                   (+ (* 8 (.backing-words ctx)) (- (primitive/cast i64 (.old-limit ctx)) old))))
+    (store! (index out 1) (+ (+ (- (primitive/cast i64 (.hp ctx)) nursery)
+                                (- (primitive/cast i64 (.surv-hp ctx)) (primitive/cast i64 (.surv-from ctx))))
+                             (+ (* 8 (.backing-words ctx)) (- (primitive/cast i64 (.old-hp ctx)) old))))
+    (store! (index out 2) (+ (+ (bytevector-bytes (.space ctx) (.hp ctx))
+                                (bytevector-bytes (.surv-from ctx) (.surv-hp ctx)))
+                             (bytevector-bytes (.old-space ctx) (.old-hp ctx))))))
+
+(export-c scheme_heap_spaces)
+(defn scheme_heap_spaces [(ctx (ptr h/Ctx)) (out (ptr i64))] (-> void)
+  (let [old (primitive/cast i64 (.old-space ctx))]
+    (store! out (primitive/cast i64 (.nursery-bytes ctx)))
+    (store! (index out 1) (+ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 (.space ctx)))
+                             (- (primitive/cast i64 (.surv-hp ctx)) (primitive/cast i64 (.surv-from ctx)))))
+    (store! (index out 2) (+ (* 8 (.backing-words ctx)) (- (primitive/cast i64 (.old-limit ctx)) old)))
+    (store! (index out 3) (+ (* 8 (.backing-words ctx)) (- (primitive/cast i64 (.old-hp ctx)) old)))))
+
+(export-c scheme_gc_observe)
+(defn scheme_gc_observe [(ctx (ptr h/Ctx)) (observer (ptr i8))] (-> void)
+  (set! (.gc-observer ctx) observer))
+
+(export-c scheme_gc_policy)
+(defn scheme_gc_policy [(ctx (ptr h/Ctx)) (major i64) (interval i64)] (-> void)
+  (set! (.force-major ctx) (!= major 0))
+  (set! (.gc-interval ctx) interval)
+  (set! (.gc-remaining ctx) interval))
+
+(export-c scheme_collect)
+(defn scheme_collect [(ctx (ptr h/Ctx))] (-> void)
+  (h/major-collect! ctx 0))
+
+;;; Visit a stable, compacted heap without copying the collector's layout
+;;; rules into a debugger. A zero-sized entry is a root and its start field
+;;; identifies the root set. The observer must not allocate Scheme objects
+;;; or call back into the VM. Only tagged slots are exposed as references.
+(export-c scheme_visit_heap)
+(defn scheme_visit_heap [(ctx (ptr h/Ctx)) (visitor (ptr i8)) (user (ptr i8))] (-> void)
+  (let [emit (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8) u64 i64 i64 i64] void) visitor)]
+    (h/major-collect! ctx 0)
+    (let [(mut scan) (.old-space ctx)]
+      (while (< (primitive/cast u64 scan) (primitive/cast u64 (.old-hp ctx)))
+        (let [w (load (index scan 0)) hdr (o/header? w)
+              words (if hdr (o/object-words w) 2)
+              tag (if hdr o/OBJECT-TAG o/PAIR-TAG)]
+          (call-ptr emit user (| (primitive/cast u64 scan) tag) words
+                    (if hdr (o/value-start w) 0) (if hdr (o/value-words w) 2))
+          (set! scan (index scan words)))))
+    (let [(mut p) (.stack-base ctx)]
+      (while (< (primitive/cast u64 p) (primitive/cast u64 (.top ctx)))
+        (call-ptr emit user (load (index p 0)) 0 0 0)
+        (set! p (index p 1))))
+    (for v (.roots ctx) (call-ptr emit user v 0 1 0))
+    (for c (.cells ctx) (call-ptr emit user (o/cell-value c) 0 2 0))
+    (call-ptr emit user (.pending ctx) 0 3 0)
+    (call-ptr emit user (.scratch ctx) 0 3 0)))
+
+(export-c scheme_borrowed_handle)
+(defn scheme_borrowed_handle [(ctx (ptr h/Ctx)) (owner u64)] (-> (ptr u64))
+  (h/borrowed-handle! ctx owner))
+
+(export-c scheme_backing)
+(defn scheme_backing [(ctx (ptr h/Ctx)) (owner u64) (bytes i64)] (-> (ptr i8))
+  (h/backing! ctx owner bytes))
+
+(export-c scheme_allocate)
+(defn scheme_allocate [(ctx (ptr h/Ctx)) (kind i64) (length i64)] (-> u64)
+  (h/object! ctx kind length 0))
+
+;;; An output array and its records survive together. Make room in
+;;; one collection before the loop, without reserving an untraced gap.
+;;; Each individual allocation still checks the current semispace.
+(export-c scheme_prepare_old)
+(defn scheme_prepare_old [(ctx (ptr h/Ctx)) (words i64)] (-> void)
+  (when (and (not (.stress ctx))
+             (> (primitive/cast u64 (index (.old-hp ctx) words)) (primitive/cast u64 (.old-limit ctx))))
+    (h/major-collect! ctx words)))
+
+(export-c scheme_remember)
+(defn scheme_remember [(ctx (ptr h/Ctx)) (slot (ptr u64))] (-> void)
+  (h/remember-slow! ctx (primitive/cast u64 slot))
+  (do))
+
+(export-c scheme_root)
+(defn scheme_root [(ctx (ptr h/Ctx))] (-> (ptr u64))
+  (let [cell (h/immortal-object! ctx o/KIND-CELL 0 0)]
+    (push! (mut (.cells ctx)) cell)
+    (primitive/cast (ptr u64) (primitive/iadd cell (primitive/cast u64 o/CELL-VALUE)))))
+
+;;; Ephemerons let a linked language provide weak-key collections on the
+;;; same collector, including values which refer back to their own keys.
+(export-c scheme_ephemeron)
+(defn scheme_ephemeron [(ctx (ptr h/Ctx)) (key u64) (value u64)] (-> u64)
+  (h/weak-object! ctx o/KIND-EPHEMERON key value))
+
+(export-c scheme_weak_key)
+(defn scheme_weak_key [(x u64)] (-> u64)
+  (let [key (load (h/weak-key-slot x))]
+    (if (= key o/BWP) o/UNSPECIFIED key)))
+
+(export-c scheme_weak_value)
+(defn scheme_weak_value [(x u64)] (-> u64)
+  (load (h/weak-value-slot x)))

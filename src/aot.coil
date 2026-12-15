@@ -1,0 +1,661 @@
+(module scheme.aot)
+(import "coil.alloc" :use [malloc-allocator])
+(import "scheme.expand" :as ex)
+(import "scheme.ast" :as a)
+(import "scheme.compile" :as comp)
+(import "scheme.emit" :as emit)
+(import "scheme.data" :as d)
+(import "scheme.runtime" :as rt)
+(import "scheme.objects" :as o)
+(import "scheme.heap" :as h)
+(import "coil.arraylist" :use [ArrayList])
+(import "scheme.escape" :as esc)
+(import "coil.string" :as str)
+(import "coil.libc" :as libc)
+(import "coil.args" :as args)
+(import "coil.thread" :use [Thread ThreadConfig])
+(import "coil.fs" :as fs)
+(import "coil.result" :use [err?])
+(import "coil.slice" :use [subslice])
+(import "coil.primitive" :as primitive)
+(import "scheme.macho" :as mo)
+(import "scheme.image" :as im)
+(import "scheme.boot" :as boot)
+(import "scheme.base-reach" :as reach)
+(import "scheme.read" :as rd)
+(import "scheme.main" :as driver)
+
+(defstruct Options [(requirements bool) (mask String) (static-base bool) (bundle bool) (component (slice u8)) (object (slice u8)) (link-info String) (compact bool) (serial bool)])
+(defn usage [] (-> never)
+  (eprintln "usage: scheme-asm program.scm [--prelude-uses | --bundle-base | --bundle-static-base | --bundle-part symbol] [--prelude-set scheme-bits[.host-bits...]] [--compact] [--serial] [--object file.o] [--link-info file]")
+  (eprintln "  --prelude-uses prints open or the required bitmaps. Pass a joint Scheme bitmap to all parts,")
+  (eprintln "  each part's own host bitmap to that part, and all distinct host bitmaps to the static base.")
+  (libc/_exit 2)
+  (unreachable))
+
+(defn options [] (-> Options)
+  (let [(mut o) (zeroed Options) (mut i) 2]
+    (while (< i (args/count))
+      (let [flag (args/nth i)]
+        (set! i (+ i 1))
+        (cond
+          (and (= flag "--prelude-uses") (not (.requirements o))) (set! (.requirements o) true)
+          (and (= flag "--prelude-set") (= (len (.mask o)) 0) (< i (args/count)))
+            (do (set! (.mask o) (args/nth i))
+                (when (= (len (.mask o)) 0) (usage))
+                (set! i (+ i 1)))
+          (and (= flag "--serial") (not (.serial o))) (set! (.serial o) true)
+          (and (= flag "--compact") (not (.compact o))) (set! (.compact o) true)
+          (and (= flag "--bundle-base") (not (.bundle o))) (set! (.bundle o) true)
+          (and (= flag "--bundle-static-base") (not (.bundle o)))
+            (do (set! (.bundle o) true) (set! (.static-base o) true))
+          (and (= flag "--bundle-part") (not (.bundle o)) (< i (args/count)))
+            (do (set! (.bundle o) true)
+                (set! (.component o) (args/nth i))
+                (when (= (len (.component o)) 0) (usage))
+                (set! i (+ i 1)))
+          (and (= flag "--link-info") (= (len (.link-info o)) 0) (< i (args/count)))
+            (do (set! (.link-info o) (args/nth i))
+                (when (or (= (len (.link-info o)) 0) (= (.link-info o) (args/nth 1))) (usage))
+                (set! i (+ i 1)))
+          (and (= flag "--object") (= (len (.object o)) 0) (< i (args/count)))
+            (do (set! (.object o) (args/nth i))
+                (when (or (= (len (.object o)) 0) (= (.object o) (args/nth 1))) (usage))
+                (set! i (+ i 1)))
+          :else (usage))))
+    (when (and (.requirements o) (!= (args/count) 3)) (usage))
+    (when (and (> (len (.mask o)) 0) (not (.static-base o)) (= (len (.component o)) 0)) (usage))
+    (when (and (> (len (.link-info o)) 0) (= (.link-info o) (.object o))) (usage))
+    o))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (when (< (args/count) 2) (usage))
+  (when (= (args/nth 1) "--abi-header")
+    (unless (= (args/count) 2) (usage))
+    (abi-header!)
+    (libc/exit 0))
+  (let [(mut thread) (zeroed Thread) (mut opts) (options)]
+    (unless (= (Thread::spawn-configured (mut thread) (fnptr-of compile-program)
+                                         (primitive/cast (ptr i8) (mut opts)) (ThreadConfig::new driver/STACK -1)) (: 0 i32))
+      (panic "scheme: cannot start compiler thread"))
+    (cast i64 (Thread::join (mut thread)))))
+
+;;; A frontend can provide the native host's relocation table ahead
+;;; of the Scheme forms. Absent slots have no linker edge. Use the same
+;;; fixed C namespace and identifier grammar in both object writers.
+(defn link-name [(v u64)] (-> String)
+  (unless (o/symbol? v) (esc/fail! "%host-links: expected a symbol"))
+  (let [name (d/symbol-text v) (mut b) (str/StringBuilder::new (malloc-allocator))]
+    (when (= 0 (len name)) (esc/fail! "%host-links: empty symbol"))
+    (for c name
+      (unless (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90))
+                  (and (>= c 97) (<= c 122)) (= c 95))
+        (esc/fail! "%host-links: invalid symbol")))
+    (str/format! (mut b) "_scheme_{}" name)
+    (finish! (mut b))))
+
+(defn link-table! [(name String) (immutable bool)] (-> void)
+  (if (mo/active?) (do (when immutable (mo/constant-data!)) (mo/export! name mo/PRIVATE))
+      (println "{}\n.p2align 3\n.private_extern {}\n{}:"
+               (if immutable ".section __DATA,__const" ".data") name name)))
+
+(defn link-slot! [(target String)] (-> void)
+  (if (= target "") (im/quad! 0)
+      (if (mo/active?) (mo/extern! target) (println ".quad {}" target))))
+
+;;; A direct import is a collecting C function that returns a Scheme
+;;; value, never a pending condition. Use its own linker namespace and
+;;; pass the tagged operation and six operands unchanged. The runtime
+;;; table gains a relocation only if lowering emits a live call.
+(defn declare-values! [(host (mut ex/HostUses)) (args u64)] (-> void)
+  ;; --prelude-uses suppresses emission but can still inspect a
+  ;; standalone image's host declarations.
+  (unless (and (not (get im/BUNDLE)) (= (len (.used host)) 0)
+               (o/pair? args) (o/pair? (o/cdr args)) (= (o/cdr (o/cdr args)) o/NULL))
+    (esc/fail! "%host-values: expected one standalone shift and operation vector"))
+  (let [shift (o/car args) slots (o/car (o/cdr args)) image (im/current)]
+    (unless (and (o/fixnum? shift) (>= (o/fixnum-value shift) 0) (< (o/fixnum-value shift) 63)
+                 (o/vector? slots) (> (o/vector-length slots) 0))
+      (esc/fail! "%host-values: invalid shift or operation vector"))
+    (set! (.value-shift image) (o/fixnum-value shift))
+    (set! (.shift host) (.value-shift image))
+    (set! (.used host) (ArrayList::new [bool] (malloc-allocator)))
+    (for i (range 0 (o/vector-length slots))
+      (let [token (im/token!) entry (o/vector-ref slots i)
+            ;; (leaf name) promises no Scheme allocation, no re-entry
+            ;; and read-only operands with no VM access. A plain name makes no such claim.
+            leaf (and (o/pair? entry) (o/symbol? (o/car entry)) (= (d/symbol-text (o/car entry)) "leaf")
+                      (o/pair? (o/cdr entry)) (= (o/cdr (o/cdr entry)) o/NULL))
+            name (link-name (if leaf (o/car (o/cdr entry)) entry))
+            (mut target) (str/StringBuilder::new (malloc-allocator))]
+        (when leaf (set! (mut (.leaf-targets image)) token true))
+        (str/format! (mut target) "{}_value" name)
+        (set! (mut (.routines image)) token (finish! (mut target)))
+        (push! (mut (.value-targets image)) token)
+        (push! (mut (.used host)) false)))) 0)
+
+;;; A dispatch table has one slot per host operation. A frontend declares
+;;; how many low bits encode arity or flags. Only the expander knows the
+;;; actual primitive bindings and the operations used after expansion.
+(defstruct Dispatch [(name String) (targets (ArrayList String))])
+
+(defn declare-dispatch! [(t (mut Dispatch)) (host (mut ex/HostUses)) (args u64)] (-> void)
+  (unless (and (= (.name t) "") (= (len (.used host)) 0) (o/pair? args) (o/pair? (o/cdr args))
+               (o/pair? (o/cdr (o/cdr args))) (= (o/cdr (o/cdr (o/cdr args))) o/NULL))
+    (esc/fail! "%host-dispatch: expected a single name, shift and operation vector"))
+  (let [shift (o/car (o/cdr args)) slots (o/car (o/cdr (o/cdr args))) a (malloc-allocator)]
+    (unless (and (o/fixnum? shift) (>= (o/fixnum-value shift) 0) (< (o/fixnum-value shift) 63)
+                 (o/vector? slots) (> (o/vector-length slots) 0))
+      (esc/fail! "%host-dispatch: invalid shift or operation vector"))
+    (set! (.name t) (link-name (o/car args)))
+    (set! (.targets t) (ArrayList::new [String] a))
+    (set! (.shift host) (o/fixnum-value shift))
+    (set! (.used host) (ArrayList::new [bool] a))
+    (for i (range 0 (o/vector-length slots))
+      (push! (mut (.targets t)) (link-name (o/vector-ref slots i)))
+      (push! (mut (.used host)) false))) 0)
+
+;;; Shared slot numbers depend on the prelude, while the set of live
+;;; host operations only affects the table emitted by the base. A part
+;;; supplies its own bitmap. The owner accepts a list of distinct bitmaps
+;;; and emits an alias for each at the start of its table. A stale part
+;;; cannot link unless the base explicitly covers its operation set.
+(defstruct Layout [(prelude String) (profiles (ArrayList String))])
+(defn layout [(mask String) (host ex/HostUses) (part bool)] (-> Layout)
+  (let [(mut result) (Layout :prelude "" :profiles (ArrayList::new [String] (malloc-allocator)))]
+    (unless (= mask "")
+      (for bits (split mask ".")
+        (when (= (len bits) 0) (esc/fail! "empty bundle bitmap"))
+        (if (= (.prelude result) "") (set! (.prelude result) bits)
+            (do (unless (and (.bundle host) (= (len bits) (len (.used host))))
+                  (esc/fail! "wrong bundle host table size"))
+                (when (and part (> (len (.profiles result)) 0))
+                  (esc/fail! "a bundle part requires a single host bitmap"))
+                (for existing (.profiles result)
+                  (when (= existing bits) (esc/fail! "duplicate bundle host bitmap")))
+                (push! (mut (.profiles result)) bits))))
+      (when (and (.bundle host) (= (len (.profiles result)) 0))
+        (esc/fail! "missing bundle host bitmap")))
+    result))
+
+(defn check-host! [(host (mut ex/HostUses)) (plan Layout)] (-> void)
+  (when (> (len (.profiles plan)) 0)
+    (for i (range 0 (len (.used host)))
+      (let [(mut selected) false]
+        (for bits (.profiles plan)
+          (case (get bits i) 48 (do) 49 (set! selected true) (esc/fail! "invalid bundle host bit")))
+        (when (and (not selected) (or (.all host) (get (.used host) i)))
+          (esc/fail! "bundle prelude is missing a host operation"))
+        (set! (mut (.used host)) i selected)))) 0)
+
+(defn profile-name [(prefix String) (bits String)] (-> String)
+  (let [(mut b) (str/StringBuilder::new (malloc-allocator))]
+    (str/format! (mut b) "{}ops_{}" prefix bits)
+    (finish! (mut b))))
+
+(defn emit-dispatch! [(t Dispatch) (host ex/HostUses) (open bool) (layout Layout) (prefix String)] (-> void)
+  (unless (= (.name t) "")
+    (link-table! (.name t) false)
+    (for bits (.profiles layout)
+      (let [alias (profile-name prefix bits)]
+        (if (mo/active?)
+            (mo/define! (mo/auxiliary! alias mo/DEFINED mo/PRIVATE) mo/DATA 0 mo/ALT-ENTRY)
+            (println ".private_extern {}\n.alt_entry {}\n{}:" alias alias alias))))
+    (for i (range 0 (len (.targets t)))
+      (link-slot! (if (or open (.all host) (get (.used host) i)) (get (.targets t) i) "")))) 0)
+
+(defn host-links! [(ctx (ptr h/Ctx)) (forms (slice u64)) (part bool)
+                   (dispatch (mut Dispatch)) (host (mut ex/HostUses))] (-> (slice u64))
+  (let [(mut n) 0 links (d/intern! ctx "%host-links") operations (d/intern! ctx "%host-dispatch")
+        bundle (d/intern! ctx "%bundle-dispatch")
+        values (d/intern! ctx "%host-values") launch (d/intern! ctx "%host-launch")]
+    (while (< n (len forms))
+      (let [form (get forms n)]
+        (unless (and (o/pair? form) (or (= (o/car form) links) (= (o/car form) operations)
+                                        (= (o/car form) bundle)
+                                        (= (o/car form) values) (= (o/car form) launch)))
+          (break))
+        (when (and part (!= (o/car form) bundle))
+          (esc/fail! "%host-links: only a base image can specify host links"))
+        (let [args (o/cdr form)]
+          (cond
+            (= (o/car form) launch)
+              (do (unless (and (not (get im/BUNDLE)) (= (.launch (im/current)) "")
+                               (o/pair? args) (= (o/cdr args) o/NULL))
+                    (esc/fail! "%host-launch: expected a single standalone launch slot"))
+                  (set! (.launch (im/current)) (link-name (o/car args))))
+            (= (o/car form) values) (declare-values! (mut host) args)
+            (or (= (o/car form) operations) (= (o/car form) bundle))
+              (do (declare-dispatch! (mut dispatch) (mut host) args)
+                  (set! (.bundle host) (= (o/car form) bundle)))
+            :else (do
+                (unless (and (o/pair? args) (o/pair? (o/cdr args)) (= (o/cdr (o/cdr args)) o/NULL)
+                             (o/vector? (o/car (o/cdr args))))
+                  (esc/fail! "%host-links: expected a name and a vector of symbols or #f"))
+                (when (im/emitting?)
+                  (link-table! (link-name (o/car args)) false)
+                  (let [slots (o/car (o/cdr args))]
+                    (for i (range 0 (o/vector-length slots))
+                      (let [v (o/vector-ref slots i)]
+                        (link-slot! (if (= v o/FALSE) "" (link-name v)))))))))))
+      (set! n (+ n 1)))
+    (subslice forms n (len forms))))
+
+(defn compile-program [(arg (ptr i8))] (-> (ptr i8))
+  (let [buffer (esc/push!)]
+    (unless (= (esc/_setjmp buffer) 0)
+      (eprintln "scheme-aot: {}: {}" (args/nth 1) (esc/message))
+      (libc/_exit 1)))
+  (let [opts (primitive/cast (ptr Options) arg)
+        part (> (len (.component opts)) 0)]
+    (when (> (len (.object opts)) 0) (mo/start! (.object opts)))
+    (im/start!)
+    (set im/BUNDLE (.bundle opts))
+    (set im/OMIT-PRELUDE (or part (.requirements opts)))
+    (set im/DIRECT-PRELUDE (or (.compact opts) (> (len (.mask opts)) 0)))
+    (let [vm (boot/prepare 2)
+          path (args/nth 1)
+          src (match (fs/read-file (malloc-allocator) path)
+                (Ok [s] s) (Err [_] (esc/fail! "cannot read source")))
+          ;; A shared prelude has a single identity across independently
+          ;; compiled components, including parts built in different jobs.
+          shared (.bundle opts)
+          mask (.mask opts)
+          (mut plan) (zeroed reach/Plan)
+          eager (if (and shared (= mask "")) (boot/install-base! vm [] true (mut plan)) false)
+          source (rd/read-all (.ctx vm) src path)
+          (mut dispatch) (zeroed Dispatch)
+          inputs (host-links! (.ctx vm) (slice source) part (mut dispatch) (mut (.host (.x vm))))]
+      (if (.requirements opts)
+          (boot/bundle-uses! vm inputs)
+          (let [config (layout mask (.host (.x vm)) part)]
+            (unless (= mask "") (boot/bundle-base! vm inputs (mut plan) (.prelude config)))
+            (write-program! vm opts inputs (mut plan) eager dispatch config (len src))))
+      (esc/pop!)
+      (primitive/cast (ptr i8) 0))))
+
+(defn write-program! [(vm (ptr boot/Vm)) (opts (ptr Options)) (inputs (slice u64))
+                      (plan (mut reach/Plan)) (eager bool) (dispatch Dispatch) (config Layout)
+                      (source-size i64)] (-> void)
+  (let [part (> (len (.component opts)) 0)
+        mask (.prelude config)
+        path (args/nth 1) shared (.bundle opts)
+        ;; Shared slots have the same identities with or without a
+        ;; compiler. Only the owner decides whether the bundle can eval.
+        open (if shared (and eager (not (.static-base opts))) (boot/install-base! vm inputs false (mut plan)))
+        forms (reach/program (mut plan) (.ctx vm) inputs)
+        program (boot/program-env vm)
+        compact (.compact opts)
+        ctx (.ctx vm)
+        im (im/current)
+        cells (len (.cells ctx))
+        actions (len (.actions im))
+        guards (.guard-count ctx)]
+    (when (and (.bundle (.host (.x vm))) (not shared))
+      (esc/fail! "%bundle-dispatch requires a bundle"))
+    (when (and (im/direct-values?) open)
+      (esc/fail! "%host-values: direct imports require a closed image"))
+    (set im/DIRECT-PRELUDE false)
+    (if (get im/BUNDLE) (comp/emit-helpers! (.compiler vm))
+        (when compact (comp/reserve-helpers!)))
+    (let [prefix (if shared (share-prelude! vm mask dispatch) "")
+          objects (len (.objects im))]
+      (set im/COMPACT compact)
+      (set! (.group-cells im) (and compact shared))
+      (set! (.directory (.x vm)) (driver/directory-of path))
+      ; Only large compact images amortize starting a backend thread.
+      ; The prelude has already been compiled and given shared identities.
+      (when (and compact (not (.serial opts)) (>= source-size 2097152))
+        (comp/start-pipeline! (.compiler vm)))
+      (boot/run-program! vm forms program)
+      (comp/finish-pipeline! (.compiler vm))
+      (when (and (im/direct-values?) (.all (.host (.x vm))))
+        (esc/fail! "%host-values: expected a statically bound host operation"))
+      (unless (= mask "")
+        (boot/check-primitive-values! vm mask)
+        (check-host! (mut (.host (.x vm))) config))
+      (unless (or shared open) (boot/primitive-procedures! vm false))
+      (when (and compact (im/standalone?))
+        (set im/COMPACT false)
+        (comp/emit-helpers! (.compiler vm)))
+      (boot/finish-entries! vm open)
+      (im/emit-tails!)
+      (im/emit-host-entries! h/CTX-TOP)
+      (unless part
+        (let [host (.host (.x vm))]
+          (emit-dispatch! dispatch host
+            (or open (and shared (or (= mask "") (not (.bundle host))))) config prefix)))
+      (let [leaf (and (!= (.launch im) "") (not open) (leaf-image? vm))]
+        (unless (= (.launch im) "")
+          (link-table! (.launch im) leaf)
+          (link-slot! (if leaf "_scheme_start_leaf" "_scheme_start")))
+        (cond part (save-part! vm cells actions guards objects (.component opts)
+                               (if (= (len (.profiles config)) 0) "" (profile-name prefix (get (.profiles config) 0))))
+              leaf (save-leaf! vm)
+              :else (save! vm open))))
+    ; Keep cross-procedure calls relocatable so ld can insert branch
+    ; islands for images larger than the range of an AArch64 branch.
+    (if (mo/active?) (mo/finish!) (println ".subsections_via_symbols"))
+    (when (> (len (.link-info opts)) 0)
+      (when (err? (fs/write-file (malloc-allocator) (.link-info opts) (if open "open\n" "closed\n")))
+        (esc/fail! "cannot write link information")))) 0)
+
+(defn binding! [(b a/Binding)] (-> void)
+  (im/quad! (.kind b)) (im/quad! (.a b))
+  (im/value! (.value b)))
+
+(defn values! [(xs (ArrayList u64))] (-> void)
+  (im/quad! (len xs))
+  (for v xs (im/value! v)))
+
+;;; Only macro definition environments (and their parents) can be
+;;; referenced by later expansions. Drop the compiled procedures' scopes.
+(defn frames! [(w (ptr a/World)) (x (ptr ex/Expander))] (-> void)
+  (let [im (im/current) (mut count) 0]
+    (set! (mut (.frames im)) 0 0)
+    (for m (.macros x)
+      (let [(mut i) (.env m)]
+        (while (and (>= i 0) (not (contains? (.frames im) i)))
+          (set! (mut (.frames im)) i 0)
+          (set! i (.parent (a/frame w i))))))
+    (for i (range 0 (len (.frames w)))
+      (when (contains? (.frames im) i)
+        (set! (mut (.frames im)) i count)
+        (set! count (+ count 1))))
+    (im/quad! count)
+    (for i (range 0 (len (.frames w)))
+      (when (contains? (.frames im) i)
+        (let [f (a/frame w i) (mut j) (.last f)
+              (mut ids) (ArrayList::new [i64] (malloc-allocator))]
+          (while (>= j 0)
+            (push! (mut ids) j)
+            (set! j (.prev (get (.entries w) j))))
+          (im/quad! (im/frame-id (.parent f))) (im/quad! (.globals f)) (im/quad! (len ids))
+          (set! j (len ids))
+          (while (> j 0)
+            (set! j (- j 1))
+            (let [e (get (.entries w) (get ids j))]
+              (im/value! (.id e))
+              (binding! (.binding e))))
+          (free! (mut ids)))))))
+
+;;; A bundle is an ordered set of separately compiled initialization
+;;; procedures. Its parts have private Scheme top-level environments and
+;;; share the base prelude. Give only prelude addresses external identities.
+;;; Use compilation order, never hash iteration order, to assign their IDs.
+;;; Give each layout its own linker namespace. Combining incompatible
+;;; objects must fail to link, never silently address a different cell.
+(defn hash-part [(h u64) (text String)] (-> u64)
+  (let [(mut key) h]
+    (for c text (set! key (primitive/imul (^ key (cast u64 c)) 1099511628211)))
+    key))
+(defn shared-prefix [(mask String) (dispatch Dispatch) (host ex/HostUses)] (-> String)
+  (if (= mask "") "_scheme_shared_"
+      (let [(mut key) (: 14695981039346656037 u64) (mut b) (str/StringBuilder::new (malloc-allocator))]
+        (set! key (hash-part key mask))
+        ;; Equal demand bits must refer to the same numbered operations.
+        (when (.bundle host)
+          (set! key (hash-part (^ key (cast u64 (.shift host))) (.name dispatch)))
+          (for name (.targets dispatch)
+            (set! key (hash-part (primitive/imul key 1099511628211) name))))
+        (str/format! (mut b) "_scheme_shared_{}_" key)
+        (finish! (mut b)))))
+
+(defn share-prelude! [(vm (ptr boot/Vm)) (mask String) (dispatch Dispatch)] (-> String)
+  (let [ctx (.ctx vm) im (im/current) prefix (shared-prefix mask dispatch (.host (.x vm)))]
+    (im/symbol! (primitive/cast u64 (.sa-slot (.compiler vm))))
+    (for cell (.cells ctx)
+      (im/symbol! cell)
+      (let [v (o/cell-value cell)]
+        (when (or (o/object? v) (o/pair? v)) (im/symbol! v))))
+    (unless (im/emitting?) (mo/begin-imports! prefix))
+    (for v (.ids im)
+      (let [id (im/symbol! v)]
+        (cond
+          (not (im/emitting?)) (mo/declare-import! id)
+          (mo/active?) (mo/shared! (cast i64 id) true prefix)
+          :else (println ".private_extern {}{}\n.set {}{}, scs{}" prefix id prefix id id))))
+    ;; Prelude symbols already have stable cross-component identities.
+    ;; Subsequent immutable literals can be shared by contents at link time.
+    (set! (.coalesce im) true)
+    (set im/OMIT-PRELUDE false)
+    prefix))
+
+(defn guards! [(ctx (ptr h/Ctx)) (first i64)] (-> void)
+    (im/quad! (.guard-count ctx))
+    (for i (range 1 (.guard-count ctx)) (im/raw! (load (index (.guards ctx) i))))
+    (for cell (.guard-head ctx)
+      (match (get (.guard-head ctx) cell)
+        (Some [head]
+          (let [(mut j) head]
+            (while (>= j 0)
+              (let [slot (get (.guard-edge-slot ctx) j)]
+                (when (>= slot first)
+                  (im/value! cell)
+                  (im/quad! slot)))
+              (set! j (get (.guard-edge-next ctx) j)))))
+        (None [] (do))))
+    (im/quad! 0))
+
+(defn actions! [(im (ptr im/Image)) (first i64)] (-> void)
+  (im/quad! (- (len (.actions im)) first))
+  (for i (range first (len (.actions im)))
+    (let [action (get (.actions im) i)]
+      (im/value! (.cell action))
+      (im/value! (.value action)))))
+
+(defn save-part! [(vm (ptr boot/Vm)) (cells i64) (actions i64) (guards i64)
+                  (objects i64) (name (slice u8)) (profile String)] (-> void)
+  (when (= (len name) 0) (esc/fail! "empty bundle symbol"))
+  (for c name
+    (unless (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90))
+                (and (>= c 97) (<= c 122)) (= c 95))
+      (esc/fail! "invalid bundle symbol")))
+  (let [ctx (.ctx vm) im (im/current)]
+    (if (mo/active?)
+        (let [(mut b) (str/StringBuilder::new (malloc-allocator))]
+          (str/format! (mut b) "_scheme_component_{}" name)
+          (mo/export! (as-str b) mo/PRIVATE))
+        (println ".data\n.p2align 3\n.private_extern _scheme_component_{}\n_scheme_component_{}:" name name))
+    (im/quad! (- (len (.cells ctx)) cells))
+    (for i (range cells (len (.cells ctx))) (im/value! (get (.cells ctx) i)))
+    (guards! ctx guards)
+    (actions! im actions)
+    ;; Even a self-contained component must reject a different layout.
+    ;; One relocation to the base's shared slot after the counted action
+    ;; table is sufficient. Normal components already have such edges.
+    (cond (!= profile "") (link-slot! profile)
+          (not (.linked (mo/imports))) (im/pointer! (primitive/cast u64 (.sa-slot (.compiler vm))))
+          :else (do))
+    (im/objects! objects)))
+
+(defn runtime-table! [(ctx (ptr h/Ctx))] (-> void)
+  (let [im (im/current)]
+    ; Standalone units have only registered targets selected by their
+    ; code. Bundles reserve stable indices across separate compiler runs.
+    (im/quad! (.rt-count ctx))
+    (let [tramp (load (.rt-table ctx))]
+      (if (= tramp 0) (im/quad! 0) (im/pointer! tramp)))
+    (for i (range 1 (.rt-count ctx))
+      (match (get (.routines im) (load (index (.rt-table ctx) i)))
+        (Some [name] (if (mo/active?) (mo/extern! name) (println ".quad {}" name)))
+        (None [] (esc/fail! "missing external name for runtime routine"))))
+    0))
+
+;;; The instruction selector can introduce runtime work that was absent
+;;; in the expanded tree. Refuse a heapless launch unless the actual table
+;;; contains only explicitly leaf imports and no trampoline or cell writes.
+(defn leaf-image? [(vm (ptr boot/Vm))] (-> bool)
+  (block :done
+    (let [im (im/current) ctx (.ctx vm)]
+      (unless (and (.leaf im) (> (.rt-count ctx) 0) (= (load (.rt-table ctx)) 0))
+        (return-from :done false))
+      (for i (range 1 (.rt-count ctx))
+        (unless (contains? (.leaf-targets im) (load (index (.rt-table ctx) i)))
+          (return-from :done false)))
+      (for action (.actions im)
+        (when (!= (.cell action) 0) (return-from :done false)))
+      true)))
+
+(defn save-leaf! [(vm (ptr boot/Vm))] (-> void)
+  (if (mo/active?) (mo/export! "_scheme_image" 0) (println ".globl _scheme_image\n_scheme_image:"))
+  (runtime-table! (.ctx vm))
+  (im/quad! (len (.actions (im/current))))
+  (for action (.actions (im/current)) (im/value! (.value action)))
+  (im/objects! 0))
+
+(defn save! [(vm (ptr boot/Vm)) (open bool)] (-> void)
+  (let [ctx (.ctx vm) w (.w vm) x (.x vm) c (.compiler vm) im (im/current)]
+    (let [id (im/symbol! (primitive/cast u64 (.sa-slot c)))]
+      (if (mo/active?) (mo/define! (cast i64 id) mo/DATA 0 0) (println ".data\n.p2align 3\nscs{}:" id)))
+    (im/value! (load (.sa-slot c)))
+    (if (mo/active?) (mo/export! "_scheme_image" 0) (println ".globl _scheme_image\n_scheme_image:"))
+    (if (get im/BUNDLE)
+        (if (mo/active?)
+            (do (mo/extern! "section$start$__DATA$__sc_cells") (mo/extern! "section$end$__DATA$__sc_cells"))
+            (println ".quad section$start$__DATA$__sc_cells, section$end$__DATA$__sc_cells"))
+        (do (im/quad! 0) (im/quad! 0)))
+    (runtime-table! ctx)
+    (let [reinstate (load (rt/tls-reinstate))]
+      (if (= reinstate 0) (im/quad! 0) (im/pointer! reinstate)))
+    (im/value! (load (rt/tls-winders)))
+    (im/value! (load (rt/tls-wind-to)))
+    (im/value! (load (rt/tls-features)))
+    (if open
+        (if (mo/active?)
+            (do (mo/extern! "_scheme_compile_datum") (mo/extern! "_scheme_make_environment"))
+            (println ".quad _scheme_compile_datum, _scheme_make_environment"))
+        (do (im/quad! 0) (im/quad! 0)))
+    (im/value! (load (rt/tls-interaction)))
+    (if (mo/active?) (mo/root-table!) (println ".quad sc_roots"))
+    ; Only an open environment can look up otherwise unreferenced cells
+    ; by name. All other cells become live through generated relocations,
+    ; startup actions, continuation state, guards or object fields.
+    (when open (for cell (.cells ctx) (im/symbol! cell)))
+    (guards! ctx 1)
+    (if (get im/BUNDLE) (if (mo/active?) (mo/extern! "_scheme_components") (println ".quad _scheme_components")) (im/quad! 0))
+    (actions! im 0)
+    ; Metadata used only by dynamic expansion.
+    (when open
+      (im/value! (.raise-cell c))
+      (im/pointer! (.tail-return c))
+      (im/pointer! (.tail-forward c))
+      (im/pointer! (.callcc-code c))
+      (im/pointer! (.vector-code c))
+      (im/value! (.vector-closure c))
+      (im/value! (.list-closure c))
+
+      (im/value! (d/string-from-utf8! ctx true (.directory x)))
+      (im/quad! (.gensyms x))
+      (values! (.nary-cells x))
+      (values! (.arity-cells x))
+      (im/quad! (len (.globals w)))
+      (for g (.globals w)
+        (im/value! (d/string-from-utf8! ctx true (.name g)))
+        (for sym (.table g)
+          (match (get (.table g) sym)
+            (Some [b] (im/value! sym) (binding! b))
+            (None [] (do))))
+        (im/quad! 0))
+      (frames! w x)
+      (im/quad! (len (.macros x)))
+      (for m (.macros x)
+        (values! (.literals m)) (values! (.patterns m)) (values! (.templates m))
+        (im/value! (.ellipsis m))
+        (im/quad! (im/frame-id (.env m))))
+      (im/quad! (len (.library-names x)))
+      (for i (range 0 (len (.library-names x)))
+        (im/value! (d/string-from-utf8! ctx true (get (.library-names x) i)))
+        (im/quad! (get (.library-globals x) i))
+        (let [exports (get (.library-exports x) i)]
+          (im/quad! (len (load exports)))
+          (for e (load exports) (im/value! (.name e)) (binding! (.binding e))))))
+    (im/objects! 0)
+    ; The transitive object walk has now assigned an ID to every live
+    ; cell. Emit just those GC roots, in their original allocation order.
+    (if (mo/active?) (mo/define! (.roots (mo/current)) mo/DATA 0 0) (println "sc_roots:"))
+    (let [(mut live) 0]
+      (for cell (.cells ctx) (when (contains? (.ids im) cell) (set! live (+ live 1))))
+      (im/quad! live)
+      (for cell (.cells ctx) (when (contains? (.ids im) cell) (im/value! cell))))
+    ; Include only interned names reachable from code or metadata. An
+    ; uninterned symbol with identical spelling stays distinct.
+    (for key (.symbols ctx)
+      (match (get (.symbols ctx) key)
+        (Some [v] (when (contains? (.ids im) v) (im/value! v)))
+        (None [] (do))))
+    (im/quad! 0)))
+
+;;; The same tags, object layouts, and context offsets as generated code.
+(defn abi-header! [] (-> void)
+  (println "#pragma once")
+  (println "#define SC_RETAINED_IMAGE_SECTIONS 1")
+  (println "#define SC_COMPACT_LINE_MAP 1")
+  (println "#define SC_IMAGE_EVALUATOR_LINKS 1")
+  (println "#define SC_LINK_INFO 1")
+  (println "#define SC_STATIC_BUNDLE 1")
+  (println "#define SC_BUNDLE_PRELUDE 1")
+  (println "#define SC_HOST_LINKS 1")
+  (println "#define SC_LINKED_RUNTIME_SLOTS 1")
+  (println "#define SC_OBJECT_TAG {}" o/OBJECT-TAG)
+  (println "#define SC_OBJECT_MASK {}" o/OBJECT-MASK)
+  (println "#define SC_FIXNUM_SHIFT {}" o/FIXNUM-SHIFT)
+  (println "#define SC_HEADER_TAG {}" o/HEADER-TAG)
+  (println "#define SC_PAIR_TAG {}" o/PAIR-TAG)
+  (println "#define SC_KIND_WEAK_PAIR {}" o/KIND-WEAK-PAIR)
+  (println "#define SC_KIND_EPHEMERON {}" o/KIND-EPHEMERON)
+  (println "#define SC_FALSE {}" o/FALSE)
+  (println "#define SC_TRUE {}" o/TRUE)
+  (println "#define SC_NULL {}" o/NULL)
+  (println "#define SC_UNSPECIFIED {}" o/UNSPECIFIED)
+  (println "#define SC_DEFAULT {}" o/DEFAULT)
+  (println "#define SC_HOST_FRAME {}" o/HOST-FRAME)
+  (println "#define SC_HOST_PRIVATE_FRAME {}" o/HOST-PRIVATE-FRAME)
+  (println "#define SC_UNDEFINED {}" o/UNDEFINED)
+  (println "#define SC_EOF {}" o/EOF)
+  (println "#define SC_KIND_STRING {}" o/KIND-STRING)
+  (println "#define SC_KIND_HOST_ROPE {}" o/KIND-HOST-ROPE)
+  (println "#define SC_ROPE_WORDS {}" (o/words-of o/KIND-HOST-ROPE 0))
+  (println "#define SC_KIND_HOST_SLICE {}" o/KIND-HOST-SLICE)
+  (println "#define SC_KIND_HOST_EXTERNAL_STRING {}" o/KIND-HOST-EXTERNAL-STRING)
+  (println "#define SC_EXTERNAL_STRING_WORDS {}" (o/words-of o/KIND-HOST-EXTERNAL-STRING 0))
+  (println "#define SC_KIND_HOST_CAPTURES {}" o/KIND-HOST-CAPTURES)
+  (println "#define SC_KIND_HOST_PRIVATE {}" o/KIND-HOST-PRIVATE)
+  (println "#define SC_PRIVATE_WORDS {}" (o/words-of o/KIND-HOST-PRIVATE 0))
+  (println "#define SC_SLICE_WORDS {}" (o/words-of o/KIND-HOST-SLICE 0))
+  (println "#define SC_SLICE_MIN {}" emit/SLICE-MIN)
+  (println "#define SC_ROPE_MIN {}" emit/ROPE-MIN)
+  (println "#define SC_KIND_VECTOR {}" o/KIND-VECTOR)
+  (println "#define SC_KIND_BIGNUM {}" o/KIND-BIGNUM)
+  (println "#define SC_KIND_FLONUM {}" o/KIND-FLONUM)
+  (println "#define SC_KIND_CLOSURE {}" o/KIND-CLOSURE)
+  (println "#define SC_KIND_HOST_OBJECT {}" o/KIND-HOST-OBJECT)
+  (println "#define SC_KIND_REGEXP_GUARD {}" o/KIND-REGEXP-GUARD)
+  (println "#define SC_REGEXP_GUARD_WORDS {}" (o/words-of o/KIND-REGEXP-GUARD 0))
+  (println "#define SC_KIND_ARRAY_GUARD {}" o/KIND-ARRAY-GUARD)
+  (println "#define SC_ARRAY_GUARD_WORDS {}" (o/words-of o/KIND-ARRAY-GUARD 0))
+  (println "#define SC_KIND_HOST_EXCEPTION {}" o/KIND-HOST-EXCEPTION)
+  (println "#define SC_KIND_CLASS_PLAN {}" o/KIND-CLASS-PLAN)
+  (println "#define SC_CLASS_PLAN_WORDS {}" (o/words-of o/KIND-CLASS-PLAN 0))
+  (println "#define SC_KIND_HOST_ITERATION {}" o/KIND-HOST-ITERATION)
+  (println "#define SC_ITERATION_WORDS {}" (o/words-of o/KIND-HOST-ITERATION 0))
+  (println "#define SC_KIND_HOST_CACHE {}" o/KIND-HOST-CACHE)
+  (println "#define SC_CACHE_WORDS {}" (o/words-of o/KIND-HOST-CACHE 0))
+  (println "#define SC_FLAG_NEGATIVE {}" o/FLAG-NEGATIVE)
+  (println "#define SC_FLAG_IMMUTABLE {}" o/FLAG-IMMUTABLE)
+  (println "#define SC_HOST_DATA {}" o/HOST-OBJECT-DATA)
+  (println "#define SC_KIND_BYTEVECTOR {}" o/KIND-BYTEVECTOR)
+  (println "#define SC_CLOSURE_CODE {}" o/CLOSURE-CODE)
+  (println "#define SC_CTX_NATIVE_LIMIT {}" h/CTX-NATIVE-LIMIT)
+  (println "#define SC_CTX_INTERRUPT {}" h/CTX-INTERRUPT)
+  (println "#define SC_CTX_HP {}" h/CTX-HP)
+  (println "#define SC_CTX_LIMIT {}" h/CTX-LIMIT)
+  (println "#define SC_CTX_TOP {}" h/CTX-TOP)
+  (println "#define SC_CTX_STACK_LIMIT {}" h/CTX-STACK-LIMIT)
+  (println "#define SC_CTX_STACK_BASE {}" h/CTX-STACK-BASE)
+  (println "#define SC_CTX_SPACE {}" h/CTX-SPACE)
+  (println "#define SC_CTX_NURSERY_BYTES {}" h/CTX-NURSERY-BYTES)
+  (println "#define SC_CTX_COLLECTIONS {}" h/CTX-COLLECTIONS)
+  (println "#define SC_CTX_REM_HP {}" h/CTX-REM-HP)
+  (println "#define SC_CTX_REM_LIMIT {}" h/CTX-REM-LIMIT))

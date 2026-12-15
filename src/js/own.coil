@@ -1,0 +1,74 @@
+;;; Reuse a guarded HasOwn data slot only at the first evaluation in
+;;; the taken arm. Outside that expression the normal read always wins.
+(module js.own)
+(import "js.bind" :as b :use [Unit Scope OwnProbe fresh])
+(import "js.grammar" :use [Node])
+(import "js.text" :use [fmt kind kid unwrap])
+(import "js.emit" :use [bind1])
+(import "js.intrinsics" :as intr)
+(import "js.predicates" :as pred)
+(import "js.stmt" :as stmt)
+(import "js.expr" :as x)
+(import "js.tail" :as tail)
+
+;; Resolve the first value read. Do not replace a method reference,
+;; assignment target or an operand preceded by a user expression.
+(defn first-read [(u (ptr Unit)) (node Node) (obj String) (key String)] (-> Node)
+  (let [n (unwrap node) k (kind n)]
+    (cond
+      (= k "Block")
+        (let [body (.kids (kid n 0))]
+          (if (and (> (len body) 0) (= (len (.order (b/scope u n))) 0))
+            (first-read u (get body 0) obj key) (zeroed Node)))
+      (or (= k "ExprStmt") (= k "Return") (= k "Member"))
+        (first-read u (kid n 0) obj key)
+      (= k "CallExpr")
+        (let [callee (unwrap (kid n 0))]
+          (if (or (= (kind callee) "Member") (= (kind callee) "Index"))
+            (first-read u (kid callee 0) obj key) (zeroed Node)))
+      (= k "Index")
+        (let [base (unwrap (kid n 0)) index (unwrap (kid n 1))]
+          (if (and (= (kind base) "Ident") (= (.text base) obj)
+                   (= (kind index) "Ident") (= (.text index) key))
+            n (first-read u base obj key)))
+      :else (zeroed Node))))
+
+(defn plan [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> OwnProbe)
+  (block :done
+    (let [miss (zeroed OwnProbe) test (unwrap (kid n 0))]
+      (unless (and (intr/enabled? u) (= (kind test) "CallExpr") (not (x/chain? test)))
+        (return-from :done miss))
+      (let [callee (unwrap (kid test 0)) args (kid test 1) items (.kids (kid args 0))]
+        (unless (and (= (kind callee) "Member") (!= (kind (kid callee 1)) "PrivateName")
+                     (!= (kind (kid callee 0)) "Super"))
+          (return-from :done miss))
+        (let [name (.text (kid callee 1)) count (len items)]
+          (unless (and (!= name "keys") (intr/key-method? name count)) (return-from :done miss))
+          (let [obj (unwrap (if (= count 1) (kid callee 0) (get items 0)))
+                key (unwrap (get items (- count 1)))]
+            (unless (and (pred/local? s obj) (pred/local? s key)) (return-from :done miss))
+            ;; In o.hasOwnProperty(k), resolving the method can execute a
+            ;; getter after capturing o. A closure or mapped arguments
+            ;; could replace the binding before the property test.
+            (when (= count 1)
+              (let [v (b/lookup s (.text obj))]
+                (when (or (.captured v) (.written v) (.redeclared v) (!= (.level v) (.level s))
+                          (and (not (.strict s)) (.uses-args (b/frame s))))
+                  (return-from :done miss))))
+            (let [read (first-read u (kid n 1) (.text obj) (.text key))]
+              (unless (and (= (kind read) "Index") (>= (.lo read) 0)) (return-from :done miss))
+              (OwnProbe :args (.lo args) :end (.hi args) :lo (.lo read) :hi (.hi read)
+                        :id (fresh u "own")))))))))
+
+(defn arm [(u (ptr Unit)) (s (ptr Scope)) (n Node) (statement bool) (tail-pos bool)] (-> String)
+  (cond statement (stmt/statement u s n "")
+        tail-pos (tail/lower u s n)
+        :else (x/expr u s n)))
+
+(defn branch [(u (ptr Unit)) (s (ptr Scope)) (n Node) (tail-pos bool)] (-> String)
+  (let [prior (.own-probe u) probe (plan u s n) statement (= (kind n) "If")]
+    (set! (.own-probe u) probe)
+    (let [condition (x/test u s (kid n 0)) yes (arm u s (kid n 1) statement tail-pos)]
+      (set! (.own-probe u) prior)
+      (let [no (arm u s (kid n 2) statement tail-pos) code (fmt "(if {} {} {})" condition yes no)]
+        (if (= (.id probe) "") code (bind1 (.id probe) "(%js-temporal)" code))))))

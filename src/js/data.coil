@@ -1,0 +1,226 @@
+;;; Evaluation order for object and array initializers, rest and spread.
+(module js.data)
+(import "hl.rt" :use [value-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :as str)
+(import "js.grammar" :use [Node])
+(import "js.text" :use [kind kid fmt lit quoted str-token absent? strings buffer compact join])
+(import "js.ops" :as op)
+(import "js.pool" :as pool)
+(import "js.literals" :as literals)
+(import "js.early" :as early)
+(import "js.bind" :as b :use [Unit Scope fresh constant])
+(import "js.emit" :use [U GLOBAL bind1 nullish h0 h1 h2 h3 h4 h5 h6 host vector-of])
+(import "js.refs" :as r)
+(import "js.expr" :as x)
+(import "js.functions" :as fn)
+
+(defn number [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [str (compact (.text n)) big (ends-with? str "n")
+        num (if big (sub str 0 (- (len str) 1)) str)
+        leading (and (> (len num) 1) (= (byte-at num 0) #\0)
+                     (>= (byte-at num 1) #\0) (<= (byte-at num 1) #\9))]
+    (cond
+      big (constant u (h1 op/ToBigInt (b/datum u (lit num))))
+      leading
+        (if (or (contains? num "8") (contains? num "9"))
+            (constant u (h1 op/ToNumber (b/datum u (lit num))))
+            (constant u (h1 op/ToNumber (b/datum u (lit (fmt "0o{}" (sub num 1 (len num))))))))
+      :else
+        (let [decimal (literals/exact-integer num)]
+          (if (!= decimal "") (b/datum u decimal) (constant u (h1 op/ToNumber (b/datum u (lit num)))))))))
+
+(defn regex [(u (ptr Unit)) (n Node)] (-> String)
+  (let [t (.text n) i (early/regex-end n)]
+    (let [pattern (b/datum u (pool/raw (.literals u) (+ (.lo n) 1) (sub t 1 i)))
+          flags (b/datum u (lit (sub t (+ i 1) (len t))))]
+      (h1 op/RegExpLiteral (constant u (h2 op/RegExpLiteral pattern flags))))))
+
+(defn prop-key [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (case (kind n)
+    "Computed" (h1 op/ToPropertyKey (x/expr u s (kid n 0)))
+    "Str" (str-token n (.strict s))
+    "Num" (h1 op/ToPropertyKey (number u s n))
+    "PrivateName" (b/unsupported u n)
+    (lit (.text n))))
+
+(defn segments [(u (ptr Unit)) (s (ptr Scope)) (items Node) (array bool)
+                (out (mut (ArrayList String)))] (-> bool)
+  (let [(mut spread) false]
+    (for e (.kids items)
+      (when (or (= (kind e) "Spread") (and array (!= (kind e) "Hole") (= (kind (kid e 0)) "Spread")))
+        (set! spread true)))
+    (let [(mut group) (strings)]
+      (for e (.kids items)
+        (let [hole (= (kind e) "Hole") v (if (and array (not hole)) (kid e 0) e)]
+          (if (= (kind v) "Spread")
+              (do
+                (when (> (len group) 0)
+                  (push! (mut out) (host op/ArrayOf group)) (set! group (strings)))
+                (push! (mut out) (h2 op/IteratorToArray (x/expr u s (kid v 0)) U)))
+              (let [value (if hole "js-hole" (x/expr u s v))]
+                (if spread (push! (mut group) value) (push! (mut out) value))))))
+      (when (> (len group) 0) (push! (mut out) (host op/ArrayOf group))))
+    spread))
+
+(defn array-literal [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [items (kid n 0)
+        table (if (and (.optimizing u) (>= (len (.kids items)) 16)) (literals/rows u s items) "")]
+    (if (!= table "") table
+      (let [(mut out) (strings) spread (segments u s items true (mut out))]
+        ;; IteratorToArray has already made a fresh, dense array.
+        ;; Only multiple segments require a concatenation.
+        (cond (not spread) (host op/ArrayOf out)
+              (and (.optimizing u) (= (len out) 1)) (get out 0)
+              :else (host op/SpreadArray out))))))
+
+(defn method-install [(u (ptr Unit)) (s (ptr Scope)) (target String) (prop Node)
+                      (key String) (flags String)] (-> String)
+  (let [k (kind prop)
+        value (fn/value u s prop "" target)]
+    (case k
+      "Getter" (h6 op/Accessor target key value U flags "#t")
+      "Setter" (h6 op/Accessor target key U value flags "#t")
+      (h5 op/Property target key value flags "#t"))))
+
+;;; Only data properties with distinct static names can use a precomputed
+;;; shape. All the value expressions still run on every evaluation.
+(defn shape? [(items Node)] (-> bool)
+  (block :done
+    (let [(mut seen) (HashMap::new [String bool] (value-allocator))]
+      (for p (.kids items)
+        (unless (or (= (kind p) "Prop") (= (kind p) "Shorthand")) (return-from :done false))
+        (let [key (kid p 0) name (.text key)]
+          (when (or (and (!= (kind key) "PropName") (!= (kind key) "Ident")) (= name "__proto__"))
+            (return-from :done false))
+          (match (get seen name) (Some [_] (return-from :done false)) (None [] 0))
+          (set! (mut seen) name true)))
+      true)))
+
+(defn property-value [(u (ptr Unit)) (s (ptr Scope)) (p Node)] (-> String)
+  (if (= (kind p) "Shorthand")
+      (x/expr u s (kid p 0))
+      (x/named u s (kid p 1) (.text (kid p 0)))))
+
+;;; A literal prototype setter ignores primitive values other than null.
+;;; Its initializer uses ordinary evaluation, including anonymous functions.
+(defn prototype-setter [(obj String) (v String)] (-> String)
+  (fmt "(if (or (null? {}) {}) {})" v (h1 op/IsObject v) (h2 op/SetPrototype obj v)))
+
+(defn object-literal [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [items (kid n 0)]
+    (if (shape? items)
+      (let [(mut fields) (strings)]
+        (push! (mut fields) (literals/shape u items))
+        (for p (.kids items) (push! (mut fields) (property-value u s p)))
+        (host op/Object fields))
+      ;; Only a leading spread has a fresh, empty target. Its shape
+      ;; cache accepts ordinary fully enumerable data layouts. Other
+      ;; objects still run OwnPropertyKeys, descriptors and [[Get]].
+      (let [obj (fresh u "obj") (mut out) (buffer) (mut proto) false
+            copy (and (.optimizing u) (> (len (.kids items)) 0) (= (kind (kid items 0)) "SpreadProp"))
+            allocate (if copy
+                         (h3 op/CopyRecord (x/expr u s (kid (kid items 0) 0))
+                             (constant u (h0 op/RecordLayout)) "js-object-proto")
+                         (h1 op/Object "0"))]
+        (for i (range (if copy 1 0) (len (.kids items)))
+          (let [p (kid items i) k (kind p) key (kid p 0)
+                install
+                  (cond (= k "SpreadProp") (h2 op/CopyDataProperties obj (x/expr u s key))
+                        (b/method? k) (method-install u s obj p (prop-key u s key) "0")
+                        (and (= k "Prop") (or (= (kind key) "Computed") (= (kind key) "Num") (= (kind key) "Str"))
+                             (not (and (= (kind key) "Str") (= (str-token key (.strict s)) "\"__proto__\""))))
+                          (let [id (fresh u "key")]
+                            (bind1 id (prop-key u s key)
+                              (h4 op/Property obj id (x/keyed u s (kid p 1) id) "0")))
+                        (or (= k "Prop") (= k "Shorthand"))
+                          (let [name (prop-key u s key)]
+                            (if (and (= k "Prop") (!= (kind key) "Computed") (= name "\"__proto__\""))
+                                (let [v (fresh u "prototype")]
+                                  (when proto (b/error-at u p "duplicate __proto__ definition"))
+                                  (set! proto true)
+                                  (bind1 v (x/expr u s (kid p 1)) (prototype-setter obj v)))
+                                (let [value (property-value u s p)]
+                                  (if (and copy (or (= (kind key) "PropName") (= (kind key) "Ident")))
+                                      (h3 op/DefineName obj (r/site u name) value)
+                                      (h4 op/Property obj name value "0")))))
+                        :else (b/unsupported u p))]
+            (str/format! (mut out) "{} " install)))
+        (bind1 obj allocate (fmt "(begin {} {})" (as-str out) obj))))))
+
+(defn defaulted [(u (ptr Unit)) (s (ptr Scope)) (target Node) (value String) (init Node)] (-> String)
+  (if (absent? init) value
+      (let [id (fresh u "item")]
+        (bind1 id value (fmt "(if (eq? {} js-undefined) {} {})" id (x/named u s init (.text target)) id)))))
+
+(defn unpack-array [(u (ptr Unit)) (s (ptr Scope)) (pattern Node) (id String)
+                    (init bool) (fallback String)] (-> String)
+  (block :done
+    (let [items (.kids (kid pattern 0)) count (len items)]
+      (unless (and init (.optimizing u) (not (.dynamic u)) (> count 0) (<= count 12)
+                   (= (kind pattern) "ArrayPattern"))
+        (return-from :done fallback))
+      ;; No expression or observable store may intervene between these
+      ;; loads. A hole can read from a prototype and invalidate that proof.
+      (let [storage (fresh u "elements") (mut guards) (buffer) (mut exprs) (buffer)]
+        (for i (range 0 count)
+          (let [item (get items i)]
+            (unless (or (= (kind item) "PatItem") (= (kind item) "PatLast"))
+              (return-from :done fallback))
+            (let [part (kid item 0)]
+              (unless (and (= (kind part) "BindElement") (= (kind (kid part 0)) "BindName")
+                           (absent? (kid part 1)))
+                (return-from :done fallback))
+              (let [v (b/lookup s (.text (kid part 0)))]
+                (when (or (not (b/found? v)) (.global v) (.external v)) (return-from :done fallback))
+                (str/format! (mut guards) " (not (eq? (vector-ref {} {}) js-hole))" storage i)
+                (str/format! (mut exprs) "(set! {} (vector-ref {} {})) " (.id v) storage i)))))
+        (bind1 storage (fmt "(%js-elements {} js-array-guard)" id)
+          (fmt "(if (and {} (%js-plain-pattern? js-array-guard) (>= {} {}){}) (begin {}{}) {})"
+               storage (h1 op/Length id) count (as-str guards) (as-str exprs) id fallback))))))
+(defn destructure [(u (ptr Unit)) (s (ptr Scope)) (target Node) (v String) (init bool)] (-> String)
+  (let [k (kind target)]
+    (cond
+      (= k "BindName")
+        (let [sym (b/lookup s (.text target))]
+          (unless (b/found? sym) (b/error-at u target "binding is missing"))
+          ;; A var declaration can cross an object environment. Resolve
+          ;; the target before fetching a destructured property or default.
+          (if (.dynamic u)
+              (let [ref (r/address u s target)]
+                (if (and (= (.env ref) "") (= (.backing sym) "")) (r/set-var u s sym v init)
+                    (r/wrap ref (r/store u s ref v))))
+              (r/set-var u s sym v init)))
+      (or (= k "BindElement") (= k "Param") (= k "PatShort") (= k "CoverInit"))
+        (destructure u s (kid target 0) (defaulted u s (kid target 0) v (kid target 1)) init)
+      (= k "Assignment")
+        (destructure u s (kid target 0) (defaulted u s (kid target 0) v (kid target 2)) init)
+      (or (= k "ArrayPattern") (= k "ArrayLit"))
+        (let [id (fresh u "sequence") it (fresh u "cursor") (mut seq) (buffer)]
+          (for item (.kids (kid target 0))
+            (let [ik (kind item)]
+              (cond
+                (or (= ik "PatHole") (= ik "Hole"))
+                  (str/format! (mut seq) "{} " (h1 op/PatternSkip it))
+                :else
+                  (let [child (kid item 0) spread (= (kind child) "Spread")
+                        rest (or spread (= ik "PatRest")) part (if spread (kid child 0) child)
+                        take (h1 (if rest op/PatternRest op/PatternNext) it)]
+                    (str/format! (mut seq) "{} " (destructure u s part take init))))))
+          (bind1 id v (unpack-array u s target id init (bind1 it (h1 op/PatternOpen id)
+            (fmt "(begin {} {} {})" (as-str seq) (h1 op/PatternClose it) id)))))
+      (or (= k "ObjectPattern") (= k "ObjectLit"))
+        (let [id (fresh u "record") (mut seq) (buffer) (mut keys) (strings) (mut close) (buffer)]
+          (str/format! (mut seq) "(begin {} " (h1 op/ToObject id))
+          (for item (.kids (kid target 0))
+            (let [ik (kind item) key (kid item 0)]
+              (if (or (= ik "PatPropRest") (= ik "SpreadProp"))
+                (str/format! (mut seq) "{} " (destructure u s key (h2 op/ObjectRest id (vector-of keys)) init))
+                (let [name (fresh u "name")
+                      part (case ik "PatShort" item "CoverInit" item "Shorthand" key (kid item 1))]
+                  (str/format! (mut seq) "(let (({} {})) {} " name (prop-key u s key)
+                               (destructure u s part (h2 op/Get id name) init))
+                  (push! (mut keys) name) (push-str! (mut close) ")") 0))))
+          (bind1 id v (fmt "{}{}{})" (as-str seq) id (as-str close))))
+      :else (let [ref (r/address u s target)] (r/wrap ref (r/store u s ref v))))))

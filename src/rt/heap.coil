@@ -14,6 +14,7 @@
 ;;; immutable, except cells, which are roots, so no immortal object holds the
 ;;; only pointer to a movable one.
 (module scheme.heap)
+(import "coil.math" :use [max])
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.hashmap" :use [HashMap])
@@ -23,11 +24,15 @@
 (import "coil.libc" :as libc)
 (import "scheme.objects" :as o)
 
-(extern calloc :cc (cc/C) [u64 u64] (-> (ptr i8)))
-(extern malloc :cc (cc/C) [u64] (-> (ptr i8)))
-(extern free :cc (cc/C) [(ptr i8)] (-> void))
-(extern realloc :cc (cc/C) [(ptr i8) u64] (-> (ptr i8)))
-(extern memcpy :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+(extern calloc :cc (cc/NativeCc::C) [u64 u64] (-> (ptr i8)))
+(extern malloc :cc (cc/NativeCc::C) [u64] (-> (ptr i8)))
+(extern free :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+(extern realloc :cc (cc/NativeCc::C) [(ptr i8) u64] (-> (ptr i8)))
+(extern memcpy :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+
+;;; Nonmoving bytes borrowed by native code can outlive a collection,
+;;; but never their owning heap object. The owner is a weak reference.
+(defstruct Backing [(owner u64) (base (ptr i8)) (words i64) (handle bool)])
 
 ;;; Everything the program shares. Compiled code reads and writes the first
 ;;; fields at fixed offsets (the CTX- constants below): keep them first and in
@@ -51,6 +56,10 @@
    (rt-table (ptr u64))      ; 120: runtime routine address table (keeps 64-bit addresses out of hot prologues)
    (guards (ptr u64))        ; 128: validity words (guard-slot!): 0 while the code that checks one may still assume what it assumed
    (collections i64)         ; 136: collections finished, minor and major (%gc-count)
+   (old-hp (ptr u64))        ; 144: next free word in old-space
+   (cell-delta u64)          ; 152: relocation of this context's mutable image cells
+   (interrupt u64)           ; 160: atomically published non-returning host entry
+   (native-limit u64)        ; 168: low address of the permitted native stack
    ; The rest is the runtime's own.
    (guard-count i64)
    (guard-cap i64)
@@ -61,7 +70,6 @@
    (rt-cap i64)
    (stack-words i64)
    (space-words i64)         ; nursery size in words
-   (old-hp (ptr u64))        ; next free word in old-space
    (old-words i64)
    (spare (ptr u64))         ; the other old-generation semispace
    (spare-words i64)
@@ -70,10 +78,19 @@
    (roots (ArrayList u64))
    (cells (ArrayList u64))
    (symbols (HashMap (slice u8) u64)) ; a key is a view of text intern! copied and never frees
+   (image-symbols (ptr u64)) ; zero-terminated table, consumed on first intern
    (sym-buf (ArrayList u8))
+   (chunks (ArrayList (ptr u64))) ; free these together when the context closes
+   (immortal-words i64)
+   (old-budget i64)       ; includes nonmoving data, zero for an unlimited context
+   (exhausted (ptr i8))   ; notify the owner to terminate at a language boundary
    (immortal-hp (ptr u64))
    (immortal-end (ptr u64))
    (stress bool)
+   (force-major bool)
+   (gc-interval i64)
+   (gc-remaining i64)
+   (gc-observer (ptr i8))   ; optional non-allocating host notification
    ; The young region is eden (`space`, `space-words`) and then two survivor
    ; spaces of `surv-words` each: compiled code's write barrier and
    ; in-space? take all of it, `nursery-bytes`, as young.
@@ -91,7 +108,11 @@
    ; Every weak pair and ephemeron, in two lists (see "weak pairs" below):
    ; the young ones and those holding a young key or value, and the rest.
    (weak-young (ArrayList u64))
-   (weak-old (ArrayList u64))])
+   (weak-old (ArrayList u64))
+   (backing (ArrayList Backing))
+   (backing-old i64)       ; prefix whose owners cannot move on minor collections
+   (backing-words i64)
+   (backing-limit i64)])
 
 (const CTX-HP 0)
 (const CTX-LIMIT 8)
@@ -110,38 +131,44 @@
 (const CTX-RT-TABLE 120)
 (const CTX-GUARDS 128)
 (const CTX-COLLECTIONS 136)
+(const CTX-OLD-HP 144)
+(const CTX-CELL-DELTA 152)
+(const CTX-INTERRUPT 160)
+(const CTX-NATIVE-LIMIT 168)
 
 ;;; Room kept above every frame for the frame of the call it makes.
 (const STACK-SLACK 4096)
+(const BACKING-STEP 8388608) ; 64 MiB of new native storage between full traces
 
 (defn words [(n i64)] (-> (ptr u64))
   (let [p (calloc (cast u64 (if (< n 1) 1 n)) 8)]
     (when (= (primitive/cast u64 p) 0) (panic "scheme: out of memory ({} words)" n))
     (primitive/cast (ptr u64) p)))
 
-;;; The Scheme stack: one reservation, never moved (compiled code keeps
-;;; frame addresses in registers across calls), its pages made as they are
-;;; touched.
-(defn reserve-stack [(words i64)] (-> (ptr u64))
+;;; Reserve zeroed anonymous pages for each semispace and for the
+;;; nonmoving Scheme stack. Reusing a large calloc block can eagerly
+;;; zero the previous owner's full virtual capacity, even if this VM
+;;; touches only a fraction of it. Unmap these pages at worker exit.
+(defn reserve-pages [(words i64)] (-> (ptr u64))
   (let [p (mmap (primitive/cast (ptr u8) 0) (* words 8) 3 (os/os-pick (: 0x4022 i32) (: 0x1002 i32) (: 0x22 i32)) -1 0)]
-    (when (= (primitive/cast i64 p) -1) (panic "scheme: cannot reserve the stack ({} words)" words))
+    (when (= (primitive/cast i64 p) -1) (panic "scheme: cannot reserve VM pages ({} words)" words))
     (primitive/cast (ptr u64) p)))
 
-(extern mmap :cc (cc/C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern mmap :cc (cc/NativeCc::C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
 
 (const REM-INITIAL 16384)
 
 (defn ctx-new [(heap-words i64) (stack-words i64)] (-> (ptr Ctx))
   (let [a (malloc-allocator)
         surv-words (/ heap-words 4)
-        nursery (words (+ heap-words (* 2 surv-words)))
+        nursery (reserve-pages (+ heap-words (* 2 surv-words)))
         old-sz (* 8 heap-words)
-        old (words old-sz)
-        spare (words old-sz)
+        old (reserve-pages old-sz)
+        spare (reserve-pages old-sz)
         rem (words REM-INITIAL)
         rtab (words 256)
         guards (words 1024)
-        stack (reserve-stack stack-words)]
+        stack (reserve-pages stack-words)]
     (alloc/box! a Ctx
                 (Ctx :hp nursery :limit (index nursery heap-words) :top stack
                      :stack-base stack :stack-limit (index stack (- stack-words STACK-SLACK))
@@ -154,20 +181,55 @@
                      :guard-edge-slot (ArrayList::new [i64] a) :guard-edge-next (ArrayList::new [i64] a)
                      :rt-count 0 :rt-cap 256
                      :stack-words stack-words :space-words heap-words
+                     :cell-delta 0 :interrupt 0 :native-limit 0 :chunks (ArrayList::new [(ptr u64)] a)
                      :old-hp old :old-words old-sz :spare spare :spare-words old-sz
                      :rem-base rem :rem-cap REM-INITIAL
                      :roots (ArrayList::new [u64] a) :cells (ArrayList::new [u64] a)
                      :symbols (HashMap::new [(slice u8) u64] a)
+                     :image-symbols (primitive/cast (ptr u64) 0)
                      :sym-buf (ArrayList::new [u8] a)
+                     :immortal-words 0 :old-budget 0 :exhausted (primitive/cast (ptr i8) 0)
                      :immortal-hp (primitive/cast (ptr u64) 0) :immortal-end (primitive/cast (ptr u64) 0)
                      :stress (!= (primitive/cast u64 (libc/getenv c"SCHEME_GC_STRESS")) 0)
+                     :force-major false :gc-interval 0 :gc-remaining 0
+                     :gc-observer (primitive/cast (ptr i8) 0)
                      :surv-words surv-words
                      :surv-from (index nursery heap-words) :surv-hp (index nursery heap-words)
                      :surv-to (index nursery (+ heap-words surv-words))
                      :surv-to-hp (index nursery (+ heap-words surv-words))
                      :fresh-large (ArrayList::new [u64] a)
                      :minor-since-major 0 :collections 0 :copied-words 0
+                     :backing (ArrayList::new [Backing] a) :backing-old 0 :backing-words 0 :backing-limit BACKING-STEP
                      :weak-young (ArrayList::new [u64] a) :weak-old (ArrayList::new [u64] a)))))
+
+(extern munmap :cc (cc/NativeCc::C) [(ptr u8) i64] (-> i32))
+
+;;; No live stack frames, embedder roots or outstanding host jobs may
+;;; reference this heap once its owner releases it.
+(defn ctx-free! [(ctx (ptr Ctx))] (-> void)
+  (munmap (primitive/cast (ptr u8) (.space ctx)) (cast i64 (.nursery-bytes ctx)))
+  (munmap (primitive/cast (ptr u8) (.spare ctx)) (* 8 (.spare-words ctx)))
+  (munmap (primitive/cast (ptr u8) (.old-space ctx)) (* 8 (.old-words ctx)))
+  (free (primitive/cast (ptr i8) (.rem-base ctx)))
+  (free (primitive/cast (ptr i8) (.guards ctx)))
+  (free (primitive/cast (ptr i8) (.rt-table ctx)))
+  (munmap (primitive/cast (ptr u8) (.stack-base ctx)) (* 8 (.stack-words ctx)))
+  (for p (.chunks ctx) (free (primitive/cast (ptr i8) p)))
+  (free! (mut (.chunks ctx)))
+  (free! (mut (.cells ctx)))
+  (free! (mut (.roots ctx)))
+  (free! (mut (.symbols ctx)))
+  (free! (mut (.sym-buf ctx)))
+  (free! (mut (.guard-head ctx)))
+  (free! (mut (.guard-edge-slot ctx)))
+  (free! (mut (.guard-edge-next ctx)))
+  (free! (mut (.fresh-large ctx)))
+  (free! (mut (.weak-young ctx)))
+  (for record (.backing ctx) (free (.base record)))
+  (free! (mut (.backing ctx)))
+  (free! (mut (.weak-old ctx)))
+  (alloc/destroy [Ctx] (malloc-allocator) ctx)
+  (do))
 
 ;;; ---- guards on global cells ----
 ;;; Compiled code may assume what a global cell holds -- that a procedure it
@@ -239,12 +301,34 @@
 
 ;;; ---- the immortal space ----
 
+;;; Copying requires space to finish tracing even when every object
+;;; survives. Keep the physical semispace independent from the promotion
+;;; limit. If the live set exceeds the budget, leave a valid heap for
+;;; native destructors and ask the owner to stop at the next boundary.
+(defn promotion-budget [(ctx (ptr Ctx))] (-> i64)
+  (- (- (.old-budget ctx) (.immortal-words ctx)) (.backing-words ctx)))
+(defn promoted-words [(ctx (ptr Ctx))] (-> i64)
+  (/ (- (primitive/cast i64 (.old-hp ctx)) (primitive/cast i64 (.old-space ctx))) 8))
+(defn constrain-old! [(ctx (ptr Ctx)) (need i64)] (-> void)
+  (when (> (.old-budget ctx) 0)
+    (let [budget (promotion-budget ctx) used (promoted-words ctx)]
+      (cond
+        (> (+ used need) budget)
+          (do (set! (.old-budget ctx) 0)
+              (set! (.old-limit ctx) (index (.old-space ctx) (.old-words ctx)))
+              (call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr Ctx)] void) (.exhausted ctx)) ctx))
+        (< budget (.old-words ctx))
+          (set! (.old-limit ctx) (index (.old-space ctx) budget))))))
+
 (const IMMORTAL-CHUNK 131072)
 
 (defn immortal-words! [(ctx (ptr Ctx)) (n i64)] (-> (ptr u64))
   (when (> (primitive/cast u64 (index (.immortal-hp ctx) n)) (primitive/cast u64 (.immortal-end ctx)))
     (let [size (if (> n IMMORTAL-CHUNK) n IMMORTAL-CHUNK)
           chunk (words size)]
+      (push! (mut (.chunks ctx)) chunk)
+      (set! (.immortal-words ctx) (+ (.immortal-words ctx) size))
+      (constrain-old! ctx 0)
       (set! (.immortal-hp ctx) chunk)
       (set! (.immortal-end ctx) (index chunk size))))
   (let [p (.immortal-hp ctx)]
@@ -281,7 +365,7 @@
   (let [a (primitive/cast u64 p)]
     (or (in-nursery-addr? ctx a) (in-old-addr? ctx a))))
 
-(defn remember-slow! :cc (cc/C) [(ctx (ptr Ctx)) (slot u64)] (-> u64)
+(defn remember-slow! :cc (cc/NativeCc::C) [(ctx (ptr Ctx)) (slot u64)] (-> u64)
   (when (= (primitive/cast u64 (.rem-hp ctx)) (primitive/cast u64 (.rem-limit ctx)))
     (let [old-cap (.rem-cap ctx)
           new-cap (* 2 old-cap)
@@ -303,7 +387,7 @@
           (do (store! rhp (primitive/cast u64 slot))
               (set! (.rem-hp ctx) (index rhp 1)))))))
 
-(extern memmove :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+(extern memmove :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
 
 ;;; Copies n values from `from` to `to` (which may overlap), the slots of
 ;;; object `obj`, keeping the remembered set right.
@@ -320,6 +404,11 @@
 
 ;;; `n` words of the heap, collecting first if there is not room.
 (defn heap-words! [(ctx (ptr Ctx)) (n i64)] (-> (ptr u64))
+  ; Like a native allocation timeout, this counts allocator requests.
+  ; Inlined pointer bumps do not enter the allocator.
+  (when (> (.gc-interval ctx) 0)
+    (set! (.gc-remaining ctx) (- (.gc-remaining ctx) 1))
+    (when (<= (.gc-remaining ctx) 0) (collect! ctx n)))
   (let [large (> n (/ (.space-words ctx) 4))]
     (if large
         ; Made straight in old-space, where callers fill it without the write
@@ -604,13 +693,75 @@
               (set! scan (index scan 2))))))
     scan))
 
+;;; The observer cannot enter Scheme. The two notifications bracket the
+;;; entire collection, including weak processing and any space resizing.
+(defn observe-collection! [(ctx (ptr Ctx)) (major i64) (begin i64)] (-> void)
+  (when (!= (primitive/cast u64 (.gc-observer ctx)) 0)
+    (call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64 i64] void) (.gc-observer ctx)) major begin)))
+
+;;; The native caller may already be holding views of movable strings.
+;;; Never collect inside this allocation. Force the next managed allocation
+;;; through a full collection once external memory pressure warrants it.
+(defn owned-storage! [(ctx (ptr Ctx)) (owner u64) (bytes i64) (handle bool)] (-> (ptr i8))
+  (unless (and (o/object? owner) (> bytes 0)) (panic "scheme: invalid backing allocation"))
+  (let [p (malloc (cast u64 bytes)) n (/ (+ bytes 7) 8)]
+    (when (= (primitive/cast u64 p) 0) (panic "scheme: cannot allocate {} native bytes" bytes))
+    (push! (mut (.backing ctx)) (Backing :owner owner :base p :words n :handle handle))
+    (set! (.backing-words ctx) (+ (.backing-words ctx) n))
+    (let [bounded (> (.old-budget ctx) 0)
+          budget (promotion-budget ctx)]
+      (cond
+        (or (>= (.backing-words ctx) (.backing-limit ctx))
+            (and bounded (<= budget (promoted-words ctx))))
+          (do (set! (.limit ctx) (.hp ctx))
+              (set! (.old-limit ctx) (.old-hp ctx)))
+        (and bounded (< budget (.old-words ctx)))
+          (let [end (index (.old-space ctx) budget)]
+            (when (< (primitive/cast u64 end) (primitive/cast u64 (.old-limit ctx)))
+              (set! (.old-limit ctx) end)))))
+    p))
+
+(defn backing! [(ctx (ptr Ctx)) (owner u64) (bytes i64)] (-> (ptr i8))
+  (owned-storage! ctx owner bytes false))
+
+;;; A borrowed pointer to a JS object for native adapters. Its address is
+;;; stable, its contents follow the collector and it does not root the
+;;; object. The consumer must retain the owner while using this handle.
+(defn borrowed-handle! [(ctx (ptr Ctx)) (owner u64)] (-> (ptr u64))
+  (let [p (primitive/cast (ptr u64) (owned-storage! ctx owner 8 true))]
+    (store! p owner)
+    p))
+
+;;; Commit weak owner relocations only after the ephemeron fixed point.
+;;; Pack promoted owners before young ones, so a minor collection only
+;;; visits newly allocated buffers and owners in the survivor space.
+(defn sweep-backing! [(ctx (ptr Ctx)) (minor bool) (lo1 u64) (sz1 u64) (lo2 u64) (sz2 u64)] (-> void)
+  (let [first (if minor (.backing-old ctx) 0) (mut mature) first (mut next) first]
+    (for i (range first (len (.backing ctx)))
+      (let [r (get (.backing ctx) i) dest (now (.owner r) lo1 sz1 lo2 sz2)]
+        (if (= dest DEAD)
+            (do (free (.base r)) (set! (.backing-words ctx) (- (.backing-words ctx) (.words r))))
+            (do
+              (when (.handle r) (store! (primitive/cast (ptr u64) (.base r)) dest))
+              (let [live (Backing :owner dest :base (.base r) :words (.words r) :handle (.handle r))]
+                (if (and minor (in-nursery-addr? ctx dest))
+                    (set! (mut (.backing ctx)) next live)
+                    (do
+                      (when (< mature next)
+                        (let [young (get (.backing ctx) mature)] (set! (mut (.backing ctx)) next young)))
+                      (set! (mut (.backing ctx)) mature live)
+                      (set! mature (+ mature 1)))))
+              (set! next (+ next 1))))))
+    (set! (.backing-old ctx) mature)
+    (while (> (len (.backing ctx)) next) (pop! (mut (.backing ctx))))))
+
 ;;; Minor collection: what is live in eden ages into a survivor space, and what
 ;;; lived through the last one too is promoted.
 (defn minor-collect! [(ctx (ptr Ctx)) (need i64)] (-> void)
   (let [used (+ (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 (.space ctx))) 8)
                 (/ (- (primitive/cast i64 (.surv-hp ctx)) (primitive/cast i64 (.surv-from ctx))) 8))
         old-free (/ (- (primitive/cast i64 (.old-limit ctx)) (primitive/cast i64 (.old-hp ctx))) 8)]
-    (if (or (< old-free used)
+    (if (or (.force-major ctx) (<= old-free 0) (< old-free used)
             (and (.stress ctx) (>= (.minor-since-major ctx) 7)))
         (major-collect! ctx need)
         (let [elo (primitive/cast u64 (.space ctx))
@@ -620,6 +771,7 @@
               tlo (primitive/cast u64 (.surv-to ctx))
               tsz (cast u64 (* 8 (.surv-words ctx)))
               start (.old-hp ctx)]
+          (observe-collection! ctx 0 1)
           (set! (.surv-to-hp ctx) (.surv-to ctx))
           (let [(mut p) (.stack-base ctx)
                 ylo (primitive/cast u64 (.space ctx))
@@ -638,10 +790,17 @@
                 count (/ (- (primitive/cast i64 (.rem-hp ctx)) (primitive/cast i64 base)) 8)
                 (mut kept) 0]
             (for i (range 0 count)
-              (let [slot (primitive/cast (ptr u64) (load (index base i)))]
-                (forward-young! ctx slot elo esz flo fsz)
-                (let [v (load slot)]
-                  (when (and (!= (& v 1) 0) (< (primitive/isub v tlo) tsz))
+              ; Repeated writes can record the same slot many times. Only
+              ; its first visit can change it from an eden pointer to a
+              ; to-survivor pointer. Subsequent visits must not retain a
+              ; duplicate for every future minor collection. Distinct
+              ; slots pointing to the same object still each get updated.
+              (let [slot (primitive/cast (ptr u64) (load (index base i)))
+                    prev (load slot)]
+                (when (and (!= (& prev 1) 0)
+                           (or (< (primitive/isub prev elo) esz) (< (primitive/isub prev flo) fsz)))
+                  (forward-young! ctx slot elo esz flo fsz)
+                  (when (< (primitive/isub (load slot) tlo) tsz)
                     (store! (index base kept) (primitive/cast u64 slot))
                     (set! kept (+ kept 1))))))
             (set! (.rem-hp ctx) (index base kept)))
@@ -659,10 +818,12 @@
           (let [(mut os) start
                 (mut ts) (.surv-to ctx)]
             (drain-young! ctx (mut os) (mut ts) elo esz flo fsz tlo tsz)
-            (weak-minor! ctx (mut os) (mut ts) elo esz flo fsz tlo tsz))
+            (weak-minor! ctx (mut os) (mut ts) elo esz flo fsz tlo tsz)
+            (sweep-backing! ctx true elo esz flo fsz))
           (let [promoted (/ (- (primitive/cast i64 (.old-hp ctx)) (primitive/cast i64 start)) 8)
                 aged (/ (- (primitive/cast i64 (.surv-to-hp ctx)) (primitive/cast i64 (.surv-to ctx))) 8)
                 was-from (.surv-from ctx)]
+            (set! (.gc-remaining ctx) (.gc-interval ctx))
             (set! (.collections ctx) (+ (.collections ctx) 1))
             (set! (.copied-words ctx) (+ (.copied-words ctx) (+ promoted aged)))
             (set! (.minor-since-major ctx) (+ (.minor-since-major ctx) 1))
@@ -673,10 +834,12 @@
             (set! (.surv-to ctx) was-from)
             (set! (.surv-to-hp ctx) was-from)
             (set! (.hp ctx) (.space ctx))
-            (set! (.limit ctx) (index (.space ctx) (.space-words ctx))))))))
+            (set! (.limit ctx) (index (.space ctx) (.space-words ctx)))
+            (observe-collection! ctx 0 0))))))
 
 ;;; Major collection: copy live nursery + old-space into spare old semispace.
 (defn major-collect! [(ctx (ptr Ctx)) (need i64)] (-> void)
+  (observe-collection! ctx 1 1)
   (let [nlo (primitive/cast u64 (.space ctx))
         nhi (primitive/iadd nlo (.nursery-bytes ctx))
         old (.old-space ctx)
@@ -686,7 +849,11 @@
         max-live (+ (+ (/ (- (primitive/cast i64 (.old-hp ctx)) (primitive/cast i64 old)) 8)
                        (/ (- (primitive/cast i64 (.hp ctx)) (primitive/cast i64 (.space ctx))) 8))
                     (/ (- (primitive/cast i64 (.surv-hp ctx)) (primitive/cast i64 (.surv-from ctx))) 8))
-        want (let [a old-words b (+ (+ max-live need) (.space-words ctx))] (if (> a b) a b))
+        ; At most max-live words can move in this pass. Requiring space for
+        ; the next allocation *as well* before tracing would grow the heap
+        ; on every collection of short-lived large objects. Size for need
+        ; and future promotions below, once live is known.
+        want (if (> old-words max-live) old-words max-live)
         size (take-spare! ctx want)
         new (.spare ctx)]
     (set! (.old-hp ctx) new)
@@ -702,7 +869,10 @@
     (forward-major! ctx nlo nhi olo ohi (field ctx scratch))
     (scan-major! ctx nlo nhi olo ohi new)
     (weak-major! ctx nlo nhi olo ohi)
+    (sweep-backing! ctx false nlo (primitive/isub nhi nlo) olo (primitive/isub ohi olo))
+    (set! (.backing-limit ctx) (+ (.backing-words ctx) (max BACKING-STEP (.backing-words ctx))))
     (let [live (/ (- (primitive/cast i64 (.old-hp ctx)) (primitive/cast i64 new)) 8)]
+      (set! (.gc-remaining ctx) (.gc-interval ctx))
       (set! (.collections ctx) (+ (.collections ctx) 1))
       (set! (.copied-words ctx) (+ (.copied-words ctx) live))
       (set! (.minor-since-major ctx) 0)
@@ -729,7 +899,9 @@
             (set! (.old-space ctx) fresh)
             (set! (.old-words ctx) bigger)
             (set! (.old-limit ctx) (index fresh bigger))
-            (copy-again! ctx new size)))))))
+            (copy-again! ctx new size))))))
+  (constrain-old! ctx need)
+  (observe-collection! ctx 1 0))
 
 ;;; ---- weak pairs and ephemerons ----
 ;;;
@@ -947,6 +1119,7 @@
     (forward-to-old! ctx lo hi (field ctx scratch))
     (scan-minor! ctx lo hi new)
     (weak-again! ctx lo hi)
+    (sweep-backing! ctx false lo (primitive/isub hi lo) 0 0)
     (set! (.spare ctx) from)
     (set! (.spare-words ctx) size)))
 
@@ -954,8 +1127,8 @@
 ;;; returns its size.
 (defn take-spare! [(ctx (ptr Ctx)) (want i64)] (-> i64)
   (when (< (.spare-words ctx) want)
-    (free (primitive/cast (ptr i8) (.spare ctx)))
-    (set! (.spare ctx) (words want))
+    (munmap (primitive/cast (ptr u8) (.spare ctx)) (* 8 (.spare-words ctx)))
+    (set! (.spare ctx) (reserve-pages want))
     (set! (.spare-words ctx) want))
   (.spare-words ctx))
 

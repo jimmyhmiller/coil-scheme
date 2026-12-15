@@ -1,0 +1,154 @@
+;;; Typed-array visitors use the same range and representation checks as
+;;; counted loops. Capture the receiver, method and arguments exactly once.
+;;; A replaced method sees the original function object, this and arguments.
+(module js.visits)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "scheme.escape" :as esc)
+(import "js.grammar" :use [Node])
+(import "js.text" :use [kind kid fmt unwrap lit absent? buffer])
+(import "js.intrinsics" :as fast)
+(import "js.ops" :as op)
+(import "js.emit" :use [U GLOBAL h1 h2 h3 h4 h5])
+(import "js.bind" :as b :use [Unit Scope fresh])
+(import "js.functions" :as fn)
+(import "js.infer" :as infer)
+(import "js.numeric" :as q :use [Value require miss])
+(import "js.kernel" :as kernel :use [Plan])
+(import "js.loops" :as loops)
+
+(defn count-loop [(index String) (count String) (body String) (result String)] (-> String)
+  (fmt "(do (({} 0 (%fx-add/u {} 1))) ((not (%fx-lt/u {} {})) {}) {})"
+       index index index count result body))
+
+(defn callback [(p (ptr Plan)) (fn Node) (item Value) (index Value) (acc String)] (-> Value)
+  (let [s (b/scope (.u p) fn) params (fn/params fn) body (b/fun-body fn)
+        reduce (!= acc "") offset (if reduce 1 0)]
+    (require (and (not (.uses-args s)) (not (.uses-target s)) (<= (len params) (+ 2 offset))))
+    (for v (.order s) (set! (.local (kernel/slot p v)) true))
+    (for j (range 0 (len params))
+      (let [param (get params j)]
+        (require (fn/simple? param))
+        (let [formal (kernel/resolve p s (if (= (kind param) "BindName") param (kid param 0)))]
+          (require (not (.redeclared (.v formal))))
+          (set! (.value formal) (cond (< j offset) (q/real acc) (= j offset) item :else index)))))
+    (if (= (kind body) "ExprBody")
+        (loops/expression p s (kid body 0) false)
+        (let [parts (.kids (kid body 0))]
+          (require (and (= (len parts) 1) (= (kind (get parts 0)) "Return")))
+          (loops/expression p s (kid (get parts 0) 0) false)))))
+
+(defn specialize [(u (ptr Unit)) (lane i64) (name String) (fn Node) (source String)
+                  (cb String) (initial String) (ordinary String)] (-> String)
+  (let [p (kernel/new-plan u) count (fresh u "count") idx (fresh u "index")
+        reduce (= name "reduce") map (= name "map") dst (fresh u "result")
+        acc (if reduce (fresh u "acc") "") item (fresh u "item")
+        view (kernel/open-view p source lane)
+        index (q/between idx 0 q/MAX-WORD (fmt "(%fx-sub/u {} 1)" count))
+        load (kernel/load-element p view index)
+        computed (callback p fn (q/use-code load item) index acc)
+        init (if (q/fp? load) (q/checked load) (.code load))
+        (mut fallback) ordinary
+        (mut fast) (cast String "")]
+    (kernel/check p (fmt "(%js-index-in-range? {} 4294967296)" count))
+    (cond
+      reduce
+        (do
+          (kernel/check p (fmt "(or (fixnum? {}) (flonum? {}))" initial initial))
+          (let [step (fmt "(let (({} {})) (set! {} {}))" item init acc (q/checked computed))]
+            (set! fast (fmt "(let (({} (%flonum-check (inexact {})))) {})"
+                            acc initial (count-loop idx count step acc)))) 0)
+      map
+        (let [target (kernel/open-view p dst lane)
+              step (fmt "(let (({} {})) {})" item init (kernel/store-element p target index computed))
+              invoke (h5 op/Call cb initial (h2 op/Get source idx) idx source)]
+          ;; Species creation already happened. It may have detached or
+          ;; modified the source or returned a differently typed view.
+          ;; Continue the specified algorithm without replaying it.
+          (set! fallback (count-loop idx count (h4 op/Put dst idx invoke "#t") dst))
+          (set! fast (count-loop idx count step dst)) 0)
+      :else
+        (let [done (fresh u "found") pred (q/condition computed)
+              check (if (= name "every") (fmt "(not {})" pred) pred)
+              yes (case name "some" "#t" "every" "#f" "find" item "findIndex" idx (miss))
+              no (case name "some" "#f" "every" "#t" "find" U "findIndex" "-1" (miss))
+              step (fmt "(let (({} {})) (if {} ({} {}) js-undefined))" item init check done yes)]
+          (set! fast (fmt "(%block {} {})" done (count-loop idx count step no))) 0))
+    (let [body (kernel/result p fast fallback)
+          bindings (if map (fmt "({} {})" dst (h2 op/TypedSpecies source count)) "")]
+      (fmt "(let* (({} {}){}) {})" count (h1 op/TypedCount source) bindings body))))
+
+(defn eligible? [(u (ptr Unit)) (method String) (args Node)] (-> bool)
+  (let [items (.kids (kid args 0))]
+    (and (.optimizing u) (not (.compact u)) (not (.dynamic u)) (not (.embedded u))
+         (case method "map" true "filter" true "forEach" true "reduce" true "some" true "every" true "find" true "findIndex" true false)
+         (or (= (len items) 2) (and (!= method "reduce") (= (len items) 1)))
+         (or (= (len items) 1) (!= (kind (get items 1)) "Spread"))
+         (let [k (kind (unwrap (get items 0)))] (or (= k "Arrow") (= k "FuncExpr"))))))
+
+(defn method-call [(u (ptr Unit)) (s (ptr Scope)) (name String) (source-node Node)
+                   (base String) (read String) (args Node) (callback String) (second String)] (-> String)
+  (let [fn (unwrap (kid (kid args 0) 0))
+        method (fresh u "method") cb (fresh u "callback")
+        omitted (= second "") arg (if omitted U (fresh u "arg"))
+        ordinary (if omitted (h3 op/Call method base cb) (h4 op/Call method base cb arg))
+        hint (infer/layout u s source-node) lane (infer/lane hint)
+        buf (esc/push!)
+        result (if (= (esc/_setjmp buf) 0)
+                   (let [body (specialize u lane name fn base cb arg ordinary)]
+                     (esc/pop!)
+                     (fmt "(if (and (eq? {} {}) (%js-view-elements {} {})) {} {})"
+                          method (fast/original u "Uint8Array.prototype" name) base lane body ordinary))
+                   (do (esc/pop!) ordinary))]
+    (fmt "(let* (({} {})({} {}){}) {})" method read cb callback
+         (if omitted "" (fmt "({} {})" arg second))
+         (visit-array u name fn base method cb arg result))))
+;; The callback procedure is entered with fresh bindings each iteration.
+;; The accumulator is the first argument of reduce, never its receiver.
+(defn invoke-visitor [(worker String) (cb String) (arity i64) (receiver String) (acc String)
+                      (item String) (idx String) (source String)] (-> String)
+  (let [(mut args) (buffer) reduce (!= acc "")]
+    (for i (range 0 arity)
+      (let [j (if reduce (- i 1) i)]
+        (str/format! (mut args) " {}"
+          (cond (< j 0) acc (= j 0) item (= j 1) idx (= j 2) source :else U))))
+    (fmt "({} {} {}{})" worker cb (if reduce U receiver) (as-str args))))
+
+;; Length is a snapshot but elements are live. VisitGet implements
+;; HasProperty followed by Get, including inherited indices. The find
+;; methods always perform Get, even for holes. No callback sees the
+;; private result of map/filter before it is complete.
+(defn visit-array [(u (ptr Unit)) (name String) (fn Node) (source String)
+                   (method String) (cb String) (arg String) (fallback String)] (-> String)
+  (let [worker (.callback (b/scope u fn))]
+    (if (= worker "") fallback
+      (let [count (fresh u "count") idx (fresh u "index") item (fresh u "item")
+            acc (if (= name "reduce") (fresh u "acc") "") dst (fresh u "result")
+            n (fresh u "written") exit (fresh u "found")
+            output (or (= name "map") (= name "filter"))
+            full (or (= name "find") (= name "findIndex"))
+            check (if output (fmt "(%js-default-species? {} js-array-guard)" source)
+                             (fmt "(%js-array? {})" source))
+            call (invoke-visitor worker cb (len (fn/params fn)) arg acc item idx source)
+            bind (cond output (fmt "({} {})({} 0)" dst (h1 op/Array count) n)
+                       (!= acc "") (fmt "({} {})" acc arg) :else "")
+            step (case name
+                   "map" (h3 op/VisitStore dst idx call)
+                   "filter" (fmt "(if {} (begin {} (set! {} (%fx-add/u {} 1))) js-undefined)"
+                               (h1 op/Truthy call) (h3 op/VisitStore dst n item) n n)
+                   "reduce" (fmt "(set! {} {})" acc call)
+                   "forEach" call
+                   (let [pred (h1 op/Truthy call)
+                         found (case name "some" "#t" "every" "#f" "find" item idx)]
+                     (fmt "(if {} ({} {}) js-undefined)"
+                          (if (= name "every") (fmt "(not {})" pred) pred) exit found)))
+            done (case name
+                   "map" dst "filter" (fmt "(begin {} {})" (h4 op/Put dst "\"length\"" n "#t") dst)
+                   "reduce" acc "some" "#f" "every" "#t" "findIndex" "-1" U)
+            each (fmt "(let (({} {})) {})" item (h2 (if full op/Get op/VisitGet) source idx)
+                    (if full step (fmt "(if (eq? {} js-hole) js-undefined {})" item step)))
+            loop (count-loop idx count each done)
+            body (if (or output (= name "forEach") (!= acc "")) loop (fmt "(%block {} {})" exit loop))]
+        (fmt "(if (and (eq? {} {}) {}) (let* (({} {}){}) {}) {})"
+             method (fast/original u "Array.prototype" name) check count (h1 op/Length source)
+             bind body fallback)))))

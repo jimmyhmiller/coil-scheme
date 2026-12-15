@@ -1,0 +1,83 @@
+;;; A decorator expression is a Reference until its base and value have
+;;; both been saved. Capture those two values alongside computed keys.
+(module js.decorators)
+(import "coil.arraylist" :use [ArrayList])
+(import "js.grammar" :use [Node])
+(import "js.text" :use [kind kid fmt strings lit])
+(import "js.bind" :as b :use [Unit Scope fresh])
+(import "js.emit" :use [U bind1 h1 h2 h3 h4 h5 h6 vector-of])
+(import "js.ops" :as op)
+(import "js.resume" :as res :use [Flow])
+(import "js.data" :as d)
+(import "js.trees" :as t)
+
+(defn enabled? [(n Node)] (-> bool)
+  (block :done
+    (when (> (len (.kids n)) 3) (return-from :done true))
+    (for entry (.kids (kid (kid n 2) 0))
+      (when (= (kind entry) "DecoratedMember") (return-from :done true)))
+    false))
+(defn collect [(u (ptr Unit)) (list Node) (expressions (mut (ArrayList Node)))
+               (ids (mut (ArrayList String)))] (-> String)
+  (let [(mut group) (strings)]
+    (for item (.kids (kid list 0))
+      (let [id (fresh u "decorator")]
+        (push! (mut group) id)
+        (push! (mut ids) id)
+        (push! (mut expressions) item)))
+    (vector-of group)))
+
+(defn evaluate [(u (ptr Unit)) (s (ptr Scope)) (keys (ArrayList Node)) (ids (ArrayList String))
+                (body String) (flow Flow)] (-> String)
+  (let [(mut rest) body (mut i) (len keys)]
+    (while (> i 0)
+      (set! i (- i 1))
+      (let [key (get keys i) sym (get ids i) temp (fresh u "computed")]
+        (set! rest
+          (cond
+            (= (kind key) "Decorator")
+              (let [self (fresh u "base")]
+                (res/callee-code u s (kid key 0) false self temp
+                  (bind1 sym (fmt "(vector {} {})" temp self) rest) flow))
+            (res/suspends? key)
+              (res/value u s (kid key 0) temp (bind1 sym (h1 op/ToPropertyKey temp) rest) flow)
+            :else (bind1 sym (d/prop-key u s key) rest)))))
+    rest))
+
+(defn replacement [(record String)] (-> String) (fmt "(vector-ref {} 0)" record))
+(defn second [(record String)] (-> String) (fmt "(vector-ref {} 1)" record))
+(defn transform [(record String) (self String) (value String)] (-> String)
+  (if (= record "") value (h3 op/RunInitializers record self value)))
+(defn extras [(record String) (self String)] (-> String)
+  (if (= record "") "" (h2 op/RunInitializers record self)))
+
+;;; An auto-accessor's backing store is an independent private element.
+;;; The visible accessor can be replaced without exposing that store.
+(defn backing [(name String) (static bool)] (-> String)
+  (h5 op/PrivateName "(make-vector 1 #f)" "0" (lit "#accessor") (lit name) (if static "#t" "#f")))
+(defn accessor-pair [(token String)] (-> String)
+  (let [info "(vector \"\" js-undefined)"
+        get (h4 op/Function (fmt "(lambda (receiver) {})" (h2 op/Get "receiver" token)) "0" info "8")
+        set (h4 op/Function
+                (fmt "(lambda (receiver value) {} js-undefined)" (h4 op/Put "receiver" token "value" "#t"))
+                "1" info "8")]
+    (fmt "(vector {} {})" get set)))
+
+(defn record [(key String) (kind i64) (static bool) (value String) (list String)
+              (metadata String)] (-> String)
+  (h5 op/Decorate key (fmt "{}" (+ kind (if static 16 0))) value list metadata))
+
+;;; Replacements have already received their names at definition time.
+;;; Merging getter/setter halves here preserves the final descriptor.
+(defn install [(obj String) (key String) (private bool) (k i64) (id String)] (-> String)
+  (let [v (replacement id) other (second id)]
+    (if private
+      (if (= k 5)
+        (fmt "(begin {} {})" (h4 op/PrivateMethod key v "2" "#f") (h4 op/PrivateMethod key other "3" "#f"))
+        (h4 op/PrivateMethod key v (fmt "{}" k) "#f"))
+      (case k
+        1 (h5 op/Property obj key v "2" "js-hole")
+        2 (h6 op/Accessor obj key v U "2" "js-hole")
+        3 (h6 op/Accessor obj key U v "2" "js-hole")
+        5 (h6 op/Accessor obj key v other "2" "js-hole")
+        (panic "invalid decorated element")))))

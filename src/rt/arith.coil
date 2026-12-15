@@ -457,16 +457,13 @@
   (cond
     (exact-integer? v) v
     (o/flonum? v)
-      (let [x (d/flonum-value v)
-            f (floor-f64 x)]
-        (flo ctx (cond (= which 0) f
-                       (= which 1) (if (= f x) x (+ f 1.0))
-                       (= which 3) (if (< x 0.0) (- 0.0 (floor-f64 (- 0.0 x))) f)
-                       :else (let [diff (- x f)]
-                               (cond (< diff 0.5) f (> diff 0.5) (+ f 1.0)
-                                     ; A tie: to the even neighbour.
-                                     (= (- f (* 2.0 (floor-f64 (/ f 2.0)))) 0.0) f
-                                     :else (+ f 1.0))))))
+      ;; Integer casts and adding one to floor lose the sign of
+      ;; negative zero. These have the same semantics as CIR FRINT.
+      (let [x (d/flonum-value v)]
+        (flo ctx (cond (= which 0) (math/floor x)
+                       (= which 1) (math/ceil x)
+                       (= which 3) (math/trunc x)
+                       :else (math/round-even x))))
     :else
       (let [n (to-big (o/ratnum-numerator v))
             dd (to-big (o/ratnum-denominator v))

@@ -117,6 +117,15 @@
 
 ;;; The symbol whose name is `text`: the same one every time.
 (defn intern! [(ctx (ptr h/Ctx)) (text (slice u8))] (-> u64)
+  ; Most linked programs never need the dynamic symbol table. Populate
+  ; it once, before the reader or string->symbol can create a duplicate.
+  (when (!= (primitive/cast u64 (.image-symbols ctx)) 0)
+    (let [p (.image-symbols ctx) (mut i) 0]
+      (while (!= (load (index p i)) 0)
+        (let [sym (load (index p i))]
+          (set! (mut (.symbols ctx)) (symbol-text sym) sym))
+        (set! i (+ i 1)))
+      (set! (.image-symbols ctx) (primitive/cast (ptr u64) 0))))
   (match (get (.symbols ctx) text)
     (Some [sym] sym)
     (None []

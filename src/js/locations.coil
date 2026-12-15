@@ -1,0 +1,124 @@
+;;; The lexer indexes UTF-8 bytes. Stack frames use 1-based lines and
+;;; UTF-16 columns. ASCII spans need only their first coordinate, allowing
+;;; random access even when inlining or emitting declarations out of order.
+(module js.locations)
+(import "coil.string" :as str)
+(import "js.bind" :as b :use [Unit Scope])
+(import "js.origins" :as orig)
+(import "js.grammar" :use [Node])
+(import "js.text" :use [byte fmt lit kind kid buffer])
+
+(defstruct Point [(offset i64) (line i64) (column i64)])
+(defn index! [(u (ptr Unit))] (-> void)
+  (let [source (.source u) end (len source) (mut i) 0 (mut line) 1 (mut column) 1]
+    (push! (mut (.points u)) (Point :offset 0 :line 1 :column 1))
+    (while (< i end)
+      (let [c (byte source i)]
+        (cond
+          (or (= c 10) (= c 13)
+              (and (= c 226) (< (+ i 2) end) (= (byte source (+ i 1)) 128)
+                   (= (& (byte source (+ i 2)) 254) 168)))
+            (do (set! i (+ i (cond (= c 226) 3
+                                   (and (= c 13) (< (+ i 1) end) (= (byte source (+ i 1)) 10)) 2
+                                   :else 1)))
+                (set! line (+ line 1)) (set! column 1))
+          (>= c 128)
+            (do (set! column (+ column (if (>= c 240) 2 1)))
+                (set! i (+ i (cond (>= c 240) 4 (>= c 224) 3 :else 2))))
+          :else (do (set! i (+ i 1)) (set! column (+ column 1))))
+        (when (or (= c 10) (= c 13) (>= c 128))
+          (push! (mut (.points u)) (Point :offset i :line line :column column)))))) 0)
+(defn coordinate [(u (ptr Unit)) (at i64)] (-> Point)
+  (when (= (len (.points u)) 0) (index! u))
+  (let [(mut start) 0 (mut end) (len (.points u))]
+    (while (< (+ start 1) end)
+      (let [mid (>> (+ start end) 1)]
+        (if (<= (.offset (get (.points u) mid)) at) (set! start mid) (set! end mid))))
+    (let [p (get (.points u) start)]
+      (Point :offset at :line (.line p) :column (+ (.column p) (- at (.offset p)))))))
+
+(defn position [(u (ptr Unit)) (offset i64)] (-> orig/Position)
+  (let [p (coordinate u offset)]
+    (orig/lookup (.origins u) (.file u) (.line p) (.column p))))
+
+;;; A standalone expression can bind a single dictionary around all its
+;;; location vectors. Graph linking interleaves forms from different units,
+;;; which keep self-contained attributes.
+(defn debug-name [(u (ptr Unit)) (name String)] (-> String)
+  (if (not (.indexed-names u)) (lit name)
+      (match (get (.debug-names u) name)
+        (Some [i] (fmt "{}" i))
+        (None []
+          (let [i (len (.debug-names u))]
+            (set! (mut (.debug-names u)) name i)
+            (str/format! (mut (.debug-list u)) " {}" (lit name))
+            (fmt "{}" i))))))
+(defn mapped [(u (ptr Unit)) (body String)] (-> String)
+  (let [names (as-str (.debug-list u)) frames (as-str (.frame-list u)) mapped (> (len names) 0)
+        parts (.fragments u) (mut out) (buffer)
+        (mut size) (+ (+ (len names) (len body)) (+ (len frames) 64))]
+    (for item parts (set! size (+ (+ size 1) (len item))))
+    (reserve! (mut out) size)
+    (when mapped (str/format! (mut out) "(%source-map #({}) " names))
+    (when (> (len frames) 0) (str/format! (mut out) "#({}) " frames))
+    (when (> (len parts) 0)
+      (push-str! (mut out) "(%fragments #(\n")
+      (for item parts (push-str! (mut out) item) (push-str! (mut out) "\n"))
+      (push-str! (mut out) ") "))
+    (push-str! (mut out) body)
+    (when (> (len parts) 0) (push-str! (mut out) ")"))
+    (when mapped (push-str! (mut out) ")"))
+    (finish! (mut out))))
+
+;;; A Scheme source attribute stays on the expression when the backend
+;;; inlines it. The image contains a PC interval table, with no executable
+;;; bookkeeping on normal calls. Dynamic eval uses a separate code arena.
+(defn debug-frame! [(u (ptr Unit)) (frame (ptr Scope)) (file String)] (-> i64)
+  (when (or (= (.debug-slot frame) 0) (!= file (.debug-file frame)))
+    (let [scope (position u (.function-start frame))
+          local (and (= file (.file scope)) (> (.line scope) 0))
+          path (debug-name u file) name (debug-name u (.function-name frame))]
+      (str/format! (mut (.frame-list u)) " {} {} {} {}" path name
+                   (if local (.line scope) 0) (if local (.column scope) 0))
+      (set! (.frame-count u) (+ (.frame-count u) 1))
+      (set! (.debug-slot frame) (.frame-count u))
+      (set! (.debug-file frame) file)))
+  (- (.debug-slot frame) 1))
+
+;;; The call position names the invoked method, which can be on a
+;;; different line from its receiver. Other indirect calls use their
+;;; argument delimiter. Args spans the parentheses, while OptCall stores
+;;; just their interior list, including its leading trivia.
+(defn site-offset [(n Node)] (-> i64)
+  (let [k (kind n)]
+    (cond
+      (= k "CallExpr")
+        (let [callee (kid n 0) form (kind callee)]
+          (cond
+            (or (= form "Member") (= form "OptMember")) (.lo (kid callee 1))
+            (or (= form "Ident") (= form "Super")) (.lo callee)
+            :else (.lo (kid n 1))))
+      (= k "OptCall") (max (.lo n) (- (.lo (kid n 1)) 1))
+      (= k "Tagged") (.lo (kid n 1))
+      :else (.lo n))))
+
+(defn at [(u (ptr Unit)) (s (ptr Scope)) (n Node) (body String)] (-> String)
+  (if (or (and (.embedded u) (not (.indexed-names u))) (< (.lo n) 0)) body
+    (let [p (position u (site-offset n)) frame (b/frame s) line (.line p) col (.column p)]
+      ; The Scheme expander unpacks three 20-bit fields into exactly the
+      ; same six-field location. Keep wide and unmapped positions lossless.
+      (if (and (.indexed-names u) (< (.frame-count u) 1048576)
+               (>= line 0) (< line 1048576) (>= col 0) (< col 1048576))
+          (let [idx (debug-frame! u frame (.file p))
+                bits (+ (<< idx 40) (+ (<< line 20) col))]
+            (fmt "(%source-at {} {})" bits body))
+          (let [name (.function-name frame) scope (position u (.function-start frame))
+                local (and (= (.file p) (.file scope)) (> (.line scope) 0))]
+            (fmt "(%source-at #({} {} {} {} {} {}) {})" (debug-name u (.file p)) line col
+                 (debug-name u name) (if local (.line scope) 0) (if local (.column scope) 0) body))))))
+
+(defn expression [(u (ptr Unit)) (s (ptr Scope)) (n Node) (body String)] (-> String)
+  (if (case (kind n)
+        "CallExpr" true "NewExpr" true "NewNoArgs" true "OptCall" true "Tagged" true
+        "Member" true "Index" true "OptMember" true "OptIndex" true "ImportCall" true false)
+      (at u s n body) body))

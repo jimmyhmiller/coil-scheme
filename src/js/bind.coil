@@ -1,0 +1,1092 @@
+;;; Scope construction and use analysis. A binding survives all later
+;;; passes. Spelling alone never identifies a variable in generated code.
+(module js.bind)
+(import "coil.alloc" :use [box!])
+(import "hl.rt" :use [value-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.string" :as str :use [StringBuilder])
+(import "js.fields" :as fields)
+(import "js.matches" :as captures)
+(import "js.enumeration" :as enum)
+(import "js.ops" :as op)
+(import "js.pool" :as pool)
+(import "js.archive" :as archive)
+(import "js.cache-table" :as table)
+(import "js.emit" :as e)
+(import "js.dependencies" :as deps)
+(import "js.grammar" :use [Node])
+(import "js.locations" :use [Point])
+(import "js.origins" :as orig :use [Origin Change])
+(import "js.getters" :as getters)
+(import "js.infer" :as infer)
+(import "js.liveness" :as live)
+(import "js.early" :as early)
+(import "js.text" :use [kind kid fail unwrap absent? fmt buffer lit utf8-literal str-token decode])
+
+(defstruct Reference [(value (ptr Binding)) (next (ptr Reference))])
+(defstruct Binding
+  [(entry (ptr Entry)) (sequence (ptr Entries)) (guard (ptr live/Constant)) (demand live/Demand)
+   (key String) (id String) (storage String) (at i64) (level i64)
+   (global bool) (static bool) (captured bool) (written bool) (assigned bool) (reads i64) (calls i64) (length-reads i64) (count-argument bool)
+   (decl Node) (init Node) (formal bool) (ready bool) (type i64)
+   (alias (ptr Binding)) (copy (ptr Binding)) (temporal bool) (reference String)
+   (setter String) (backing String) (external bool) (worker String) (worker-code String)
+   (private-worker bool) (worker-object String)
+   (redeclared bool) (candidate i64) (private-slot i64)
+   (access (ptr fields/Access)) (loop-keys String) (loop-index String) (key-uses i64) (key-source i64) (unit-reads bool) (projections i64) (needed i64) (mask i64) (strings bool)])
+(defstruct Label [(name String) (looping bool)])
+(defstruct Scope
+  [(parent (ptr Scope)) (level i64) (strict bool) (top bool) (ordered bool)
+   (vars (HashMap String (ptr Binding))) (order (ArrayList (ptr Binding)))
+   (created (ptr fields/Layout)) (function bool) (function-name String) (function-start i64) (debug-slot i64) (debug-file String) (callback String) (arrow bool) (name-await bool) (name-yield bool)
+   (parameters bool) (unique bool) (catch-param bool) (catch-scope bool) (uses-args bool) (uses-this bool) (body (ptr Scope))
+   (tail-calls bool) (tail-thunks bool) (handlers i64)
+   (uses-target bool) (open-iterators i64) (dynamic-exit bool) (returns bool) (home String) (resources String)
+   (class-source Node) (class-env (ptr Scope)) (activation String) (completion String) (initializer bool) (extension String) (object String)
+   (eval-frame bool) (has-target bool) (workers String) (return-type i64) (labels (ArrayList Label))
+   (loops i64) (switches i64) (method bool) (constructor-at i64)
+   (this String) (ret String) (target String) (label String) (class-id String) (derived bool) (fields String)])
+(defstruct Flow [(site Node) (scope (ptr Scope))])
+(defstruct SourceEntry [(name String) (lo i64) (hi i64) (legacy bool) (range i64) (restored String)])
+(defstruct OwnProbe [(args i64) (end i64) (lo i64) (hi i64) (id String)])
+(defstruct Unit
+  [(local-refs (HashMap i64 (ptr Binding)))
+   (candidates (HashMap i64 (ptr live/Demand))) (projections (ptr live/Projection)) (needs deps/Needs) (inactive bool) (owner (ptr live/Demand)) (marking (ptr live/Demand)) (own-probe OwnProbe)
+   (source String) (file String) (module bool) (script bool) (isolated bool) (closed bool) (visible bool) (dynamic bool) (check-exposure bool)
+   (next i64) (root (ptr Scope)) (scopes (HashMap i64 (ptr Scope)))
+   (literals (ptr pool/Pool)) (source-table (ArrayList SourceEntry))
+   (source-literals (ArrayList SourceEntry)) (spans archive/Index)
+   (fragments (ArrayList String))
+   (indexed-names bool) (debug-names (HashMap String i64)) (debug-list StringBuilder)
+   (frame-list StringBuilder) (frame-count i64)
+   (eager-sites (ptr table/Table)) (sites (ptr table/Table))
+   (points (ArrayList Point)) (origins (ArrayList Origin)) (changes (ArrayList Change)) (constants StringBuilder) (getters (HashMap String Node)) (methods (ArrayList Node)) (names (HashMap String String))
+   (control (ArrayList Control)) (optimizing bool) (compact bool) (preserve-frames bool) (suspends bool) (generators bool)
+   (prefix String) (module-id i64) (referrer String) (meta String) (uses-meta bool) (embedded bool)
+   (layouts (HashMap String (ptr fields/Candidates))) (layout-count i64) (flows (ArrayList Flow)) (factories (HashMap String bool))])
+(defstruct Control
+  [(label String) (exit String) (next String) (level i64)
+   (depth i64) (iterator bool) (dynamic bool) (plain bool) (breaks bool) (continues bool)])
+
+(defn new-unit [(src String) (path String) (esm bool)] (-> (ptr Unit))
+  (let [a (value-allocator) u (box! a Unit (zeroed Unit))]
+    (set! (.source u) src) (set! (.file u) path) (set! (.module u) esm) (set! (.script u) (not esm))
+    (set! (.scopes u) (HashMap::new [i64 (ptr Scope)] a))
+    (set! (.candidates u) (HashMap::new [i64 (ptr live/Demand)] a))
+    (set! (.local-refs u) (HashMap::new [i64 (ptr Binding)] a))
+    (set! (.methods u) (ArrayList::new [Node] a))
+    (set! (.getters u) (HashMap::new [String Node] a))
+    (set! (.names u) (HashMap::new [String String] a))
+    (set! (.factories u) (HashMap::new [String bool] a))
+    (set! (.constants u) (buffer))
+    (set! (.source-table u) (ArrayList::new [SourceEntry] a))
+    (set! (.source-literals u) (ArrayList::new [SourceEntry] a))
+    (set! (.spans u) (archive/new))
+    (set! (.debug-names u) (HashMap::new [String i64] a))
+    (set! (.fragments u) (ArrayList::new [String] a))
+    (set! (.debug-list u) (buffer))
+    (set! (.frame-list u) (buffer))
+    (set! (.eager-sites u) (table/create ""))
+    (set! (.sites u) (.eager-sites u))
+    (set! (.origins u) (ArrayList::new [Origin] a))
+    (set! (.changes u) (ArrayList::new [Change] a))
+    (set! (.points u) (ArrayList::new [Point] a))
+    (set! (.control u) (ArrayList::new [Control] a))
+    (set! (.layouts u) (HashMap::new [String (ptr fields/Candidates)] a))
+    (set! (.flows u) (ArrayList::new [Flow] a))
+    (set! (.optimizing u) true)
+    u))
+(defn error-at [(u (ptr Unit)) (n Node) (msg String)] (-> never)
+  (fail (.file u) (.source u) (.lo n) (fmt "SyntaxError: {}" msg)))
+(defn unsupported [(u (ptr Unit)) (n Node)] (-> never)
+  (fail (.file u) (.source u) (.lo n) (fmt "unsupported JavaScript syntax: {}" (kind n))))
+(defn fresh [(u (ptr Unit)) (prefix String)] (-> String)
+  (set! (.next u) (+ (.next u) 1)) (fmt "{}{}{}" (.prefix u) prefix (.next u)))
+(defn constant [(u (ptr Unit)) (v String)] (-> String)
+  (let [id (fresh u "k")]
+    (str/format! (mut (.constants u)) "(define {} {})\n" id v)
+    id))
+;;; Constants and shared global-name lookups can be used from several
+;;; functions before any particular function has been called.
+(defn eager-site [(u (ptr Unit)) (key String)] (-> String)
+  (let [sites (.eager-sites u)]
+    (when (= (.name sites) "") (set! (.name sites) (fmt "{}js-sites" (.prefix u))))
+    (table/site! sites key)))
+(defn property-site [(u (ptr Unit)) (key String)] (-> String)
+  (if (= (.sites u) (.eager-sites u)) (eager-site u key)
+      (table/site! (.sites u) key)))
+(defn member-cache [(u (ptr Unit))] (-> String)
+  (property-site u "#f"))
+;;; Shapes are canonical for an ordered set of keys. Keep a single
+;;; initializer in the unit table even for uses from different closures.
+(defn literal-shape [(u (ptr Unit)) (names String)] (-> String)
+  (let [label (fmt "shape:{}" names)]
+    (match (get (.names u) label)
+      (Some [id] id)
+      (None []
+        (let [id (eager-site u (fmt "#({})" names))]
+          (set! (mut (.names u)) label id) id)))))
+(defn initialize-sites [(sites (ptr table/Table))] (-> String)
+  (e/h2 op/PropertySites (fmt "#({})" (as-str (.names sites))) (table/packed sites)))
+
+;;; Large outer functions often publish whole libraries of closures.
+;;; Allocate the caches for such a body only once the function runs.
+;;; Initializing at the outermost entry dominates parameter defaults,
+;;; nested closures and resumptions, without a branch at each access.
+;;; Small bodies use the shared unit table to amortize setup.
+(defn defer-sites! [(u (ptr Unit)) (outer (ptr Scope)) (body Node)] (-> bool)
+  (let [delay (and (.optimizing u) (.indexed-names u) (not (.embedded u))
+                   (= (.sites u) (.eager-sites u)) (.top (frame outer))
+                   (>= (- (.hi body) (.lo body)) 4096))]
+    (when delay (set! (.sites u) (table/create (fresh u "sites"))))
+    delay))
+(defn finish-sites! [(u (ptr Unit)) (delayed bool) (body String)] (-> String)
+  (if (not delayed) body
+      (let [sites (.sites u) id (.name sites)]
+        (set! (.sites u) (.eager-sites u))
+        (if (= (len (.indices sites)) 0) body
+            (do (str/format! (mut (.constants u)) "(define {} #f)\n" id)
+                (fmt "(begin (if {} #f (set! {} {})) {})" id id (initialize-sites sites) body))))))
+
+;;; Keep completed subexpressions out of enclosing format buffers. Each
+;;; fragment is emitted once in dependency order. Its lexical context is
+;;; supplied by the Scheme expander at each use, never by the table.
+(defn fragment [(u (ptr Unit)) (expr String)] (-> String)
+  (if (or (not (.indexed-names u)) (< (len expr) 4096)) expr
+      (let [at (len (.fragments u))]
+        (push! (mut (.fragments u)) expr)
+        (fmt "(%fragment {})" at))))
+
+(defn source-entry [(u (ptr Unit)) (i i64)] (-> String)
+  (fmt "(%vector-ref/u {}js-sources {})" (.prefix u) i))
+
+;;; Reserve a stable slot now, then assign byte offsets once we have
+;;; every live range. Remapped function text already owns its source.
+(defn function-info [(u (ptr Unit)) (n Node) (name String) (legacy bool)] (-> String)
+  (let [lo (.lo n) hi (.hi n)
+        original (orig/restored (.changes u) (.source u) lo hi)
+        id (if (= original "") (archive/add! (mut (.spans u)) lo hi) -1)]
+    (push! (mut (.source-table u))
+      (SourceEntry :name name :lo lo :hi hi :legacy legacy :range id :restored original))
+    (source-entry u (len (.source-table u)))))
+
+(defn long-literal [(u (ptr Unit)) (lo i64) (hi i64)] (-> String)
+  (let [key (fresh u "k") id (archive/add! (mut (.spans u)) lo hi)]
+    (push! (mut (.source-literals u))
+      (SourceEntry :name key :lo lo :hi hi :legacy false :range id :restored ""))
+    key))
+
+;;; JS strings contain UTF-16 code units. The Scheme UTF-8 decoder produces
+;;; scalar values, so only use it for BMP literals. Preserve isolated
+;;; surrogates, astral characters and strict-mode errors via str-token.
+(defn datum [(u (ptr Unit)) (data String)] (-> String)
+  (pool/datum (.literals u) data))
+
+(defn string-value [(u (ptr Unit)) (n Node) (strict bool)] (-> String)
+  (block :done
+    (when (pool/active? (.literals u))
+      (return-from :done (datum u (str-token n strict))))
+    (let [t (.text n)]
+      (when (> (len t) 1024)
+        (let [(mut escaped) false]
+          (for c (cast (slice u8) t)
+            (when (= c 92) (set! escaped true))
+            (when (>= c 240) (return-from :done (str-token n strict))))
+          (when (and (not escaped) (>= (.lo n) 0) (<= (.hi n) (len (.source u)))
+                     (= (len t) (- (.hi n) (.lo n))) (= (sub (.source u) (.lo n) (.hi n)) t))
+            (return-from :done (long-literal u (+ (.lo n) 1) (- (.hi n) 1))))
+          (match (decode (sub t 1 (- (len t) 1)) true strict false false)
+            (Some [s]
+              (for c (cast (slice u8) s)
+                (when (>= c 240) (return-from :done (str-token n strict))))
+              (return-from :done (constant u (fmt "(%utf8->string {} 0 {})" (utf8-literal s) (len s)))))
+            (None [] (do)))))
+      (str-token n strict))))
+
+(defn definitions [(u (ptr Unit))] (-> String)
+  (let [body (site-definitions u)]
+    (if (and (= (len (.source-literals u)) 0) (= (len (.source-table u)) 0)) body
+        (let [data (archive/compact! (mut (.spans u)) (.source u))
+              offsets (.offsets (.spans u)) (mut out) (buffer) (mut strings) (buffer)]
+          (str/format! (mut out) "#(#0={}" data)
+          (for f (.source-table u)
+            (let [span (if (>= (.range f) 0)
+                           (let [delta (get offsets (.range f))]
+                             (fmt "#(#0# {} {})" (+ (.lo f) delta) (+ (.hi f) delta)))
+                           (fmt "#({} 0 {})" (archive/literal (.restored f)) (len (.restored f))))]
+              (str/format! (mut out) " #({} {})" (lit (.name f)) (if (.legacy f) (fmt "#({})" span) span))))
+          (push! (mut out) #\))
+          (for text (.source-literals u)
+            (let [delta (get offsets (.range text))]
+              (str/format! (mut strings) "(define {} {})\n" (.name text)
+                (e/h3 op/SourceSubstring (source-entry u 0)
+                  (fmt "{}" (+ (.lo text) delta)) (fmt "{}" (+ (.hi text) delta))))))
+          (fmt "({} {}js-sources {})\n{}{}"
+               (if (.embedded u) "define" "%define-constant")
+               (.prefix u) (datum u (finish! (mut out))) (as-str strings) body)))))
+(defn site-definitions [(u (ptr Unit))] (-> String)
+  (let [sites (.eager-sites u)]
+    (if (= (len (.indices sites)) 0) (as-str (.constants u))
+        (fmt "(define {} {})\n{}" (.name sites) (initialize-sites sites) (as-str (.constants u))))))
+(defn no-binding [] (-> (ptr Binding)) (p/cast (ptr Binding) 0))
+(defn found? [(v (ptr Binding))] (-> bool) (!= (p/cast i64 v) 0))
+(defn no-scope [] (-> (ptr Scope)) (p/cast (ptr Scope) 0))
+(defn valid? [(s (ptr Scope))] (-> bool) (!= (p/cast i64 s) 0))
+(defn scope [(u (ptr Unit)) (n Node)] (-> (ptr Scope))
+  (match (get (.scopes u) (.lo n))
+    (Some [s] s)
+    (None [] (panic "missing scope for {} at {}" (kind n) (.lo n)))))
+(defn new-scope [(u (ptr Unit)) (outer (ptr Scope)) (n Node) (fn bool)] (-> (ptr Scope))
+  (let [a (value-allocator) s (box! a Scope (zeroed Scope))]
+    (set! (.parent s) outer) (set! (.function s) fn)
+    (set! (.order s) (ArrayList::new [(ptr Binding)] a))
+    (set! (.labels s) (ArrayList::new [Label] a))
+    (set! (.vars s) (HashMap::new [String (ptr Binding)] a))
+    (if (valid? outer)
+      (do
+        (set! (.level s) (+ (.level outer) (if fn 1 0)))
+        (set! (.strict s) (.strict outer))
+        (set! (mut (.scopes u)) (.lo n) s) 0)
+      (do (set! (.root u) s) (set! (.top s) true)
+          (set! (.strict s) (.module u)) 0))
+    s))
+(defn own [(s (ptr Scope)) (key String)] (-> (ptr Binding))
+  (match (get (.vars s) key) (Some [v] v) (None [] (no-binding))))
+(defn lookup [(s (ptr Scope)) (key String)] (-> (ptr Binding))
+  (block :done
+  (let [(mut t) s]
+    (while (valid? t)
+      (let [v (own t key)]
+        (when (found? v) (return-from :done v)))
+      (set! t (.parent t)))
+    (no-binding))))
+(defn frame [(s (ptr Scope))] (-> (ptr Scope))
+  (if (.function s) s (frame (.parent s))))
+(defn variable-scope [(s (ptr Scope))] (-> (ptr Scope))
+  (let [f (frame s)]
+    (if (and (valid? (.body f)) (not (.parameters f))) (.body f) f)))
+(defn receiver-scope [(s (ptr Scope))] (-> (ptr Scope))
+  (if (and (.function s) (not (.arrow s))) s (receiver-scope (.parent s))))
+(defn declared? [(name String)] (-> bool)
+  (case name "FuncDecl" true "AsyncFuncDecl" true "GenDecl" true "AsyncGenDecl" true false))
+(defn method? [(name String)] (-> bool)
+  (case name "Method" true "GenMethod" true "AsyncMethod" true "AsyncGenMethod" true
+             "Getter" true "Setter" true false))
+(defn arrow? [(name String)] (-> bool) (or (= name "Arrow") (= name "AsyncArrow")))
+(defn function? [(name String)] (-> bool)
+  (or (declared? name) (method? name) (arrow? name)
+      (case name "FuncExpr" true "GenExpr" true "AsyncFuncExpr" true "AsyncGenExpr" true false)))
+(defn param-list [(n Node)] (-> Node) (kid n (if (arrow? (kind n)) 0 1)))
+(defn fun-body [(n Node)] (-> Node) (kid n (if (arrow? (kind n)) 1 2)))
+(defn lexical? [(storage String)] (-> bool)
+  (case storage "const" true "let" true "class" true "import" true "catch" true false))
+(defn strict? [(list Node)] (-> bool)
+  (block :done
+  (for stmt (.kids list)
+    (unless (and (= (kind stmt) "ExprStmt") (= (kind (kid stmt 0)) "Str"))
+      (return-from :done false))
+    (let [token (.text (kid stmt 0))]
+      (when (or (= token "\"use strict\"") (= token "'use strict'"))
+        (return-from :done true))))
+  false))
+(defn strict-reserved? [(key String)] (-> bool)
+  (case key "implements" true "interface" true "let" true "package" true
+            "private" true "protected" true "public" true "static" true "yield" true false))
+(defn validate-name [(u (ptr Unit)) (s (ptr Scope)) (name Node)] (-> void)
+  (let [key (.text name)]
+    (when (or (and (= key "await") (or (.module u) (.name-await (frame s))))
+              (and (= key "yield") (.name-yield (frame s)))
+              (and (.strict s) (strict-reserved? key)))
+      (error-at u name (fmt "reserved identifier '{}'" key)))) 0)
+(defn add-binding [(u (ptr Unit)) (s (ptr Scope)) (name Node) (storage String)] (-> (ptr Binding))
+  (validate-name u s name)
+  (declare-binding u s name storage))
+(defn declare-binding [(u (ptr Unit)) (s (ptr Scope)) (name Node) (storage String)] (-> (ptr Binding))
+  (block :done
+  (let [key (.text name) old (own s key)]
+    (when (and (= key "let") (or (= storage "let") (= storage "const")))
+      (error-at u name "invalid lexical binding 'let'"))
+    (when (and (!= storage "arguments") (.strict s) (or (= key "arguments") (= key "eval")))
+      (error-at u name "invalid strict binding"))
+    (when (and (valid? (.parent s)) (or (lexical? storage) (= storage "function")))
+      (let [parent (.parent s) outer (own parent key)]
+        (when (and (found? outer)
+                   (or (.catch-scope parent)
+                       (and (= s (.body parent)) (= (.storage outer) "param") (lexical? storage))))
+          (error-at u name (fmt "duplicate declaration of '{}'" key)))))
+    (when (found? old)
+      (set! (.redeclared old) true)
+      (when (or (and (lexical? storage) (!= (.storage old) "arguments"))
+                (lexical? (.storage old))
+                (and (= storage "param") (or (.strict s) (.unique s)))
+                (and (= storage "function") (.top s) (.module u)))
+        (error-at u name (fmt "duplicate declaration of '{}'" key)))
+      (when (or (= storage "function") (lexical? storage))
+        (set! (.storage old) storage)
+        (set! (.ready old) (not (lexical? storage))))
+      (return-from :done old))
+    (let [v (box! (value-allocator) Binding (zeroed Binding))]
+      (set! (.key v) key) (set! (.id v) (fresh u "v")) (set! (.storage v) storage)
+      ;; Redeclaring a simple parameter as a hoisted function changes
+      ;; its initial value. The mapped arguments object still aliases
+      ;; the very same parameter cell.
+      (set! (.formal v) (= storage "param"))
+      (set! (.at v) (.lo name)) (set! (.level v) (.level s))
+      ;; A Script cannot introduce a function over a permanent, read-only
+      ;; global. Writes to such a var binding still use ordinary [[Set]].
+      (set! (.global v) (and (.top s) (.script u) (or (= storage "var") (= storage "function"))
+                             (or (.visible u) (case key "undefined" true "Infinity" true "NaN" true false))))
+      (set! (.ready v) (not (lexical? storage)))
+      (set! (mut (.vars s)) key v) (push! (mut (.order s)) v)
+      v)))
+)
+;;; VarDeclaredNames cannot intersect a LexicallyDeclaredNames set on
+;;; the way to the variable environment. The single-name catch parameter
+;;; is the Annex B exception. Destructured catch bindings are lexical.
+(defn check-var [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> void)
+  (let [f (frame s) (mut t) s]
+    (while (and (!= t f) (!= t (.body f)))
+      (let [v (own t (.text n))]
+        (when (and (found? v) (not (.catch-param t)))
+          (error-at u n (fmt "var conflicts with lexical declaration of '{}'" (.text n)))))
+      (set! t (.parent t)))) 0)
+
+(defn bind-target [(u (ptr Unit)) (s (ptr Scope)) (n Node) (storage String)] (-> void)
+  (let [k (kind n)]
+    (cond (and (= k "BindName") (= storage "check-var")) (check-var u s n)
+          (= k "BindName") (do (add-binding u s n storage) 0)
+          (or (= k "ArrayPattern") (= k "ObjectPattern") (= k "Params"))
+            (do (for item (.kids (kid n 0)) (bind-target u s item storage)) 0)
+          (= k "PatProp") (bind-target u s (kid n 1) storage)
+          (and (= k "PatPropRest") (!= (kind (kid n 0)) "BindName"))
+            (error-at u n "object binding rest requires an identifier")
+          (or (= k "PatHole") (= k "None")) 0
+          (case k "BindElement" true "PatItem" true "PatLast" true "PatRest" true
+                  "PatPropRest" true "PatShort" true "Param" true "RestParam" true "CatchHead" true false)
+            (bind-target u s (kid n 0) storage)
+          :else (unsupported u n))) 0)
+
+(defn declarations [(u (ptr Unit)) (s (ptr Scope)) (n Node) (storage String)] (-> void)
+  (for d (.kids (kid n 0))
+    (let [target (kid d 0) init (kid d 1)]
+      (when (and (absent? init) (or (= storage "const") (!= (kind target) "BindName")))
+        (error-at u d "missing initializer"))
+      (when (and (or (starts-with? (kind n) "Using") (starts-with? (kind n) "AwaitUsing"))
+                 (!= (kind target) "BindName"))
+        (error-at u n "using requires an identifier"))
+      (bind-target u s target storage)
+      (when (= (kind target) "BindName")
+        (let [v (own s (.text target))]
+          (when (and (not (absent? init)) (or (= storage "var") (= storage "let") (= storage "const")))
+            (set! (.init v) init))))))
+  0)
+
+;;; Var declarations hoist through blocks, but never through another function.
+(defn vars [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> void)
+  (let [k (kind n)]
+    (cond (or (= k "VarDecl") (= k "VarInit") (= k "ExportVar")) (declarations u s n "var")
+          (or (= k "VarLeft") (= k "VarLeftInit")) (bind-target u s (kid n 0) "var")
+          (or (function? k) (= k "ClassDecl") (= k "ClassExpr") (= k "StaticBlock")) 0
+          :else (do (for child (.kids n) (vars u s child)) 0))) 0)
+(defn predeclare [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> void)
+  (let [k (kind n)]
+    (when (and (or (starts-with? k "Using") (starts-with? k "AwaitUsing")) (= (.resources s) ""))
+      (set! (.resources s) (fresh u "resources"))
+      (set! (.dynamic-exit (frame s)) true))
+    (cond
+      (and (= k "Labeled") (or (declared? (kind (kid n 1))) (= (kind (kid n 1)) "Labeled")))
+        (do (when (and (declared? (kind (kid n 1)))
+                       (or (.strict s) (!= (kind (kid n 1)) "FuncDecl")))
+              (error-at u n "invalid labelled function"))
+            (predeclare u s (kid n 1)))
+      (and (.top s) (not (.module u)) (or (= k "UsingDecl") (= k "AwaitUsingDecl")))
+        (error-at u n "top-level using requires a module")
+      (declared? k)
+        (let [name (kid n 0) v (add-binding u s name "function")]
+          (when (and (.redeclared v) (not (.function s)) (!= s (.body (frame s)))
+                     (or (.strict s) (!= k "FuncDecl") (!= (kind (.decl v)) "FuncDecl")))
+            (error-at u n "duplicate block function"))
+          (set! (.decl v) n)
+          ;; Annex B.3.2 makes a second, var-scoped binding in sloppy
+          ;; code. Its value changes only on reaching the declaration.
+          (unless (or (!= k "FuncDecl") (.strict s) (.function s) (= s (.body (frame s))))
+            (let [f (frame s) target (if (valid? (.body f)) (.body f) f)
+                  (mut t) (.parent s) (mut blocked) false]
+              (while (and (!= t target) (valid? t))
+                (let [near (own t (.key v))]
+                  (when (and (found? near) (!= (.storage near) "catch")) (set! blocked true)))
+                (set! t (.parent t)))
+              (let [old (own target (.key v)) param (own f (.key v))]
+                (unless (or blocked (and (found? old) (lexical? (.storage old)))
+                            (and (found? param) (or (= (.storage param) "param") (= (.storage param) "arguments"))))
+                  (let [dest (add-binding u target name "var")]
+                    (set! (.alias v) dest) (set! (.written dest) true))))))
+          0)
+      (= k "ClassDecl")
+        (let [v (add-binding u s (kid n 0) "class")] (set! (.decl v) n) 0)
+      (or (= k "LetDecl") (= k "LetInit")) (declarations u s n "let")
+      (or (= k "ConstDecl") (= k "ConstInit") (= k "UsingDecl") (= k "AwaitUsingDecl")
+          (= k "UsingInit") (= k "AwaitUsingInit")) (declarations u s n "const")
+      (= k "LetLeft") (bind-target u s (kid n 0) "let")
+      (or (= k "ConstLeft") (= k "UsingLeft") (= k "AwaitUsingLeft")) (bind-target u s (kid n 0) "const")
+      (or (= k "ExportDecl") (= k "ExportDefaultDecl")) (predeclare u s (kid n 0))
+      :else 0)) 0)
+;;; A hoisted local function may run as soon as a reference to it
+;;; executes, including an escape, a default parameter or a callback.
+;;; References in a sibling hoisted body are edges, not immediate
+;;; escapes. Process the entry statements in order, marking each node
+;;; and traversing each edge at most once, including mutual recursion.
+(defstruct Entries [(statement i64) (source (ptr Binding))
+                    (roots (ArrayList (ptr Binding))) (before i64)])
+(defstruct Entry [(list (ptr Entries)) (edges (ptr Reference))
+                  (first i64) (resolved bool)])
+
+(defn track-entries [(u (ptr Unit)) (s (ptr Scope)) (items Node)] (-> (ptr Entries))
+  (let [none (p/cast (ptr Entries) 0) (mut count) 0 (mut vars) false]
+    (block :done
+      (unless (and (live/active? u) (not (.top s))) (return-from :done none))
+      (for v (.order s)
+        (case (.storage v)
+          "function"
+            (do (unless (live/local? u s v) (return-from :done none))
+                (set! count (+ count 1)))
+          "let" (set! vars true) "const" (set! vars true) "class" (set! vars true)
+          (do)))
+      (when (or (= count 0) (not vars)) (return-from :done none))
+      ;; Only direct declarations in a single statement list. In
+      ;; particular, labels, Annex B aliases and switches stay checked.
+      (for child (.kids items)
+        (when (declared? (kind child)) (set! count (- count 1))))
+      (unless (= count 0) (return-from :done none))
+      (let [a (value-allocator) paths (box! a Entries (zeroed Entries))]
+        (set! (.roots paths) (ArrayList::new [(ptr Binding)] a))
+        (for v (.order s)
+          (case (.storage v)
+            "function"
+              (do (set! (.entry v) (box! a Entry (zeroed Entry)))
+                  (set! (.list (.entry v)) paths))
+            "let" (set! (.sequence v) paths)
+            "const" (set! (.sequence v) paths)
+            "class" (set! (.sequence v) paths)
+            (do)))
+        paths))))
+
+(defn entry-use! [(v (ptr Binding))] (-> void)
+  (let [t (.entry v) paths (.list t) src (.source paths)]
+    (if (found? src)
+        (unless (= v src)
+          (let [from (.entry src)]
+            (set! (.edges from) (box! (value-allocator) Reference (Reference :value v :next (.edges from))))))
+        (when (= (.first t) 0)
+          ;; Offset zero is also a valid source location.
+          (set! (.first t) (+ 1 (.statement paths)))
+          (push! (mut (.roots paths)) v)))) 0)
+
+(defn resolve-entries! [(s (ptr Scope)) (paths (ptr Entries))] (-> void)
+  (block :done
+    ;; Annex B declarations in a nested block may have introduced
+    ;; another var alias after the enclosing scope was predeclared.
+    (for v (.order s)
+      (when (and (!= (p/cast i64 (.entry v)) 0) (or (.redeclared v) (found? (.alias v)) (found? (.copy v))))
+        (return-from :done 0)))
+    (let [(mut work) (ArrayList::new [(ptr Binding)] (value-allocator))]
+      (for root (.roots paths)
+        (let [at (.first (.entry root))]
+          (push! (mut work) root)
+          (while (!= 0 (len work))
+            (let [t (.entry (get work (- (len work) 1)))]
+              (pop! (mut work))
+              (unless (.resolved t)
+                (set! (.resolved t) true)
+                (set! (.first t) at)
+                (let [(mut edge) (.edges t)]
+                  (while (!= (p/cast i64 edge) 0)
+                    (push! (mut work) (.value edge))
+                    (set! edge (.next edge))))))))))
+    0))
+
+;;; Only active while emitting the hoisted body. Direct statements
+;;; must still see their own earlier temporal dead zones.
+(defn entering! [(u (ptr Unit)) (v (ptr Binding)) (active bool)] (-> void)
+  (let [t (.entry v)]
+    (when (and (!= (p/cast i64 t) 0) (.resolved t) (live/active? u))
+      (set! (.before (.list t)) (if active (- (.first t) 1) 0)))) 0)
+(defn initialized? [(v (ptr Binding))] (-> bool)
+  (or (.ready v)
+      (and (!= (p/cast i64 (.sequence v)) 0) (< (.at v) (.before (.sequence v))))))
+
+;;; Walk even unreachable statements for syntax and binding errors. List
+;;; entry is not guaranteed for a switch clause, so do not transfer
+;;; lexical initialization facts between clauses. At module level the
+;;; static import graph and async evaluation still depend on the syntax.
+(defn visit-statements [(u (ptr Unit)) (s (ptr Scope)) (items Node) (ordered bool)] (-> void)
+  (let [paths (if ordered (track-entries u s items) (p/cast (ptr Entries) 0))
+        track (!= (p/cast i64 paths) 0) outer (.inactive u)
+        prune (and (live/active? u) (not outer) (not (and (.module u) (= (.level s) 0))))
+        children (.kids items) (mut stopped) false]
+    (for i (range 0 (len children))
+      (let [child (get children i) drop (and stopped (not (live/hoisted? child)))]
+        (when track
+          (set! (.statement paths) (.lo child))
+          (set! (.source paths) (if (declared? (kind child)) (own s (.text (kid child 0))) (no-binding))))
+        (set! (.inactive u) (or outer drop))
+        (visit u s child "read")
+        (if drop
+            (live/erase-statement! items i)
+            (do
+              (when (and ordered (live/active? u) (not outer))
+                (live/after-statement! u s (if (= (kind child) "ExportDecl") (kid child 0) child)))
+              (when (and prune (not stopped) (< (+ i 1) (len children)) (live/abrupt? child))
+                (set! stopped true)) 0))))
+    (set! (.inactive u) outer)
+    (when track (resolve-entries! s paths))) 0)
+
+(defn visit-list [(u (ptr Unit)) (s (ptr Scope)) (items Node)] (-> void)
+  (for child (.kids items) (predeclare u s child))
+  (visit-statements u s items true))
+
+(defn named-expression? [(n Node)] (-> bool)
+  (let [k (kind n)]
+    (and (not (or (declared? k) (method? k) (arrow? k))) (not (absent? (kid n 0))))))
+(defn function-scope [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> void)
+  (let [k (kind n) arrow (arrow? k) method (method? k)
+        ;; The immutable name of a function expression encloses its
+        ;; parameter environment. Even a var can shadow this name.
+        named (named-expression? n) outer (if named (new-scope u s (kid n 0) false) s)
+        t (new-scope u outer n true) params (param-list n) body (fun-body n)
+        async (starts-with? k "Async") gen (or (starts-with? k "Gen") (starts-with? k "AsyncGen"))
+        block (= (kind body) "FuncBody") (mut separate) false]
+    (when (and gen (not async)) (set! (.generators u) true))
+    (set! (.arrow t) arrow)
+    (set! (.method t) method)
+    (when (and method (= (.constructor-at s) (+ 1 (.lo n)))
+               (not (absent? (kid (.class-source s) 1))))
+      (set! (.derived t) true))
+    (let [directive (and block (strict? (kid body 0)))]
+      (when directive (set! (.strict t) true))
+      (unless (= (kind params) "BindName")
+        (let [ps (.kids (kid params 0))]
+          (when (and (= k "Getter") (!= (len ps) 0)) (error-at u params "getter has parameters"))
+          (when (and (= k "Setter") (or (!= (len ps) 1) (= (kind (get ps 0)) "RestParam")))
+            (error-at u params "setter requires exactly one non-rest parameter"))
+          (for p ps
+            (when (or (= (kind p) "RestParam") (!= (kind (kid p 0)) "BindName") (not (absent? (kid p 1))))
+              (set! separate true)))))
+      (when (and separate directive) (error-at u body "strict directive with non-simple parameters"))
+      (when method (visit-key u s (kid n 0)))
+      ;; An arrow's head is parsed in its enclosing grammar context.
+      ;; The body starts a new await/yield context.
+      (set! (.name-await t) (or async (and arrow (.name-await (frame s)))))
+      (set! (.name-yield t) (or gen (and arrow (.name-yield (frame s)))))
+      (set! (.unique t) (or method arrow separate))
+      (bind-target u t params "param"))
+    (when (and (declared? k) (.strict t))
+      (let [name (kid n 0)]
+        (when (or (= (.text name) "eval") (= (.text name) "arguments"))
+          (error-at u name "invalid strict function name"))
+        (when (strict-reserved? (.text name))
+          (error-at u name "reserved strict function name"))))
+    (when named
+      (set! (.strict outer) (.strict t))
+      ;; Expression names follow the inner grammar even though their
+      ;; binding lives in the environment outside the formal parameters.
+      (validate-name u t (kid n 0))
+      (declare-binding u outer (kid n 0) "self"))
+    (unless arrow
+      (unless (found? (own t "arguments"))
+        (let [(mut a) (zeroed Node)] (set! (.text a) "arguments")
+          (add-binding u t a "arguments"))))
+    (when separate
+      (for v (.order t)
+        (when (= (.storage v) "param") (set! (.temporal v) true) (set! (.ready v) false))))
+    (set! (.parameters t) true)
+    (visit u t params "read")
+    (set! (.parameters t) false)
+    (set! (.name-await t) async)
+    (set! (.name-yield t) gen)
+    (if block
+        (let [inner (if separate (new-scope u t body false) t)]
+          (set! (.body t) inner)
+          (vars u inner body)
+          (when separate
+            (for v (.order inner)
+              (let [param (own t (.key v))]
+                (when (and (found? param) (or (= (.storage param) "param") (= (.storage param) "arguments")))
+                  (when (= (.storage param) "arguments") (set! (.uses-args t) true))
+                  (set! (.copy v) param)))))
+          (visit-list u inner (kid body 0)))
+        (visit u t (kid body 0) "read")))
+  0)
+(defn mark-ref [(u (ptr Unit)) (s (ptr Scope)) (n Node) (role String)] (-> void)
+  (let [name (.text n) v (lookup s name)]
+    (when (and (= name "arguments") (.initializer (receiver-scope s)))
+      (error-at u n "arguments in a class field or static initializer"))
+    (when (and (found? v) (not (.inactive u)))
+      ;; Top-level var can inherit the value of a preexisting global.
+      ;; A syntactic direct eval keeps its runtime fallback even if the
+      ;; identifier denotes a local. Other local reads have no global edge.
+      (when (and (or (.closed u) (.isolated u)) (!= name "eval")
+                 (not (and (.script u) (= (.level v) 0) (= (.storage v) "var"))))
+        (set! (mut (.local-refs u)) (.lo n) v))
+      (when (!= (p/cast i64 (.entry v)) 0) (entry-use! v))
+      (live/reference! u v role)
+      (when (= (.storage v) "arguments") (set! (.uses-args (receiver-scope s)) true))
+      (when (< (.level v) (.level s)) (set! (.captured v) true))
+      (when (= role "write") (set! (.assigned v) true))
+      (when (or (= role "write") (= role "update")) (set! (.written v) true))
+      (when (= role "call") (set! (.calls v) (+ (.calls v) 1)))
+      (set! (.reads v) (+ (.reads v) 1)))) 0)
+
+(defn visit-key [(u (ptr Unit)) (s (ptr Scope)) (key Node)] (-> void)
+  (when (and (or (.closed u) (.isolated u)) (!= (kind key) "Decorators"))
+    (set! (mut (.local-refs u)) (.lo key) (no-binding)))
+  ;; Computed class names run in the surrounding function. They have
+  ;; access to the private names, but not the field's this or arguments.
+  (if (and (.initializer s) (or (= (kind key) "Computed") (= (kind key) "Decorators")))
+      (let [outer (frame (.parent s)) async (.name-await s)]
+        (set! (.arrow s) true)
+        (set! (.name-await s) (.name-await outer))
+        (visit u s key "read")
+        (set! (.name-await s) async)
+        (set! (.arrow s) false) 0)
+      (unless (= (kind key) "PrivateName") (visit u s key "read"))) 0)
+
+(defn class-member [(item Node)] (-> Node)
+  (if (= (kind item) "DecoratedMember") (kid item 1) item))
+(defn auto-accessor? [(k String)] (-> bool)
+  (or (= k "AutoAccessor") (= k "StaticAutoAccessor")))
+(defn field? [(k String)] (-> bool)
+  (or (= k "Field") (= k "StaticField") (auto-accessor? k)))
+(defn class-scope [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> void)
+  (let [heritage (kid n 1)
+        ;; Heritage sees the uninitialized class name but its private
+        ;; environment still belongs to the outer class.
+        h (if (absent? heritage) s (new-scope u s heritage false))
+        t (new-scope u h n true) name (kid n 0) members (.kids (kid (kid n 2) 0))]
+    (set! (.strict t) true)
+    (set! (.class-source t) n)
+    (when (> (len (.kids n)) 3) (visit u s (kid n 3) "read"))
+    (set! (.initializer t) true)
+    (set! (.target t) "js-undefined")
+    (unless (absent? name)
+      (validate-name u s name)
+      (let [binding (add-binding u t name "const")]
+        (when (!= h s) (set! (mut (.vars h)) (.text name) binding))))
+    (when (!= h s)
+      (set! (.strict h) true)
+      (visit u h heritage "read"))
+    (for item members
+      (let [member (class-member item) k (kind member) static (starts-with? k "Static")
+            m (if (= k "StaticMethod") (kid member 0) member)]
+        (when (and (!= k "StaticBlock") (> (len (.kids m)) 0))
+          (let [key (kid m 0) private (= (kind key) "PrivateName") field (field? k)]
+            (when (and (not static) (not field) (early/named? key "constructor" "\"constructor\"" true))
+              (when (= (kind item) "DecoratedMember") (error-at u item "a constructor cannot be decorated"))
+              (unless (and (= (kind m) "Method") (= (.constructor-at t) 0))
+                (error-at u m "invalid or duplicate class constructor"))
+              (set! (.constructor-at t) (+ 1 (.lo m))))
+            (when (and (or static field private) (!= (kind key) "Computed"))
+              (let [spelling (if (= (kind key) "Str") (str-token key true) (lit (.text key)))]
+                (when (or (and static (= spelling "\"prototype\""))
+                          (and field (= spelling "\"constructor\"")) (and private (= spelling "\"#constructor\"")))
+                  (error-at u key "invalid class element name"))))
+            (when private
+              (let [existing (own t (.text key))]
+                (if (found? existing)
+                    (do (unless (and (= (.static existing) static) (not (.redeclared existing))
+                                (or (and (= (kind m) "Getter") (= (kind (.decl existing)) "Setter"))
+                                    (and (= (kind m) "Setter") (= (kind (.decl existing)) "Getter"))))
+                          (error-at u key "duplicate private name"))
+                        (set! (.redeclared existing) true) 0)
+                    (let [v (add-binding u t key "private")]
+                      (set! (.decl v) m) (set! (.static v) static) 0))))))))
+    (for item members
+      (let [member (class-member item) k (kind member)]
+        (getters/register u item)
+        (when (and (= (kind item) "Method") (= (kind (kid item 0)) "PropName")
+                   (!= (.text (kid item 0)) "constructor"))
+          (when (and (.optimizing u) (not (.embedded u)) (not (.parameters s))
+                     (or (and (.top s) (not (.module u)))
+                         (and (= (.body s) s) (not (.name-await s)) (not (.name-yield s)))))
+            (when (= (.activation s) "") (set! (.activation s) (fresh u "activation")))
+            (set! (.class-env t) s))
+          (push! (mut (.methods u)) item))
+        (when (= (kind item) "DecoratedMember")
+          (when (= k "StaticBlock") (error-at u item "static blocks cannot be decorated"))
+          (visit-key u t (kid item 0)))
+        (cond
+          (= k "StaticBlock")
+            (let [block (new-scope u t member true) body (kid (kid member 0) 0)]
+              (set! (.target block) "js-undefined")
+              (set! (.initializer block) true)
+              (set! (.name-await block) true)
+              (vars u block body) (visit-list u block body))
+          (field? k)
+            (do (visit-key u t (kid member 0)) (visit u t (kid member 1) "read"))
+          :else (visit u t member "read"))))) 0)
+
+(defn optional-chain? [(n Node)] (-> bool)
+  (let [k (kind n)]
+    (or (starts-with? k "Opt") (and (or (= k "Member") (= k "Index") (= k "CallExpr"))
+                                    (optional-chain? (kid n 0))))))
+
+(defn target-part [(u (ptr Unit)) (s (ptr Scope)) (n Node) (rest bool) (array bool)] (-> void)
+  (let [k (kind n)]
+    (cond
+      (= k "Assignment")
+        (do (when (or rest (!= (.text (kid n 1)) "=")) (error-at u n "invalid destructuring initializer"))
+            (target-part u s (kid n 0) true true) (visit u s (kid n 2) "read"))
+      (or (= k "ArrayLit") (= k "ObjectLit"))
+        (do (when (and rest (not array)) (error-at u n "object rest must be an assignment target"))
+            (write-target u s n))
+      :else
+        (do (unless (case (kind (unwrap n)) "Ident" true "Member" true "Index" true false)
+              (error-at u n "invalid destructuring target"))
+            (write-target u s n)))) 0)
+
+(defn write-target [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> void)
+  (target! u s n false))
+
+(defn target! [(u (ptr Unit)) (s (ptr Scope)) (n Node) (update bool)] (-> void)
+  (let [k (kind n)]
+    (cond
+      (= k "Ident")
+        (do (validate-name u s n)
+            (when (and (.strict s) (or (= (.text n) "arguments") (= (.text n) "eval")))
+              (error-at u n "invalid assignment in strict mode"))
+            (mark-ref u s n (if update "update" "write")))
+      (= k "CoverInit") (do (write-target u s (kid n 0)) (visit u s (kid n 1) "read"))
+      (or (= k "ArrayLit") (= k "ObjectLit"))
+        (let [list (kid n 0)]
+          (for item (.kids list)
+            (let [form (kind item)]
+              (cond
+                (= form "Hole") 0
+                (or (= form "Elem") (= form "ElemLast"))
+                  (let [elem (kid item 0) spread (= (kind elem) "Spread")]
+                    (when (and spread (= form "Elem")) (error-at u item "rest element must be last"))
+                    (target-part u s (if spread (kid elem 0) elem) spread true))
+                (= form "SpreadProp")
+                  (do (when (!= (.hi item) (.hi list)) (error-at u item "rest property must be last"))
+                      (target-part u s (kid item 0) true false))
+                (= form "Prop")
+                  (do (visit u s (kid item 0) "read") (target-part u s (kid item 1) false false))
+                (= form "Shorthand") (write-target u s (kid item 0))
+                (= form "CoverInit") (write-target u s item)
+                :else (error-at u item "invalid destructuring property")))) 0)
+      (= k "Paren")
+        (do (when (or (= (kind (unwrap n)) "ArrayLit") (= (kind (unwrap n)) "ObjectLit"))
+              (error-at u n "parenthesized assignment pattern"))
+            (target! u s (kid n 0) update))
+      (optional-chain? n) (error-at u n "invalid assignment to optional chain")
+      (or (= k "Member") (= k "Index") (and (= k "CallExpr") (not (.strict s)))) (visit u s n "store")
+      :else (error-at u n "invalid assignment target"))) 0)
+
+(defn visit [(u (ptr Unit)) (s (ptr Scope)) (n Node) (role String)] (-> void)
+  (let [k (kind n)]
+    (when (case k "For" true "ForIn" true "ForOf" true "While" true "DoWhile" true false)
+      (set! (.loops (frame s)) (+ (.loops (frame s)) 1)))
+    (when (= k "Switch") (set! (.switches (frame s)) (+ (.switches (frame s)) 1)))
+    ;; A try/catch/finally lowers to separate procedures. Plain returns
+    ;; and jumps elsewhere in the same function can still use lexical
+    ;; exits if no jump occurs inside a protected procedure.
+    (when (and (case k "Return" true "Break" true "Continue" true false)
+               (not (.inactive u)) (> (.handlers (frame s)) 0))
+      (set! (.dynamic-exit (frame s)) true))
+    (when (and (live/active? u) (not (.inactive u)))
+      (when (> (.level s) 0)
+        (fields/observe u s n k)
+        (captures/observe s n k)
+        (enum/observe s n k))
+      (when (= k "ObjectLit") (fields/literal u (kid n 0)))
+      (when (or (= k "Declarator") (= k "CallExpr") (= k "Return") (= k "Assignment"))
+        (push! (mut (.flows u)) (Flow :site n :scope s))))
+    (cond
+      (= k "Ident") (do (validate-name u s n) (mark-ref u s n role))
+      (= k "Num") (early/number! u s n)
+      (= k "Regex") (early/regex! u n)
+      (or (= k "Break") (= k "Continue")) (early/jump! u s n)
+      (= k "Super") (early/super! u s n role)
+      (or (= k "Template") (= k "TemplateFull"))
+        (do (unless (= role "tagged") (early/template! u n))
+            (for child (.kids n) (visit u s child "read")) 0)
+      (and (or (= k "Await") (= k "Yield") (= k "YieldStar")) (.parameters (frame s)))
+        (error-at u n "suspension in parameter list")
+      (= k "CoverInit") (error-at u n "initializer in object literal")
+      (and (= k "Str") (contains? (.text n) "\\"))
+        (match (decode (sub (.text n) 1 (- (len (.text n)) 1)) true (.strict s) true false)
+          (Some [_] 0)
+          (None [] (error-at u n "invalid string escape")))
+      (and (case k "Not" true "BitNot" true "Pos" true "Neg" true "TypeOf" true
+                      "Void" true "Delete" true "Await" true false)
+           (= (kind (kid n 0)) "Pow"))
+        (error-at u n "unparenthesized unary expression before exponentiation")
+      (and (= k "Tagged") (optional-chain? (kid n 0)))
+        (error-at u n "tagged template on optional chain")
+      (and (or (= k "And") (= k "Or"))
+           (or (= (kind (kid n 0)) "Coalesce") (= (kind (kid n 1)) "Coalesce")))
+        (error-at u n "unparenthesized logical expression with nullish coalescing")
+      (and (= k "Coalesce")
+           (or (case (kind (kid n 0)) "And" true "Or" true false)
+               (case (kind (kid n 1)) "And" true "Or" true false)))
+        (error-at u n "unparenthesized logical expression with nullish coalescing")
+      (and (live/active? u)
+           (or (= k "Void") (= k "Seq")
+               (and (= role "discard") (or (= k "TypeOf") (= k "Not")))
+               (and (= k "ExprStmt") (or (> (.level s) 0) (.closed u) (.module u)))))
+        (do (live/discard-operand! u s n 0)
+            (when (= k "Seq")
+              (if (= role "discard") (live/discard-operand! u s n 1)
+                  (visit u s (kid n 1) "read"))) 0)
+      (and (live/active? u) (case k "If" true "Cond" true "And" true "Or" true "Coalesce" true "While" true false))
+        (live/branch! u s n (= role "discard"))
+      (= k "Delete")
+        (let [target (unwrap (kid n 0))]
+          (when (and (.strict s) (= (kind target) "Ident")) (error-at u n "delete of an unqualified identifier"))
+          (when (and (or (= (kind target) "Member") (= (kind target) "OptMember"))
+                     (= (kind (kid target 1)) "PrivateName"))
+            (error-at u target "cannot delete a private field"))
+          (visit u s (kid n 0) "delete"))
+      (= k "Tagged")
+        (do (visit u s (kid n 0) "reference") (visit u s (kid n 1) "tagged"))
+      (= k "PrivateName")
+        (do (unless (or (= role "member") (= role "brand"))
+              (error-at u n "private name outside a property access or brand check"))
+            (unless (found? (lookup s (.text n))) (error-at u n "undeclared private name")) 0)
+      (or (= k "Member") (= k "OptMember"))
+        (do (when (and (= (kind (kid n 0)) "Super") (= (kind (kid n 1)) "PrivateName"))
+              (error-at u n "private name on super"))
+            ;; Count value reads only. A call, tagged template, delete,
+            ;; assignment or update must retain the full Reference.
+            (when (and (= role "read") (= k "Member") (= (.text (kid n 1)) "length")
+                       (= (kind (kid n 0)) "Ident") (= (.text (kid n 0)) "arguments"))
+              (let [v (lookup s "arguments")]
+                (when (and (found? v) (= (.storage v) "arguments"))
+                  (set! (.length-reads v) (+ (.length-reads v) 1)))))
+            (when (and (= (.text (kid n 1)) "charCodeAt") (= (kind (kid n 0)) "Ident"))
+              (let [v (lookup s (.text (kid n 0)))]
+                (when (found? v) (set! (.unit-reads v) true))))
+            (visit u s (kid n 0) (if (and (= k "Member") (= (kind (kid n 0)) "Super"))
+                                      "super-property" (live/base-role u s n role)))
+            (visit u s (kid n 1) "member"))
+      (and (= k "Index") (= (kind (kid n 0)) "Super"))
+        (do (visit u s (kid n 0) "super-property") (visit u s (kid n 1) "read"))
+      (or (= k "Index") (= k "OptIndex"))
+        (do (visit u s (kid n 0) (live/base-role u s n role)) (visit u s (kid n 1) "read"))
+      (and (= k "Declarator") (= (kind (kid n 0)) "ObjectPattern"))
+        (do (visit u s (kid n 0) "read")
+            (visit u s (kid n 1) (live/pattern-role u s (kid n 0) (kid n 1))))
+      (and (= k "ArrayLit") (= role "discard"))
+        (do (for part (.kids (kid n 0))
+              (unless (= (kind part) "Hole") (live/discard-operand! u s part 0))) 0)
+      (and (= k "ArrayLit") (live/projecting? (.owner u)))
+        (let [items (.kids (kid n 0))]
+          (for i (range 0 (len items)) (live/property! u s n (get items i) i)) 0)
+      (= k "In") (do (visit u s (kid n 0) "brand") (visit u s (kid n 1) "read"))
+      (= k "ObjectLit")
+        (let [(mut proto) false]
+            (for prop (.kids (kid n 0))
+              ;; Object assignment patterns are visited by target! and
+              ;; really do read their keys. A literal defines its keys.
+              (when (and (or (.closed u) (.isolated u)) (= (kind prop) "Prop"))
+                (set! (mut (.local-refs u)) (.lo (kid prop 0)) (no-binding)))
+              (when (and (= (kind prop) "Prop") (early/named? (kid prop 0) "__proto__" "\"__proto__\"" (.strict s)))
+                (when proto (error-at u prop "duplicate __proto__ definition"))
+                (set! proto true))
+              (when (and (method? (kind prop)) (= (kind (kid prop 0)) "PrivateName"))
+                (error-at u prop "private method in object literal"))
+              (if (= role "discard") (live/discard-property! u s prop)
+                  (live/property! u s n prop 0)))
+            (when (= role "discard") (live/trim-methods! n)) 0)
+      (= k "LabelName") (validate-name u s n)
+      (= k "Labeled")
+        (let [f (frame s) name (kid n 0)]
+          (validate-name u s name)
+          (for active (.labels f)
+            (when (= (.name active) (.text name)) (error-at u name "duplicate label")))
+          (push! (mut (.labels f)) (Label :name (.text name) :looping (early/looping? (kid n 1))))
+          (visit u s (kid n 1) "read")
+          (pop! (mut (.labels f))) 0)
+      (= k "This")
+        (let [t (receiver-scope s)]
+          (unless (.inactive u) (set! (.uses-this t) true))
+          (when (and (or (.closed u) (.isolated u)) (.strict t) (or (not (.top t)) (.module u)))
+            (set! (mut (.local-refs u)) (.lo n) (no-binding))) 0)
+      (= k "NewTarget")
+        (let [t (receiver-scope s)]
+          (when (and (.top t) (not (.has-target t))) (error-at u n "new.target outside function"))
+          (unless (.inactive u) (set! (.uses-target t) true)) 0)
+      (= k "ConditionalFunction")
+        (let [fn (kid n 0) arm (new-scope u s (kid fn 0) false)]
+          (when (or (.strict s) (!= (kind fn) "FuncDecl")) (error-at u fn "invalid conditional function"))
+          (predeclare u arm fn) (function-scope u arm fn))
+      (function? k) (live/function! u s n)
+      (= k "With")
+        (let [t (new-scope u s n false)]
+          (when (.strict s) (error-at u n "with statement in strict mode"))
+          (set! (.object t) (fresh u "with"))
+          (visit u s (kid n 0) "read")
+          (visit u t (kid n 1) "read"))
+      (= k "ClassDecl") (live/class! u s n)
+      (= k "ClassExpr") (class-scope u s n)
+      (or (= k "Block") (= k "TryBlock"))
+        (visit-list u (new-scope u s n false) (kid n 0))
+      (or (= k "For") (= k "ForIn") (= k "ForOf"))
+        (let [t (new-scope u s n false) idx (if (= k "ForOf") 1 0)]
+          (let [head (kid n idx)]
+            (when (and (= k "ForOf") (absent? (kid n 0)) (= (kind head) "Ident")
+                       (= (.text head) "async") (= (- (.hi head) (.lo head)) 5))
+              (error-at u head "async may not be the target of for-of"))
+            (when (and (= (kind head) "VarLeftInit")
+                       (or (!= k "ForIn") (.strict s) (!= (kind (kid head 0)) "BindName")))
+              (error-at u head "invalid loop variable initializer"))
+            (when (and (= k "ForIn") (or (= (kind head) "UsingLeft") (= (kind head) "AwaitUsingLeft")))
+              (error-at u head "using declaration in for-in"))
+            (predeclare u t head))
+          (when (and (= k "ForOf") (not (.optimizing u))) (set! (.dynamic-exit (frame s)) true))
+          (for j (range 0 (len (.kids n)))
+            (let [child (kid n j)]
+              (cond
+                (and (= k "For") (or (= j 0) (= j 2)) (live/active? u))
+                  (live/discard-operand! u t n j)
+                (and (= j idx) (!= k "For") (not (ends-with? (kind child) "Left"))
+                     (!= (kind child) "VarLeftInit"))
+                  (write-target u t child)
+                :else (visit u t child "read")))) 0)
+      (or (= k "LetDecl") (= k "ConstDecl") (= k "VarDecl"))
+        (do (for decl (.kids (kid n 0))
+              (when (= k "VarDecl") (bind-target u s (kid decl 0) "check-var"))
+              (live/declarator! u s decl)) 0)
+      (or (= k "VarInit") (= k "ExportVar"))
+        (do (for decl (.kids (kid n 0))
+              (bind-target u s (kid decl 0) "check-var")
+              (visit u s decl "read")) 0)
+      (or (= k "VarLeft") (= k "VarLeftInit"))
+        (do (bind-target u s (kid n 0) "check-var")
+            (for part (.kids n) (visit u s part "read")) 0)
+      (= k "Catch")
+        (let [t (new-scope u s n false) param (kid n 0)]
+          (set! (.catch-scope t) true)
+          (set! (.catch-param t) (and (not (absent? param)) (= (kind (kid param 0)) "BindName")))
+          (bind-target u t (kid n 0) "catch")
+          (visit u t (kid n 0) "read") (visit u t (kid n 1) "read"))
+      (= k "Switch")
+        (let [t (new-scope u s n false) (mut fallback) false]
+          (visit u s (kid n 0) "read")
+          (for c (.kids (kid n 1))
+            (when (= (kind c) "Default")
+              (when fallback (error-at u c "duplicate default in switch"))
+              (set! fallback true))
+            (for st (.kids (kid c (- (len (.kids c)) 1)))
+              (when (or (= (kind st) "UsingDecl") (= (kind st) "AwaitUsingDecl"))
+                (error-at u st "using declaration requires a block inside a switch"))
+              (predeclare u t st)))
+          (visit u t (kid n 1) "read"))
+      (or (= k "Case") (= k "Default"))
+        (do (when (= k "Case") (visit u s (kid n 0) "read"))
+            (visit-statements u s (kid n (if (= k "Case") 1 0)) false))
+      (= k "Return")
+        (do (when (or (= (.level s) 0) (.initializer (frame s))) (error-at u n "return outside function"))
+            (unless (.inactive u) (set! (.returns (frame s)) true))
+            (visit u s (kid n 0) "read"))
+      (or (= k "CallExpr") (= k "OptCall"))
+        (let [callee (unwrap (kid n 0))]
+          (when (and (not (.inactive u)) (direct-eval? k callee))
+            (let [t (receiver-scope s) f (variable-scope s)]
+              (set! (.uses-this t) true)
+              (unless (.top t)
+                (set! (.uses-target t) true)
+                (let [v (own t "arguments")]
+                  (when (and (found? v) (= (.storage v) "arguments")) (set! (.uses-args t) true))))
+              (when (and (not (.strict f)) (not (.top f)) (= (.extension f) ""))
+                (set! (.extension f) (fresh u "environment")))))
+          (visit u s (kid n 0) (if (and (= k "CallExpr") (= (kind (kid n 0)) "Super")) "super-call" "call"))
+          (visit u s (kid n 1) "read"))
+      (or (= k "Assignment") (= k "PreInc") (= k "PostInc") (= k "PreDec") (= k "PostDec"))
+        (do (when (and (or (= (kind (kid n 0)) "ArrayLit") (= (kind (kid n 0)) "ObjectLit"))
+                       (or (!= k "Assignment") (!= (.text (kid n 1)) "=")))
+              (error-at u n "invalid assignment to pattern"))
+            (when (and (= k "Assignment") (= (kind (unwrap (kid n 0))) "CallExpr")
+                       (case (.text (kid n 1)) "&&=" true "||=" true "??=" true false))
+              (error-at u n "invalid logical assignment target"))
+            (target! u s (kid n 0) (!= k "Assignment"))
+            (when (= k "Assignment") (visit u s (kid n 2) "read")) 0)
+      (= k "Paren") (visit u s (kid n 0) (if (= role "brand") "read" role))
+      (= k "Try")
+        (let [f (frame s) depth (.handlers f)]
+          (when (and (absent? (kid n 1)) (absent? (kid n 2))) (error-at u n "missing catch or finally"))
+          (set! (.handlers f) (+ depth 1))
+          (for child (.kids n) (visit u s child "read"))
+          (set! (.handlers f) depth))
+      :else (do (for child (.kids n) (visit u s child "read")) 0))
+    (when (case k "For" true "ForIn" true "ForOf" true "While" true "DoWhile" true false)
+      (set! (.loops (frame s)) (- (.loops (frame s)) 1)))
+    (when (= k "Switch") (set! (.switches (frame s)) (- (.switches (frame s)) 1)))) 0)
+
+(defn direct-eval? [(k String) (callee Node)] (-> bool)
+  (and (= k "CallExpr") (= (kind callee) "Ident") (= (.text callee) "eval")))
+
+(defn exposure [(u (ptr Unit)) (n Node) (top bool)] (-> void)
+  (let [k (kind n)]
+    (unless (and (.check-exposure u) (live/discarded? u n))
+      (when (and (= k "This") top) (set! (.visible u) true))
+      (when (or (= k "With") (and (= k "CallExpr") (direct-eval? k (unwrap (kid n 0)))))
+        (set! (.dynamic u) true))
+      (when (= k "Ident")
+        (let [name (.text n)]
+          (when (or (= name "global") (= name "globalThis") (= name "eval") (= name "Function"))
+            (set! (.visible u) true))))
+      (for child (.kids n) (exposure u child (and top (or (not (function? k)) (arrow? k))))))) 0)
+
+(defn expose-locals! [(u (ptr Unit))] (-> void)
+  (for at (.candidates u)
+    (match (get (.candidates u) at)
+      (Some [d] (live/mark! u d)) (None [] (do))))
+  (live/finish! u))
+
+;;; A closed module can gain new roots through a later import, re-export
+;;; or namespace. Only rewrite its tree once the linker has finished
+;;; marking those references, including the open-graph fallback.
+(defn finalize-bindings! [(u (ptr Unit)) (list Node)] (-> void)
+  (when (.check-exposure u)
+    (exposure u list true)
+    (when (.dynamic u) (expose-locals! u))
+    (set! (.check-exposure u) false))
+  (unless (.dynamic u) (live/trim-properties! u) (infer/propagate u)) 0)
+
+(defn resolve [(u (ptr Unit)) (tree Node)] (-> (ptr Scope))
+  (let [list (kid tree 1) root (if (valid? (.root u)) (.root u) (new-scope u (no-scope) tree true))]
+    (when (strict? list) (set! (.strict root) true))
+    (unless (.closed u) (exposure u list true))
+    ;; A component's script globals are externally visible, but an
+    ;; unreachable local function cannot use eval to see its siblings.
+    ;; Establish global visibility before hoisting. Delay the decision
+    ;; about lexical visibility until the local reference graph closes.
+    ;; ESM export roots may still be added by the module linker later.
+    (when (and (.dynamic u) (.optimizing u) (not (.embedded u)) (or (.script u) (.isolated u)))
+      (set! (.check-exposure u) true)
+      (set! (.dynamic u) false))
+    (when (.module u) (set! (.visible u) false))
+    (set! (.this root) (if (.module u) "js-undefined" "js-global"))
+    (vars u root list)
+    (visit-list u root list)
+    (live/finish! u)
+    ;; In an isolated script, first follow lexical edges. Only a reachable
+    ;; use of reflection can make the other script declarations observable.
+    ;; Promotion precedes inference and emission. Even the discarded code
+    ;; has gone through binding and early-error checks at this point.
+    (when (.closed u)
+      (set! (.needs u) (deps/analyze u tree))
+      (when (.source (.needs u))
+        (set! (.closed u) false)
+        (exposure u list true)
+        (set! (.visible u) true)
+        (for v (.order root)
+          (when (or (= (.storage v) "var") (= (.storage v) "function"))
+            (set! (.global v) true))
+          (live/publish! u v (no-binding)))
+        (if (.dynamic u) (expose-locals! u) (live/finish! u))))
+    (unless (.isolated u) (finalize-bindings! u list))
+    root))

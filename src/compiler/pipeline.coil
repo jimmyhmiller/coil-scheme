@@ -1,0 +1,121 @@
+;;; Overlap lowering a finished CIR function with building the next one.
+;;; The producer is the only thread that assigns symbols, writes the image,
+;;; or touches the Scheme world. The consumer sees published symbols in
+;;; native.asm's stable chunks and owns one reusable native backend.
+(module scheme.pipeline)
+(import "coil.alloc" :as alloc :use [malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.sync" :use [Mutex Condition])
+(import "coil.thread" :use [Thread ThreadConfig])
+(import "native.asm" :as asm)
+(import "native.cir" :as cir)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "native-backend.machine-a64" :as machine)
+                     (import "native-backend.machine-x64" :as machine))
+
+;;; Slots and their buffers are recycled in submission order. Never retain
+;;; an entire program's IR, even if machine code generation falls behind.
+(const CAPACITY 64)
+(defstruct Job
+  [(func (ptr cir/Func)) (out machine/Compiled)
+   (token u64) (id u32) (cert u64) (self u32) (arity i64) (debug bool)])
+(defstruct Pipeline
+  [(ta (ptr asm/Asm)) (jobs (ArrayList (ptr Job)))
+   (thread Thread) (lock Mutex) (ready Condition)
+   (submitted i64) (completed i64) (retired i64) (publishing bool) (closing bool)])
+
+(defn checked [(action Code)] (-> Code)
+  `(match ~action
+     (Ok [_] (do))
+     (Err [e] (panic "scheme: AOT pipeline synchronization: {}" e))))
+
+(defn consume [(arg (ptr i8))] (-> (ptr i8))
+  (let [q (p/cast (ptr Pipeline) arg) work (machine/work-create)]
+    (checked (Mutex::lock! (field q lock)))
+    (loop
+      (while (and (= (.submitted q) (.completed q)) (not (.closing q)))
+        (checked (Condition::wait! (field q ready) (field q lock))))
+      (when (= (.submitted q) (.completed q)) (break))
+      (let [job (get (.jobs q) (% (.completed q) CAPACITY))]
+        (checked (Mutex::unlock! (field q lock)))
+        (machine/compile-quick! work (.func job) (.ta q) (.debug job))
+        (let [old (.out job)]
+          (set! (.out job) (.out work))
+          (set! (.out work) old))
+        (checked (Mutex::lock! (field q lock)))
+        (set! (.completed q) (+ (.completed q) 1))
+        (when (.publishing q)
+          (checked (Condition::notify-one! (field q ready))))))
+    (checked (Mutex::unlock! (field q lock)))
+    (machine/work-free! work)
+    (p/cast (ptr i8) 0)))
+
+(defn start! [(ta (ptr asm/Asm))] (-> (ptr Pipeline))
+  (let [a (malloc-allocator) q (box! a Pipeline (zeroed Pipeline))]
+    (set! (.ta q) ta)
+    (set! (.jobs q) (ArrayList::new [(ptr Job)] a))
+    (for i (range 0 CAPACITY)
+      (let [job (box! a Job (zeroed Job))]
+        (set! (.func job) (box! a cir/Func (cir/Func::new)))
+        (set! (.out job) (machine/compiled-none))
+        (push! (mut (.jobs q)) job)))
+    (asm/share! ta)
+    (checked (Mutex::init (field q lock)))
+    (checked (Condition::init (field q ready)))
+    (unless (= (Thread::spawn-configured (field q thread) (fnptr-of consume)
+                                         (p/cast (ptr i8) q) (ThreadConfig::new 16777216 -1)) (: 0 i32))
+      (panic "scheme: cannot start AOT backend thread"))
+    q))
+
+;;; submitted and retired are written only by the producer. Access to
+;;; completed, and publication of each new job, go through the mutex.
+(defn pending [(q (ptr Pipeline))] (-> i64) (- (.submitted q) (.retired q)))
+
+(defn submit! [(q (ptr Pipeline)) (fp (ptr cir/Func)) (token u64) (id u32)
+               (cert u64) (self u32) (arity i64) (debug bool)] (-> (ptr cir/Func))
+  (let [job (get (.jobs q) (% (.submitted q) CAPACITY)) available (.func job)]
+    (set! (.func job) fp)
+    (set! (.token job) token)
+    (set! (.id job) id)
+    (set! (.cert job) cert)
+    (set! (.self job) self)
+    (set! (.arity job) arity)
+    (set! (.debug job) debug)
+    (checked (Mutex::lock! (field q lock)))
+    (when (= (.completed q) (.submitted q))
+      (checked (Condition::notify-one! (field q ready))))
+    (set! (.submitted q) (+ (.submitted q) 1))
+    (checked (Mutex::unlock! (field q lock)))
+    available))
+
+;;; The returned job remains owned by the producer until the next submit!.
+(defn take! [(q (ptr Pipeline))] (-> (ptr Job))
+  (let [job (get (.jobs q) (% (.retired q) CAPACITY))]
+    (checked (Mutex::lock! (field q lock)))
+    (while (= (.retired q) (.completed q))
+      (set! (.publishing q) true)
+      (checked (Condition::wait! (field q ready) (field q lock)))
+      (set! (.publishing q) false))
+    (checked (Mutex::unlock! (field q lock)))
+    (set! (.retired q) (+ (.retired q) 1))
+    job))
+
+(defn close! [(q (ptr Pipeline))] (-> void)
+  (unless (= (pending q) 0) (panic "scheme: outstanding AOT functions"))
+  (checked (Mutex::lock! (field q lock)))
+  (set! (.closing q) true)
+  (checked (Condition::notify-one! (field q ready)))
+  (checked (Mutex::unlock! (field q lock)))
+  (unless (= (Thread::join (field q thread)) (: 0 i32)) (panic "scheme: cannot join AOT backend"))
+  (checked (Condition::destroy! (field q ready)))
+  (checked (Mutex::destroy! (field q lock)))
+  (asm/unshare! (.ta q))
+  (let [a (malloc-allocator)]
+    (for job (.jobs q)
+      (cir/func-free! (.func job))
+      (alloc/destroy [cir/Func] a (.func job))
+      (machine/compiled-free! (field job out))
+      (alloc/destroy [Job] a job))
+    (free! (mut (.jobs q)))
+    (alloc/destroy [Pipeline] a q)))

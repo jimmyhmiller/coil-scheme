@@ -14,7 +14,7 @@
 (import "native-backend.target" :as target)
 (target/machine-pick (import "native-backend.machine-a64" :as machine) (import "native-backend.machine-x64" :as machine))
 
-(defn halt :cc (cc/C) [(ctx u64) (fp u64) (x u64) (n u64) (k u64)] (-> u64) x)
+(defn halt :cc (cc/NativeCc::C) [(ctx u64) (fp u64) (x u64) (n u64) (k u64)] (-> u64) x)
 
 ;;; count(ctx, fp, x, n, k): k = 0: if x = 0 tail-call (fp[0]) with n, else
 ;;; tail-call itself (its own address in fp[1]) with x - 1, n + 2.
@@ -76,7 +76,7 @@
     (println "-O{}: {} bytes, {} relocations" level (len (.code out)) (len (.reloc-at out)))
     (let [mapped (jit/map-bytes (.code out))
           code (primitive/cast (ptr i8) (.base mapped))
-          g (primitive/cast (fnptr (cc/C) [u64 u64 u64 u64 u64] u64) code)
+          g (primitive/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64 u64] u64) code)
           (mut frame) [(primitive/cast u64 (primitive/cast (ptr i8) (fnptr-of halt))) (primitive/cast u64 code)]]
       (println "  count(1000000) = {}" (g 0 (primitive/cast u64 (primitive/cast (ptr u64) (mut frame))) 1000000 0 0))
       (println "  k=1, n=7 -> {}" (g 0 (primitive/cast u64 (primitive/cast (ptr u64) (mut frame))) 0 7 1)))))

@@ -16,7 +16,7 @@
 (import "coil.var" :as var :use [var-static])
 
 ;;; What the expander lends: whether two names mean the same in their frames.
-(defstruct Resolver [(env (ptr i8)) (same (fnptr (cc/C) [(ptr i8) u64 i64 u64 i64] bool))])
+(defstruct Resolver [(env (ptr i8)) (same (fnptr (cc/NativeCc::C) [(ptr i8) u64 i64 u64 i64] bool))])
 
 (defstruct Macro
   [(literals (ArrayList u64))
@@ -25,8 +25,8 @@
    ; A custom ellipsis, or 0 for `...` as the definition environment binds it.
    (ellipsis u64)
    (env i64)
-   (is-ellipsis (fnptr (cc/C) [(ptr i8) u64 i64] bool))
-   (is-underscore (fnptr (cc/C) [(ptr i8) u64 i64] bool))
+   (is-ellipsis (fnptr (cc/NativeCc::C) [(ptr i8) u64 i64] bool))
+   (is-underscore (fnptr (cc/NativeCc::C) [(ptr i8) u64 i64] bool))
    (resolver Resolver)])
 
 (defn fail [(what (slice u8)) (form u64)] (-> never)
@@ -37,8 +37,8 @@
 (defn identifier? [(v u64)] (-> bool) (or (o/symbol? v) (o/alias? v)))
 
 (defn parse [(ctx (ptr h/Ctx)) (spec u64) (env i64) (r Resolver)
-             (is-ellipsis (fnptr (cc/C) [(ptr i8) u64 i64] bool))
-             (is-underscore (fnptr (cc/C) [(ptr i8) u64 i64] bool))] (-> Macro)
+             (is-ellipsis (fnptr (cc/NativeCc::C) [(ptr i8) u64 i64] bool))
+             (is-underscore (fnptr (cc/NativeCc::C) [(ptr i8) u64 i64] bool))] (-> Macro)
   (let [a (malloc-allocator)
         (mut m) (Macro :literals (ArrayList::new [u64] a) :patterns (ArrayList::new [u64] a)
                        :templates (ArrayList::new [u64] a) :ellipsis 0 :env env :is-ellipsis is-ellipsis
@@ -168,8 +168,8 @@
     (while (>= i 0) (set! l (h/immortal-pair! ctx (o/vector-ref v i) l)) (set! i (- i 1)))
     l))
 
-(def CURRENT (var-static u64 0))
-(defn current-ctx [] (-> (ptr h/Ctx)) (primitive/cast (ptr h/Ctx) (get CURRENT)))
+(defn tls-current [] (-> (ptr u64)) (primitive/alloc-thread-local u64 0))
+(defn current-ctx [] (-> (ptr h/Ctx)) (primitive/cast (ptr h/Ctx) (load (tls-current))))
 
 (defn var-index [(mt (ptr Matcher)) (v u64)] (-> i64)
   (block :found
@@ -271,7 +271,7 @@
 
 ;;; One expansion of a use of the macro, in frame `use-env`.
 (defn expand [(ctx (ptr h/Ctx)) (m (ptr Macro)) (form u64) (use-env i64) (r Resolver)] (-> u64)
-  (set CURRENT (primitive/cast u64 ctx))
+  (store! (tls-current) (primitive/cast u64 ctx))
   (block :done
     (for i (range 0 (len (.patterns m)))
       (let [p (get (.patterns m) i)

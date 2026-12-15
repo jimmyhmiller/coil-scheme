@@ -1,0 +1,481 @@
+;;; Link-time identities. Keep references separate from raw integer constants,
+;;; including fixnums whose bits happen to match a compiler address.
+(module scheme.image)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str)
+(import "coil.var" :use [var-static])
+(import "scheme.macho" :as mo)
+(import "native.asm" :as asm)
+(import "native-backend.a64.target" :as arm)
+(import "native.cir" :as cir)
+(import "scheme.objects" :as o)
+
+(defstruct HostEntry [(id u32) (target u32) (operation i64) (suffix i64) (ctx i64) (move-id u32) (arg i64) (arg-id u32)])
+;;; Shared tails contain argument setup or up to six register restores
+;;; and a stack adjustment. A negative target denotes a normal return.
+(defstruct SharedTail [(words (array u32 7)) (size i64) (target i64) (id u32) (shared bool)])
+(defstruct Action [(cell u64) (value u64)])
+;;; Keep each group of component-local global cells in a single linker
+;;; atom. The per-context copy has the same offsets. Shared prelude cells
+;;; remain individually addressable by independently compiled objects.
+(defstruct CellGroup [(base u64) (offset i64)])
+(defstruct Image [(launch String) (leaf bool) (leaf-targets (HashMap u64 bool))
+                  (value-shift i64) (value-targets (ArrayList u64))
+                  (needs-trampoline bool) (ta (ptr asm/Asm)) (ids (HashMap u64 u32))
+                  (frames (HashMap i64 i64)) (objects (ArrayList u64)) (actions (ArrayList Action))
+                  (initial (HashMap u64 u64)) (maps (HashMap i64 u32)) (helpers (HashMap i64 u32)) (reserved (HashMap i64 u64))
+                  (published (HashMap i64 u32)) (host-entries (ArrayList HostEntry))
+                  (tail-index (HashMap u64 i64)) (tails (ArrayList SharedTail))
+                  (host-index (HashMap u32 i64)) (variants (HashMap i64 i64))
+                  (closure-helpers (ArrayList u64)) (box-helper u64) (invoke-helper u64) (store-slow u64) (arity-error u64) (errors (HashMap u64 u64))
+                  (strings (HashMap u64 u64)) (coalesce bool) (literals (HashMap u64 String))
+                  (group-cells bool) (local-cells (HashMap u64 CellGroup)) (next-cell CellGroup)
+                  (routines (HashMap u64 String))])
+(def CURRENT (var-static u64 0))
+;;; The regular prelude is still compiled to determine exactly the same
+;;; bindings and identities for each object. Only the base owns its code.
+;;; A bundle may be instantiated concurrently on multiple VM threads.
+;;; Put its mutable cells in a contiguous template. Literals, source
+;;; locations, precompiled closures and all code stay shared.
+(def BUNDLE (var-static bool false))
+(def COMPACT (var-static bool false))
+;;; The shared Scheme prelude has the same bindings, generated procedures
+;;; and symbol order in every component. Its backend can vary independently
+;;; of the compact calling conventions used for application code.
+(def DIRECT-PRELUDE (var-static bool false))
+(def OMIT-PRELUDE (var-static bool false))
+(defn emitting? [] (-> bool) (not (get OMIT-PRELUDE)))
+(defn active? [] (-> bool) (!= (get CURRENT) 0))
+(defn standalone? [] (-> bool) (and (active?) (not (get BUNDLE)) (not (get OMIT-PRELUDE))))
+(defn current [] (-> (ptr Image)) (primitive/cast (ptr Image) (get CURRENT)))
+(defn start! [] (-> void)
+  (let [a (malloc-allocator)]
+    (set CURRENT (primitive/cast u64 (alloc/box! a Image
+      (Image :launch "" :leaf true :leaf-targets (HashMap::new [u64 bool] a)
+             :value-shift 0 :value-targets (ArrayList::new [u64] a) :needs-trampoline false :ta (primitive/cast (ptr asm/Asm) 0) :ids (HashMap::new [u64 u32] a)
+             :frames (HashMap::new [i64 i64] a) :objects (ArrayList::new [u64] a) :actions (ArrayList::new [Action] a)
+             :initial (HashMap::new [u64 u64] a) :maps (HashMap::new [i64 u32] a)
+             :closure-helpers (ArrayList::new [u64] a) :box-helper 0 :invoke-helper 0 :store-slow 0 :arity-error 0 :errors (HashMap::new [u64 u64] a)
+             :published (HashMap::new [i64 u32] a) :host-entries (ArrayList::new [HostEntry] a)
+             :tail-index (HashMap::new [u64 i64] a) :tails (ArrayList::new [SharedTail] a)
+             :host-index (HashMap::new [u32 i64] a) :variants (HashMap::new [i64 i64] a)
+             :helpers (HashMap::new [i64 u32] a) :reserved (HashMap::new [i64 u64] a) :strings (HashMap::new [u64 u64] a)
+             :group-cells false :local-cells (HashMap::new [u64 CellGroup] a) :next-cell (zeroed CellGroup)
+             :coalesce false :literals (HashMap::new [u64 String] a) :routines (HashMap::new [u64 String] a)))))))
+
+(defn action! [(cell u64) (value u64)] (-> void)
+  (let [im (current)]
+    (when (and (!= cell 0) (not (contains? (.initial im) cell)))
+      (set! (mut (.initial im)) cell (o/cell-value cell)))
+    (push! (mut (.actions im)) (Action :cell cell :value value))))
+
+;;; AArch64 LDR accepts a 12-bit unsigned word offset. Assign offsets in
+;;; object traversal order, with a fresh untagged symbol at each group.
+(defn group-cell! [(im (ptr Image)) (v u64)] (-> void)
+  (let [bytes (* 8 (o/object-words (o/header-of v))) group (field im next-cell)]
+    (when (or (= (.base group) 0) (> (+ (.offset group) bytes) 32768))
+      (set! (.base group) (token!))
+      (set! (.offset group) 0)
+      (symbol! (.base group)))
+    (set! (mut (.local-cells im)) v (load group))
+    (set! (.offset group) (+ (.offset group) bytes))) 0)
+
+(defn new-id! [(im (ptr Image)) (v u64)] (-> u32)
+  (let [id (asm/sym-add-anon! (.ta im) 0 0 0)]
+    (set! (mut (.ids im)) v id)
+    (when (or (o/pair? v) (o/object? v)) (push! (mut (.objects im)) v))
+    (when (and (.group-cells im) (o/cell? v)) (group-cell! im v))
+    id))
+
+;;; The private weak atom starts at the header. The tagged pointer stays
+;;; a local alternate entry, five bytes into that atom. Encode the full
+;;; sequence, including embedded NUL and lone surrogates. The linker must
+;;; never have to trust a hash or the spelling in the input language.
+(defn literal-name [(v u64)] (-> String)
+  (let [(mut b) (str/StringBuilder::new (malloc-allocator))]
+    (str/format! (mut b) "_scheme_literal_{}_" (o/header-of v))
+    (for i (range 0 (o/string-length v))
+      (let [ch (cast i64 (o/string-ref v i))]
+        (if (or (and (>= ch 48) (<= ch 57)) (and (>= ch 65) (<= ch 90)) (and (>= ch 97) (<= ch 122)))
+            (push! (mut b) (cast u8 ch))
+            (str/format! (mut b) "_{}_" ch))))
+    (as-str b)))
+
+;;; Literal strings are immutable. Source coordinates in particular
+;;; reference the same file and procedure name thousands of times. Keep
+;;; their payload only once. A hash collision can only cost sharing.
+(defn string-id! [(im (ptr Image)) (v u64)] (-> u32)
+  (block :found
+    (let [n (o/string-length v) (mut key) (: 14695981039346656037 u64)]
+      (for i (range 0 n)
+        (set! key (primitive/imul (^ key (cast u64 (o/string-ref v i))) 1099511628211)))
+      (match (get (.strings im) key)
+        (Some [prev]
+          (when (= n (o/string-length prev))
+            (for i (range 0 n)
+              (unless (= (o/string-ref v i) (o/string-ref prev i))
+                (return-from :found (new-id! im v))))
+            (match (get (.ids im) prev)
+              (Some [id] (return-from :found id)) (None [] (do)))))
+        (None []
+          (set! (mut (.strings im)) key v)
+          (when (.coalesce im) (set! (mut (.literals im)) v (literal-name v)))))
+      (new-id! im v))))
+
+(defn symbol! [(v u64)] (-> u32)
+  (let [im (current)]
+    (match (get (.ids im) v)
+      (Some [id] id)
+      (None []
+        (if (and (o/string? v) (o/flag? v o/FLAG-IMMUTABLE))
+            (string-id! im v) (new-id! im v))))))
+
+;;; An aligned token has no Scheme tag. It names a function before
+;;; code generation, and acquires a symbol only when referenced.
+(defn token! [] (-> u64)
+  (primitive/cast u64 (alloc/box! (malloc-allocator) u64 0)))
+(defn direct-values? [] (-> bool)
+  (and (active?) (> (len (.value-targets (current))) 0)))
+
+(defn requested? [(token u64)] (-> bool)
+  (or (= token 0) (contains? (.ids (current)) token)))
+(defn reserved-helper [(prim i64)] (-> u64)
+  (match (get (.reserved (current)) prim) (Some [at] at) (None [] 0)))
+
+;;; Reserve the fall-through entries on the first call. Shared images
+;;; already have stable labels from the common prelude.
+(defn require-helper! [(prim i64) (count i64)] (-> u32)
+  (let [im (current) key (+ (* 8 prim) 7)]
+    (when (and (standalone?) (not (contains? (.helpers im) key)))
+      (let [token (token!)]
+        (reserve-helper! prim)
+        (set! (mut (.reserved im)) prim token)
+        (set! (mut (.helpers im)) key (symbol! token))))
+    (helper-id prim count)))
+
+(defn helper-id [(prim i64) (count i64)] (-> u32)
+  (match (get (.helpers (current)) (+ (* 8 prim) count))
+    (Some [id] id) (None [] (panic "scheme: missing host helper {} for {} arguments" prim count))))
+
+;;; Host calls use x0 for the context and x1..x7 for the operands. Give
+;;; the same helper an entry for each suffix of literal zeros. An entry
+;;; clears exactly the omitted registers and falls through to the body.
+;;; These are raw C ABI functions, never Scheme closure entry points.
+(defn reserve-helper! [(prim i64)] (-> void)
+  (for count (range 1 7)
+    (let [token (token!)]
+      (set! (mut (.helpers (current))) (+ (* 8 prim) count) (symbol! token)))))
+
+(defn entry! [(id u32) (cert u64) (helper i64)] (-> void)
+  (if (< helper 0)
+      ;; Callers load one naturally aligned word at entry - 8. Keep
+      ;; the extra alignment for hot code only. Both encodings give ld
+      ;; a single atom for the certificate and its alternate entry.
+      (let [compact (get COMPACT)]
+        (if (mo/active?) (mo/procedure! (cast i64 id) cert compact)
+            (println ".text\n.p2align {}\nscproc{}:\n.quad {}{}\n.alt_entry scs{}\nscs{}:"
+                     (if compact 3 4) id (if compact "" "0, ") cert id id)))
+      (do
+        (if (mo/active?)
+            (do (mo/align-text! 16)
+                (mo/define! (mo/auxiliary! (mo/name-of "scprim" (cast i64 id)) mo/LOCAL 0) mo/TEXT 0 0))
+            (println ".text\n.p2align 4\nscprim{}:" id))
+        (for count (range 1 8)
+          (let [label (if (= count 7) id (helper-id helper count))]
+            (if (mo/active?) (mo/define! (cast i64 label) mo/TEXT 0 mo/ALT-ENTRY)
+                (println ".alt_entry scs{}\nscs{}:" label label))
+            (when (< count 7)
+              (let [word (arm/word-of arm/MOVZ 1 (+ count 1) 0 0 0)]
+                (if (mo/active?) (mo/instruction! word) (println ".long {}" word)))))))))
+
+;;; A compact call with a literal operation needs the same store and
+;;; constant at every site. Instead, pass the live root frontier in x1.
+;;; Share a tiny leaf entry per (primitive, supplied arity, operation)
+;;; within this unit. The tail branch preserves the original return PC,
+;;; including its stack-map location, and all the other argument registers.
+;;; Two bits per register encode a trailing run of Scheme immediate
+;;; values. Zero leaves the register alone. The helper's existing
+;;; fallthrough entry handles omitted zero padding after this run.
+(defn immediate-code [(value i64)] (-> i64)
+  (cond (= value (cast i64 o/UNSPECIFIED)) 1
+        (= value (cast i64 o/FALSE)) 2
+        (= value (cast i64 o/TRUE)) 3
+        :else 0))
+(defn host-entry! [(target u32) (operation i64) (suffix i64)] (-> u32)
+  (let [im (current) key (| (<< (cast i64 target) 32) (| (<< suffix 16) operation))]
+    (match (get (.published im) key)
+      (Some [id] id)
+      (None []
+        (let [id (asm/sym-add-anon! (.ta im) 0 0 0)]
+          (set! (mut (.host-index im)) id (len (.host-entries im)))
+          (push! (mut (.host-entries im)) (HostEntry :id id :target target :operation operation :suffix suffix :ctx 0 :move-id 0 :arg 0 :arg-id 0))
+          (set! (mut (.published im)) key id)
+          id)))))
+
+;;; Calls may enter just before one or two argument moves. The first
+;;; context shares its body with the unmodified entry, and each further
+;;; context gets at most one copy. Never put a jump between the moves.
+(defn context-entry! [(id u32) (entry i64) (ctx i64)] (-> i64)
+  (let [im (current) key (| (<< (cast i64 id) 5) ctx)]
+    (match (get (.variants im) key)
+      (Some [idx] idx)
+      (None []
+        (let [(mut copy) (get (.host-entries im) entry)
+              first (= (.ctx copy) 0)
+              idx (if first entry (len (.host-entries im)))]
+          (set! (.ctx copy) ctx)
+          (set! (.move-id copy) (asm/sym-add-anon! (.ta im) 0 0 0))
+          (if first (set! (mut (.host-entries im)) entry copy)
+              (do (set! (.arg copy) 0) (set! (.arg-id copy) 0)
+                  (push! (mut (.host-entries im)) copy)))
+          (set! (mut (.variants im)) key idx)
+          idx)))))
+
+(defn add-arg! [(idx i64) (arg i64)] (-> void)
+  (let [im (current) (mut entry) (get (.host-entries im) idx)]
+    (set! (.arg entry) arg)
+    (set! (.arg-id entry) (asm/sym-add-anon! (.ta im) 0 0 0))
+    (set! (mut (.host-entries im)) idx entry)))
+
+;;; With .subsections_via_symbols, an ordinary label would let ld
+;;; reorder or discard a live fall-through suffix independently.
+(defn entry-label! [(id u32) (interior bool)] (-> void)
+  (if (mo/active?) (mo/define! (cast i64 id) mo/TEXT 0 (if interior mo/ALT-ENTRY 0))
+      (if interior (println ".alt_entry scs{}\nscs{}:" id id)
+          (println ".text\n.p2align 2\nscs{}:" id))))
+
+(defn entry-word! [(word u32)] (-> void)
+  (if (mo/active?) (mo/instruction! word) (println ".long {}" word)))
+
+(defn entry-jump! [(id u32)] (-> void)
+  (if (mo/active?)
+      (do (mo/code-ref! (mo/offset mo/TEXT) (cast i64 id) asm/R-BRANCH26)
+          (mo/instruction! (arm/word-of arm/B 0 0 0 0 0)))
+      (println "b scs{}" (mo/assembly-ref! id))))
+
+(defn emit-tails! [] (-> void)
+  (for tail (.tails (current))
+    (when (.shared tail)
+      (entry-label! (.id tail) false)
+      (for i (range 0 (.size tail)) (entry-word! (get (.words tail) i)))
+      (if (< (.target tail) 0) (entry-word! 0xd65f03c0)
+          (entry-jump! (cast u32 (.target tail)))))) 0)
+
+(defn emit-host-entries! [(top i64)] (-> void)
+  (unless (and (= (% top 8) 0) (>= top 0) (< top 32768))
+    (panic "scheme: unencodable root frontier offset"))
+  (let [publish (arm/word-of arm/STR 1 0 (/ top 8) 0 0)]
+    (for idx (range 0 (len (.host-entries (current))))
+      (let [entry (get (.host-entries (current)) idx) id (.id entry) op (arm/word-of arm/MOVZ 1 1 (.operation entry) 0 0)]
+        (when (!= (.arg entry) 0)
+          (entry-label! (.arg-id entry) false)
+          (entry-word! (arm/word-of arm/ORR 1 (.arg entry) 31 0 0)))
+        (when (!= (.ctx entry) 0)
+          (entry-label! (.move-id entry) (!= (.arg entry) 0))
+          (entry-word! (arm/word-of arm/ORR 1 0 31 (.ctx entry) 0)))
+        (match (get (.host-index (current)) id)
+          (Some [base] (when (= idx base) (entry-label! id (!= (.ctx entry) 0))))
+          (None [] (panic "scheme: missing host entry")))
+        (entry-word! publish)
+        (entry-word! op)
+        (let [(mut bits) (.suffix entry) (mut reg) 2]
+          (while (!= bits 0)
+            (let [code (& bits 3)]
+              (when (!= code 0)
+                (let [v (case code 1 o/UNSPECIFIED 2 o/FALSE o/TRUE)
+                      word (arm/word-of arm/MOVZ 1 reg (cast i64 v) 0 0)]
+                  (entry-word! word))))
+            (set! reg (+ reg 1))
+            (set! bits (>> bits 2))))
+        (entry-jump! (.target entry))))))
+
+;;; A single-clause compact entry can check x3 before touching any
+;;; register arguments. Branch to the shared arity handler with the
+;;; original ABI intact. The branch skips the full-range relocation on
+;;; success. The low bit selects minimum arity, -1 selects no prefix.
+(defn arity-prefix! [(arity i64)] (-> u64)
+  (if (< arity 0) 0
+      (let [mismatch (symbol! (.arity-error (current)))
+            cmp (arm/word-of arm/SUBS-IMM 1 31 3 (>> arity 1) 0)
+            ok (arm/word-of arm/B-COND (if (= (& arity 1) 0) 0 10) 8 0 0 0)]
+        (if (mo/active?)
+            (do (mo/instruction! cmp)
+                (mo/instruction! ok)
+                (mo/code-ref! (mo/offset mo/TEXT) (cast i64 mismatch) asm/R-BRANCH26)
+                (mo/instruction! (arm/word-of arm/B 0 0 0 0 0)))
+            (println ".long {}, {}\nb scs{}" cmp ok (mo/assembly-ref! mismatch)))
+        12)))
+
+(defn reference! [(fp (ptr cir/Func)) (v u64)] (-> u32)
+  (if (and (active?) (!= v 0))
+      (cir/sym! fp (symbol! v) 0)
+      (cir/iconst! fp (primitive/cast i64 v))))
+
+(defn pointer! [(v u64)] (-> void)
+  (let [id (symbol! v)]
+    (if (mo/active?) (mo/pointer! mo/DATA (cast i64 id) 0) (println ".quad scs{}" (mo/assembly-ref! id)))))
+(defn raw! [(v u64)] (-> void)
+  (if (mo/active?) (mo/word! mo/DATA v) (println ".quad {}" v)))
+(defn quad! [(n i64)] (-> void) (raw! (primitive/cast u64 n)))
+(defn value! [(v u64)] (-> void)
+  (if (or (o/object? v) (o/pair? v)) (pointer! v) (raw! v)))
+
+;;; A procedure usually references many positions in one JS function.
+;;; Plain six-field sites can share their file and function metadata.
+;;; Keep the full vector format for inlined chains and custom locations.
+(defn coordinate? [(v u64)] (-> bool)
+  (and (o/fixnum? v) (>= (o/fixnum-value v) 0) (<= (o/fixnum-value v) 0xffffffff)))
+
+(defn simple-site? [(v u64)] (-> bool)
+  (and (o/vector? v) (= (o/vector-length v) 6)
+       (o/string? (o/vector-ref v 0)) (o/string? (o/vector-ref v 3))
+       (coordinate? (o/vector-ref v 1)) (coordinate? (o/vector-ref v 2))
+       (coordinate? (o/vector-ref v 4)) (coordinate? (o/vector-ref v 5))))
+
+(defn same-function? [(a u64) (b u64)] (-> bool)
+  (and (simple-site? b)
+       (= (o/vector-ref a 0) (o/vector-ref b 0))
+       (= (o/vector-ref a 3) (o/vector-ref b 3))
+       (= (o/vector-ref a 4) (o/vector-ref b 4))
+       (= (o/vector-ref a 5) (o/vector-ref b 5))))
+
+(defn row-end [(rows (slice u64)) (i i64) (length u64)] (-> u64)
+  (if (< (+ i 2) (len rows)) (get rows (+ i 2)) length))
+
+;;; A backend can report adjacent ranges for the same site. Coalesce
+;;; only exact, touching intervals. In particular a #f row marks a gap.
+(defn last-at-site [(rows (slice u64)) (first i64)] (-> i64)
+  (let [(mut i) first loc (get rows (+ first 1))]
+    (while (< (+ i 2) (len rows))
+      (let [next (get rows (+ i 3))]
+        (unless (or (= next loc)
+                    (and (same-function? loc next)
+                         (= (o/vector-ref loc 1) (o/vector-ref next 1))
+                         (= (o/vector-ref loc 2) (o/vector-ref next 2)))) (break)))
+      (set! i (+ i 2)))
+    i))
+
+(defn line-table! [(id i64) (rows (slice u64)) (length u64) (prefix u64)] (-> void)
+  (let [(mut i) 0]
+    (while (< i (len rows))
+      (let [at (get rows i) loc (get rows (+ i 1)) end (row-end rows i length)]
+        (cond
+          (or (<= end at) (= loc o/FALSE)) (set! i (+ i 2))
+          (not (simple-site? loc))
+            (do (mo/frame! id (+ prefix at) (- end at) (cast i64 (symbol! loc)))
+                (set! i (+ i 2)))
+          :else
+            (let [(mut stop) i (mut count) 0 (mut width) 4 base (o/fixnum-value (o/vector-ref loc 4))]
+              (while (< stop (len rows))
+                (let [site (get rows (+ stop 1)) pc (get rows stop)]
+                  (when (and (!= site o/FALSE) (> (row-end rows stop length) pc))
+                    (unless (same-function? loc site) (break))
+                    (set! stop (last-at-site rows stop))
+                    (set! width (max width
+                      (mo/line-width (cast i64 (+ prefix pc)) (cast i64 (- (row-end rows stop length) pc))
+                                     (o/fixnum-value (o/vector-ref site 1))
+                                     (o/fixnum-value (o/vector-ref site 2)) base)))
+                    (set! count (+ count 1))))
+                (set! stop (+ stop 2)))
+              (mo/line-group! id (cast i64 (symbol! (o/vector-ref loc 0)))
+                              (cast i64 (symbol! (o/vector-ref loc 3)))
+                              base (o/fixnum-value (o/vector-ref loc 5)) count width)
+              (while (< i stop)
+                (let [pc (get rows i) site (get rows (+ i 1))]
+                  (when (and (!= site o/FALSE) (> (row-end rows i length) pc))
+                    (set! i (last-at-site rows i))
+                    (mo/line! (cast i64 (+ prefix pc)) (cast i64 (- (row-end rows i length) pc))
+                              (o/fixnum-value (o/vector-ref site 1))
+                              (o/fixnum-value (o/vector-ref site 2)) base width)))
+                (set! i (+ i 2)))
+              (mo/end-line-group!)))))))
+
+(defn frame-id [(i i64)] (-> i64)
+  (if (< i 0) -1
+      (match (get (.frames (current)) i)
+        (Some [id] id)
+        (None [] (panic "scheme: missing macro environment {}" i)))))
+
+(defn object-field! [(lines (mut str/StringBuilder)) (sec i64) (i i64) (last bool)
+                     (v u64) (ptr? bool)] (-> void)
+  (if (mo/active?)
+      (if ptr? (mo/pointer! sec (cast i64 (symbol! v)) 0) (mo/word! sec v))
+      (do (push-str! (mut lines) (if (= (% i 32) 0) ".quad " ","))
+          (if ptr? (str/format! (mut lines) "scs{}" (mo/assembly-ref! (symbol! v)))
+                   (str/format! (mut lines) "{}" v))
+          (when (or (= (% i 32) 31) last)
+            (push-str! (mut lines) "\n")
+            (when (> (len (as-str lines)) 65536)
+              (println "{}" (as-str lines))
+              (clear! (mut lines)))))))
+
+;;; Only the untagged group symbol starts an atom. Mark all tagged cell
+;;; addresses as alternate entries in both object and assembly output.
+(defn cell-label! [(lines (mut str/StringBuilder)) (group CellGroup) (id u32)] (-> void)
+  (let [anchor (symbol! (.base group)) first (= (.offset group) 0)]
+    (if (mo/active?)
+        (do (when first (mo/define! (cast i64 anchor) mo/CELLS 0 0))
+            (mo/define! (cast i64 id) mo/CELLS (cast i64 o/OBJECT-TAG) mo/ALT-ENTRY))
+        (do (push-str! (mut lines) ".section __DATA,__sc_cells,regular,no_dead_strip\n.p2align 3\n")
+            (when first (str/format! (mut lines) "scs{}:\n" anchor))
+            (str/format! (mut lines) ".alt_entry scs{}\n.set scs{}, scs{}+{}\n"
+                         id id anchor (+ (.offset group) (cast i64 o/OBJECT-TAG)))))) 0)
+
+;;; Both writers visit precisely the same fields in the same order.
+;;; A tagged pointer and a raw integer with those bits must stay distinct.
+(defn objects! [(first i64)] (-> void)
+  (let [im (current) (mut i) first (mut lines) (str/StringBuilder::new (malloc-allocator))]
+    (while (< i (len (.objects im)))
+      (let [v (get (.objects im) i) id (symbol! v)
+            shared (match (get (.literals im) v) (Some [name] name) (None [] ""))
+            sec (if (and (get BUNDLE) (o/cell? v)) mo/CELLS mo/DATA)
+            group (if (= sec mo/CELLS)
+                      (match (get (.local-cells im) v)
+                        (Some [g] g) (None [] (zeroed CellGroup)))
+                      (zeroed CellGroup))]
+        (set! i (+ i 1))
+        (cond
+          (!= (.base group) 0) (cell-label! (mut lines) group id)
+          (mo/active?) (mo/object! sec (cast i64 id) (cast i64 (& v 7)) shared)
+          :else
+            (do (when (= sec mo/CELLS)
+                  (push-str! (mut lines) ".section __DATA,__sc_cells,regular,no_dead_strip\n.p2align 3\n"))
+                (if (= shared "")
+                    (str/format! (mut lines) "sco{}:\n.set scs{}, sco{}+{}\n" id id id (& v 7))
+                    (str/format! (mut lines) ".private_extern {}\n.weak_definition {}\n{}:\n.set scs{}, {}+{}\n"
+                                 shared shared shared id shared (& v 7)))))
+        (if (o/pair? v)
+            (do (object-field! (mut lines) sec 0 false (o/car v) (or (o/object? (o/car v)) (o/pair? (o/car v))))
+                (object-field! (mut lines) sec 1 true (o/cdr v) (or (o/object? (o/cdr v)) (o/pair? (o/cdr v)))))
+            (let [hdr (o/header-of v) start (o/value-start hdr) n (o/object-words hdr)
+                  end (+ start (o/value-words hdr))]
+              (for j (range 0 n)
+                (let [raw (load (index (o/object-address v) j))
+                      cell (and (= j 1) (o/cell? v))
+                      word (cond (and (= j 2) (o/alias? v)) (o/fixnum (frame-id (o/fixnum-value raw)))
+                                 cell (match (get (.initial im) v) (Some [old] old) (None [] raw))
+                                 :else raw)
+                      reloc (or (and (= j 1) (o/closure? v))
+                                (and (or cell (and (>= j start) (< j end)))
+                                     (or (o/object? word) (o/pair? word))))]
+                  (object-field! (mut lines) sec j (= (+ j 1) n) word reloc)))))
+        (when (and (not (mo/active?)) (= sec mo/CELLS)) (push-str! (mut lines) ".data\n"))))
+    (unless (mo/active?) (println "{}" (as-str lines)))
+    (free! (mut lines))))
+
+;;; Preserve the backend's register allocation and branch kind. Only the
+;;; linker knows the page and offset of the final (possibly tagged) address.
+(defn instruction! [(lines (mut str/StringBuilder)) (word u32) (kind i64) (id u32)] (-> void)
+  (mo/use-import! (cast i64 id))
+  (let [rd (& word 31) rn (& (>> word 5) 31)]
+    (cond
+      (and (= kind asm/R-BRANCH26) (= word 0x94000000)) (str/format! (mut lines) "bl scs{}\n" id)
+      (and (= kind asm/R-BRANCH26) (= word 0x14000000)) (str/format! (mut lines) "b scs{}\n" id)
+      (and (= kind asm/R-PAGE21) (= (& word 0xffffffe0) 0x90000000))
+        (str/format! (mut lines) "adrp x{}, scs{}@PAGE\n" rd id)
+      (and (= kind asm/R-PAGEOFF12) (= (& word 0xfffffc00) 0x91000000))
+        (str/format! (mut lines) "add x{}, x{}, scs{}@PAGEOFF\n" rd rn id)
+      :else (panic "scheme: unsupported relocation {} on instruction {}" kind word))))

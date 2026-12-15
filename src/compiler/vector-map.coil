@@ -1,0 +1,123 @@
+;;; AArch64 leaf functions for independent pointwise Number expressions.
+;;; A plan contains at most 15 postfix digits followed by a precision bit.
+;;; The caller has proved the bounds, the absence of cross-lane dependencies
+;;; and the element type. No allocation, calls, reassociation, or contraction.
+(module scheme.vector-map)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native.asm" :as asm)
+(import "scheme.image" :as im)
+(import "native-backend.a64.target" :as arm)
+(import "native-backend.rt.bytes" :as le)
+(import "scheme.macho" :as mo)
+
+(const MASK 0x0fffffffffffffff)
+(defn valid? [(program i64)] (-> bool)
+  (block :out
+    (let [(mut plan) (& program MASK) (mut depth) 0]
+      (while (> plan 0)
+        (let [op (& plan 15)]
+          (cond (and (> op 0) (<= op 5)) (set! depth (+ depth 1))
+                (and (>= op 6) (<= op 9) (>= depth 2)) (set! depth (- depth 1))
+                (and (= op 10) (>= depth 1)) (do)
+                :else (return-from :out false)))
+        (set! plan (>> plan 4)))
+      (and (= depth 1) (>= program 0) (<= (>> program 60) 1)))))
+
+(defn uses? [(program i64) (key i64)] (-> bool)
+  (block :out
+    (let [(mut plan) (& program MASK)]
+      (while (> plan 0)
+        (when (= (& plan 15) key) (return-from :out true))
+        (set! plan (>> plan 4)))
+      false)))
+
+;;; x0 output, x1 remaining elements, x2..4 sources, x5..6 scalar
+;;; bits. Only caller-saved SIMD registers are used. Each f32 lane
+;;; widens before arithmetic and narrows once on the final store.
+;;; Use the same words for object and textual assembly output. The 2D
+;;; SIMD forms below extend the native backend's scalar FP instruction
+;;; set. The source registers occupy Rm[20:16] and Rn[9:5].
+(defn pair-op [(op i64) (dest i64) (a i64) (b i64)] (-> u32)
+  (let [base (case op 6 0x4e60d400 7 0x4ee0d400 8 0x6e60dc00 9 0x6e60fc00
+                   10 0x6ee1f800 (panic "invalid SIMD operation {}" op))]
+    (cast u32 (| base (<< b 16) (<< a 5) dest))))
+(defn scalar-op [(op i64) (dest i64) (a i64) (b i64)] (-> u32)
+  (arm/word-of (case op 6 arm/FADD 7 arm/FSUB 8 arm/FMUL 9 arm/FDIV 10 arm/FSQRT
+                     (panic "invalid scalar operation {}" op)) 1 dest a b 0))
+
+(defn step! [(out (mut (ArrayList u32))) (program i64) (at i64) (pair bool)] (-> void)
+  (let [wide (= (>> program 60) 0)
+        load-op (cond (and pair wide) arm/LDR-Q (or pair wide) arm/LDR-D :else arm/LDR-S)
+        store-op (cond (and pair wide) arm/STR-Q (or pair wide) arm/STR-D :else arm/STR-S)
+        (mut code) (& program MASK) (mut dest) 16
+        (mut stack) (ArrayList::new [i64] (malloc-allocator))]
+    (for i (range 1 4)
+      (when (uses? program i)
+        (let [v (+ i 1)]
+          (push! (mut out) (arm/word-of load-op v v at 0 0))
+          (unless wide
+            ;; fcvtl Vd.2d,Vn.2s
+            (push! (mut out) (if pair (cast u32 (| 0x0e617800 (<< v 5) v))
+                                   (arm/word-of arm/FCVT-TO-DOUBLE v v 0 0 0)))))))
+    (while (> code 0)
+      (let [op (& code 15)]
+        (if (<= op 5)
+            (push! (mut stack) (if (< op 4) (+ op 1) (- op 4)))
+            (let [x (get stack (- (len stack) 1))]
+              (pop! (mut stack))
+              (let [a (if (= op 10) x (get stack (- (len stack) 1))) b (if (= op 10) 0 x)]
+                (unless (= op 10) (pop! (mut stack)))
+                (push! (mut out) (if pair (pair-op op dest a b) (scalar-op op dest a b))))
+              (push! (mut stack) dest)
+              (set! dest (+ dest 1)))))
+      (set! code (>> code 4)))
+    (let [v (get stack 0)]
+      (unless wide
+        ;; fcvtn V5.2s,Vn.2d
+        (push! (mut out) (if pair (cast u32 (| 0x0e616805 (<< v 5)))
+                               (arm/word-of arm/FCVT-TO-SINGLE 5 v 0 0 0))))
+      (push! (mut out) (arm/word-of store-op (if wide v 5) 0 at 0 0)))
+    (free! (mut stack))))
+
+(defn batch! [(out (mut (ArrayList u32))) (program i64) (n i64)] (-> void)
+  (let [width (if (= (>> program 60) 0) 8 4)
+        cmp (arm/word-of arm/SUBS-IMM 1 31 1 n 0)
+        start (+ 2 (len out))]
+    (push! (mut out) cmp)
+    (push! (mut out) (: 0 u32))
+    (for j (range 0 (/ n 2)) (step! (mut out) program j true))
+    (for i (range 0 5)
+      (when (or (= i 0) (and (>= i 2) (uses? program (- i 1))))
+        (push! (mut out) (arm/word-of arm/ADD-IMM 1 i i (* n width) 0))))
+    (push! (mut out) (arm/word-of arm/SUB-IMM 1 1 1 n 0))
+    (push! (mut out) cmp)
+    (push! (mut out) (arm/word-of arm/B-COND 2 (* 4 (- start (len out))) 0 0 0))
+    (set! (mut out) (- start 1) (arm/word-of arm/B-COND 3 (* 4 (- (len out) (- start 1))) 0 0 0))))
+
+(defn entry! [(program i64)] (-> u32)
+  (let [image (im/current)]
+    (match (get (.maps image) program)
+      (Some [id] id)
+      (None []
+        (let [id (asm/sym-add-anon! (.ta image) 0 0 0)
+              (mut code) (ArrayList::new [u32] (malloc-allocator))]
+          (set! (mut (.maps image)) program id)
+          ;; dup V0.2d,X5 and dup V1.2d,X6
+          (when (uses? program 4) (push! (mut code) (: 0x4e080ca0 u32)))
+          (when (uses? program 5) (push! (mut code) (: 0x4e080cc1 u32)))
+          (batch! (mut code) program 8)
+          (batch! (mut code) program 2)
+          (let [tail (len code)]
+            (push! (mut code) (: 0 u32))
+            (step! (mut code) program 0 false)
+            (set! (mut code) tail (arm/word-of arm/CBZ 1 1 (* 4 (- (len code) tail)) 0 0)))
+          (push! (mut code) (arm/word-of arm/RET 30 0 0 0 0))
+          (if (mo/active?)
+              (do (mo/align-text! 16)
+                  (mo/define! (cast i64 id) mo/TEXT 0 0)
+                  (for word code (le/u32! (mut (.bytes (mo/section mo/TEXT))) (cast i64 word))))
+              (do (println ".text\n.p2align 4\nscs{}:" id)
+                  (for word code (println ".long {}" word))))
+          (free! (mut code))
+          id)))))

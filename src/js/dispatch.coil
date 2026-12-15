@@ -1,0 +1,133 @@
+;;; Monomorphic and polymorphic method calls over arrays of records.
+;;; The host resolves the ordinary prototype chain once per row. Each
+;;; method arm can use fields that only exist on rows selecting that arm.
+(module js.dispatch)
+(import "coil.string" :as str)
+(import "coil.arraylist" :use [ArrayList])
+(import "js.grammar" :use [Node])
+(import "js.text" :use [kind kid unwrap fmt strings lit buffer])
+(import "js.trees" :as t)
+(import "js.bind" :as b :use [Scope found?])
+(import "js.emit" :use [h1 vector-of])
+(import "js.ops" :as op)
+(import "js.kernel" :as k :use [Plan Slot resolve])
+(import "js.instances" :as instance)
+(import "js.scalar" :as scalar)
+(import "js.loops" :as loop-ir)
+(import "js.functions" :as fn)
+(import "js.columns" :as col)
+(import "js.factories" :as factory)
+(import "js.numeric" :as q :use [require Value])
+
+;;; A replacement Math object with an ordinary numeric property is
+;;; equally usable. A getter or lexical shadow must take the slow path.
+(defn math? [(s (ptr Scope)) (n Node)] (-> bool)
+  (and (= (kind (kid n 0)) "Ident") (= (.text (kid n 0)) "Math")
+       (= (kind (kid n 1)) "PropName") (not (found? (b/lookup s "Math")))))
+(defn number [(p (ptr Plan)) (n Node)] (-> Value)
+  (let [x (k/prepare p "number" (h1 op/MathNumber (lit (.text (kid n 1)))))]
+    (k/check p x)
+    (q/real (k/input p "constant" (fmt "(%flonum-check (inexact {}))" x)))))
+
+(defn call [(p (ptr Plan)) (s (ptr Scope)) (callee Node) (args (ArrayList Node))] (-> Value)
+  (let [base (unwrap (kid callee 0))]
+    (if (and (.columnar p) (or (= (kind base) "Ident") (= (kind base) "This"))
+             (!= (.row (resolve p s base)) ""))
+        (dispatch p s (resolve p s base) (kid callee 1) args)
+        (instance/method p s callee args))))
+
+(defn token [(p (ptr Plan)) (m Node)] (-> String)
+  (let [u (.u p) id (factory/method-tag u m) env (factory/environment u m)]
+    (if (k/visible? p env) (fmt "(vector {} {})" id (.activation env)) id)))
+
+(defn dispatch [(p (ptr Plan)) (s (ptr Scope)) (row (ptr Slot)) (key Node)
+                (args (ArrayList Node))] (-> Value)
+  (require (= (kind key) "PropName"))
+  (let [u (.u p) name (.text key) (mut targets) (t/empty-nodes) (mut tokens) (strings)]
+    (for m (.methods u)
+      (when (and (= (.text (kid m 0)) name) (= (len (fn/params m)) (len args)))
+        (push! (mut tokens) (token p m))
+        (push! (mut targets) m)))
+    (let [count (len targets) source (.row row) index (.code (.value row))
+          prev (.predicate p) tag (.tag p) receiver (.row-this p)
+          (mut self) (zeroed Value) (mut result) (zeroed Value)]
+      (require (and (> count 0) (<= count 8) (<= (+ (.inlines p) count) 24)))
+      (set! (.inlines p) (+ (.inlines p) count))
+      (let [table (col/projection p source (col/extent p source) (lit name) count (vector-of tokens))
+            values (instance/arguments p s args)]
+        (set! (.row-this p) row)
+        (set! (.type self) "row")
+        (for i (range 0 count)
+          (when (> count 1)
+            (set! (.predicate p) (q/num (.ordinal table)))
+            (set! (.tag p) (q/num i)))
+          (let [v (instance/invoke p self (get targets i) values)]
+            (set! result
+              (if (= i 0) v
+                (q/conditional (q/boolean (fmt "(eq? (%vector-ref/u {} {}) {})" (.data table) index i))
+                               v result)))))
+        (set! (.predicate p) prev) (set! (.tag p) tag) (set! (.row-this p) receiver)
+        result))))
+;;; Mutating methods are statements, never substitutable expressions.
+;;; Capture all their arguments before the first write. The only value
+;;; allowed to flow out of a mutator into another call is its receiver.
+(defn mutator [(p (ptr Plan)) (n Node) (returns bool)] (-> Node)
+  (block :done
+    (let [miss (zeroed Node) callee (unwrap (kid n 0)) (mut target) miss]
+      (unless (and (.columnar p) (= (kind callee) "Member")
+                   (= (kind (kid callee 1)) "PropName") (= (kind (kid callee 0)) "Ident"))
+        (return-from :done miss))
+      (for m (.methods (.u p))
+        (when (and (= (.text (kid m 0)) (.text (kid callee 1)))
+                   (= (len (fn/params m)) (len (.kids (kid (kid n 1) 0)))))
+          (let [body (kid (b/fun-body m) 0) count (len (.kids body))]
+            (when (and (> count 0) (<= count 12))
+              (let [last (kid body (- count 1))]
+                (when (or (and (not returns) (= (kind last) "ExprStmt"))
+                          (and (= (kind last) "Return") (= (kind (unwrap (kid last 0))) "This")))
+                  (when (= (kind target) "Method") (return-from :done miss))
+                  (set! target m)))))))
+      target)))
+(defn mutate [(p (ptr Plan)) (s (ptr Scope)) (n Node) (m Node)] (-> String)
+  (require (and (= (kind m) "Method") (not (b/valid? (.method-scope p)))))
+  (let [u (.u p) callee (unwrap (kid n 0)) row (resolve p s (kid callee 0)) source (.row row)
+        t (b/scope u m) body (kid (b/fun-body m) 0)
+        (mut tokens) (strings) (mut setup) (buffer) (mut out) (buffer)
+        old (.receiver p) previous (.row-this p) (mut self) (zeroed Value)
+        (mut actuals) (instance/arguments p s (.kids (kid (kid n 1) 0)))]
+    (require (!= source ""))
+    (push! (mut tokens) (token p m))
+    (col/projection p source (col/extent p source) (lit (.text (kid m 0))) 1 (vector-of tokens))
+    (for i (range 0 (len actuals))
+      (let [value (scalar/snapshot p (get actuals i) (mut setup))]
+        (set! (mut actuals) i value)))
+    (instance/install p t (fn/params m) actuals)
+    (set! (.type self) "row")
+    (set! (.row-this p) row) (set! (.receiver p) self) (set! (.method-scope p) t)
+    (for i (range 0 (len (.kids body)))
+      (let [stmt (kid body i)]
+        (unless (and (= i (- (len (.kids body)) 1)) (= (kind stmt) "Return"))
+          (require (= (kind stmt) "ExprStmt"))
+          (let [write (unwrap (kid stmt 0))]
+            (require (and (case (kind write) "Assignment" true "PostInc" true "PreInc" true
+                                             "PostDec" true "PreDec" true false)
+                          (col/named? (kid write 0)) (= (kind (col/root (kid write 0))) "This")))
+            (push-str! (mut out) (loop-ir/update p t write))))))
+    (set! (.receiver p) old) (set! (.row-this p) previous) (set! (.method-scope p) (b/no-scope))
+    (for local (.order t) (remove! (mut (.slots p)) (.id local)))
+    (fmt "(let* ({}) {} js-undefined)" (as-str setup) (as-str out))))
+
+;;; When a pure call consumes a mutator's receiver as its first argument,
+;;; run the mutator exactly once, even if the first formal is never read.
+(defn prepare-call [(p (ptr Plan)) (s (ptr Scope)) (n Node) (before (mut str/StringBuilder))] (-> Node)
+  (block :done
+    (unless (and (.columnar p) (= (kind n) "CallExpr") (= (kind (unwrap (kid n 0))) "Ident"))
+      (return-from :done n))
+    (let [args (kid n 1) list (kid args 0)]
+      (when (= (len (.kids list)) 0) (return-from :done n))
+      (let [call (unwrap (kid list 0))]
+        (unless (= (kind call) "CallExpr") (return-from :done n))
+        (let [m (mutator p call true)]
+          (unless (= (kind m) "Method") (return-from :done n))
+          (push-str! (mut before) (mutate p s call m))
+          (t/replace n 1 (t/replace args 0 (t/replace list 0 (kid (unwrap (kid call 0)) 0)))))))))

@@ -1,0 +1,313 @@
+;;; Dependencies of a standalone Script. Ordinary global and property
+;;; references are explicit. If the script can get the global object, use
+;;; reflective access, evaluate source or form an arbitrary property key,
+;;; retain the whole runtime. Component owners make a separate decision
+;;; about the source evaluator for the entire bundle.
+(module js.dependencies)
+(import "coil.string" :as str)
+(import "js.grammar" :use [Node])
+(import "js.bind" :as b :use [Unit])
+(import "js.liveness" :as live)
+(import "js.method-table" :as methods)
+(import "js.ops" :as op)
+(import "js.text" :use [kind kid unwrap decoded fmt buffer absent?])
+
+(defstruct Needs
+  [(all-methods bool) (methods methods/Selection) (source bool) (patterns bool) (dates bool) (resources bool) (shadow bool) (integers bool)
+   (node-process bool) (node-module bool) (clock bool) (console bool) (suspends bool) (jobs bool)
+   (binary bool) (collections bool) (json bool) (clone bool) (url bool) (modules bool)])
+(defn complete [(source bool)] (-> Needs)
+  (Needs :all-methods true :methods (zeroed methods/Selection) :source source :patterns true :dates true :resources true :shadow true :integers true
+         :node-process true :node-module true :clock true :console true :suspends true :jobs true
+         :binary true :collections true :json true :clone true :url true :modules true))
+
+;;; A generated fast path can request the original method even if the
+;;; user's receiver has an unrelated implementation with the same name.
+(defn intrinsic! [(plan (mut Needs)) (owner String) (key String)] (-> void)
+  (unless (.all-methods plan)
+    (methods/request! (mut (.methods plan)) owner)
+    (methods/request! (mut (.methods plan)) key))
+  (case owner
+    "regexp" (set! (.patterns plan) true)
+    "Map.prototype" (set! (.collections plan) true)
+    "Set.prototype" (set! (.collections plan) true)
+    "Uint8Array.prototype" (set! (.binary plan) true)
+    "JSON" (set! (.json plan) true)
+    0) 0)
+
+(defn name! [(plan (mut Needs)) (name String)] (-> void)
+  ;; Implicit coercion and iterator hooks are installed by the base
+  ;; runtime. An arbitrary descriptor query also sees other facilities.
+  (when (ownership? name)
+    (set! (.source plan) true))
+  (unless (.all-methods plan)
+    (methods/request! (mut (.methods plan))
+      (case name "trimLeft" "trimStart" "trimRight" "trimEnd" name)))
+  (when (or (and (!= name "Array") (ends-with? name "Array"))
+            (case name "Buffer" true "ArrayBuffer" true "SharedArrayBuffer" true "DataView" true
+                       "Atomics" true "TextEncoder" true "TextDecoder" true false))
+    (set! (.binary plan) true))
+  (cond
+    (case name
+      "eval" true "Function" true "constructor" true
+      "globalThis" true "global" true "Object" true "Reflect" true "Proxy" true
+      "ShadowRealm" true "$262" true "require" true "Worker" true
+      ;; The opt-in $262 host also owns its timer globals.
+      "setTimeout" true "clearTimeout" true false)
+      (set! (.source plan) true)
+    (case name "Map" true "Set" true "WeakMap" true "WeakSet" true
+               "WeakRef" true "FinalizationRegistry" true "groupBy" true false)
+      (set! (.collections plan) true)
+    (case name "Promise" true "queueMicrotask" true "fromAsync" true false)
+      (set! (.jobs plan) true)
+    (= name "process") (set! (.node-process plan) true)
+    (= name "module") (set! (.node-module plan) true)
+    (= name "performance") (set! (.clock plan) true)
+    (= name "console") (set! (.console plan) true)
+    (= name "JSON") (set! (.json plan) true)
+    (= name "structuredClone") (set! (.clone plan) true)
+    (= name "URL") (set! (.url plan) true)
+    ;; String.prototype also reaches the pattern engine.
+    (case name
+      "RegExp" true "match" true "matchAll" true "split" true "search" true
+      "replace" true "replaceAll" true false)
+      (set! (.patterns plan) true)
+    (or (= name "Date") (= name "Temporal"))
+      (do (set! (.dates plan) true) (set! (.integers plan) true))
+    (or (= name "DisposableStack") (= name "AsyncDisposableStack"))
+      (set! (.resources plan) true)
+    (case name
+      "BigInt" true "BigInt64Array" true "BigUint64Array" true
+      "getBigInt64" true "getBigUint64" true "setBigInt64" true "setBigUint64" true
+      "bigint" true false)
+      (set! (.integers plan) true)
+    :else 0) 0)
+
+;;; Only use type facts that cannot be invalidated by JS execution.
+;;; A numeric lexical initialized with a numeric expression and written
+;;; only by ++/-- stays numeric. Do not use speculative profiling here.
+(defn numeric? [(expr Node)] (-> bool)
+  (let [n (unwrap expr)]
+    (case (kind n)
+      "Num" true "Pos" true "Neg" true "BitNot" true
+      "Sub" true "Mul" true "Div" true "Mod" true "Pow" true
+      "BitOr" true "BitAnd" true "BitXor" true "Shl" true "Shr" true "Ushr" true
+      "PreInc" true "PreDec" true "PostInc" true "PostDec" true
+      "Add" (and (numeric? (kid n 0)) (numeric? (kid n 1)))
+      false)))
+
+;;; The binding pass records lexical references by source position, so
+;;; a same-spelled local or a later write cannot change the selected key.
+;;; Never evaluate JS to discover a name. The budget bounds both circular
+;;; TDZ initializers and exponentially repeated string concatenations.
+(defstruct KeyWalk [(remaining i64) (text str/StringBuilder)])
+(defn stable [(u (ptr Unit)) (n Node)] (-> (ptr b/Binding))
+  (match (get (.local-refs u) (.lo n))
+    (Some [v]
+      (if (and (b/found? v) (or (= (.storage v) "let") (= (.storage v) "const"))
+               (not (.assigned v)) (not (.redeclared v))
+               (> (.hi (.init v)) (.lo (.init v))))
+          v (b/no-binding)))
+    (None [] (b/no-binding))))
+
+;;; Concatenate only decoded primitive strings. Mixed addition can call
+;;; a user-defined conversion, change the type of the result, or throw.
+(defn append-key! [(u (ptr Unit)) (walk (mut KeyWalk)) (expr Node)] (-> bool)
+  (let [n (unwrap expr) k (kind n)]
+    (set! (.remaining walk) (- (.remaining walk) 1))
+    (and (>= (.remaining walk) 0)
+      (case k
+        "Ident" (let [v (stable u n)]
+                  (and (b/found? v) (not (.written v)) (append-key! u (mut walk) (.init v))))
+        "Add" (and (append-key! u (mut walk) (kid n 0)) (append-key! u (mut walk) (kid n 1)))
+        "Seq" (append-key! u (mut walk) (kid n 1))
+        (and (or (= k "Str") (= k "TemplateFull"))
+             (match (decoded n)
+               (Some [s] (do (push-str! (mut (.text walk)) s) true))
+               (None [] false)))))))
+
+(defn trace-key! [(u (ptr Unit)) (plan (mut Needs)) (walk (mut KeyWalk)) (expr Node)] (-> void)
+  (let [n (unwrap expr) k (kind n)]
+    (set! (.remaining walk) (- (.remaining walk) 1))
+    (cond
+      (< (.remaining walk) 0) (set! (.source plan) true)
+      (= k "Ident")
+        (let [v (stable u n)]
+          (cond (not (b/found? v)) (set! (.source plan) true)
+                ;; A numeric binding updated only by ++/-- stays numeric.
+                (numeric? (.init v)) 0
+                (.written v) (set! (.source plan) true)
+                :else (trace-key! u (mut plan) (mut walk) (.init v))))
+      (= k "Cond")
+        (do (trace-key! u (mut plan) (mut walk) (kid n 1))
+            (unless (.source plan) (trace-key! u (mut plan) (mut walk) (kid n 2))))
+      (= k "Seq") (trace-key! u (mut plan) (mut walk) (kid n 1))
+      (numeric? n) 0
+      :else
+        (do (clear! (mut (.text walk)))
+            (if (append-key! u (mut walk) n)
+                (name! (mut plan) (as-str (.text walk)))
+                (set! (.source plan) true))))) 0)
+
+(defn key! [(u (ptr Unit)) (plan (mut Needs)) (expr Node)] (-> void)
+  (let [(mut walk) (KeyWalk :remaining 128 :text (buffer))]
+    (trace-key! u (mut plan) (mut walk) expr)) 0)
+
+;;; Access to the method itself does not expose the owner. Nothing here
+;;; enumerates arbitrary non-enumerable properties, even when the method
+;;; is extracted. Unknown methods and owner aliases keep the full table.
+(defn ordinary-method? [(n Node)] (-> bool)
+  (and (or (= (kind n) "Member") (= (kind n) "OptMember"))
+       (= (kind (kid n 0)) "Ident")
+       (let [key (.text (kid n 1))]
+         (case (.text (kid n 0))
+           "Object" (case key
+             "keys" true "entries" true "values" true "is" true "groupBy" true
+             "create" true "freeze" true "seal" true "preventExtensions" true
+             "isSealed" true "isFrozen" true "isExtensible" true "fromEntries" true
+             "getPrototypeOf" true "setPrototypeOf" true "prototype" true false)
+           "Reflect" (case key
+             "isExtensible" true "preventExtensions" true "getPrototypeOf" true
+             "setPrototypeOf" true "apply" true "construct" true false)
+           false))))
+
+(defn ownership? [(key String)] (-> bool)
+  (or (= key "hasOwnProperty") (= key "propertyIsEnumerable")))
+
+(defn property-key? [(owner String) (key String)] (-> bool)
+  (case owner
+    "Object" (case key "hasOwn" true "defineProperty" true "getOwnPropertyDescriptor" true false)
+    "Reflect" (case key
+        "get" true "set" true "has" true "deleteProperty" true
+        "defineProperty" true "getOwnPropertyDescriptor" true false)
+    false))
+
+;;; Follow the key passed to a single-property operation as an indexed
+;;; read. A spread can move the key. Retain the receiver expression and
+;;; argument effects, including any calls nested in them. This pass only
+;;; selects dependencies and never substitutes a particular implementation.
+(defn property-call! [(u (ptr Unit)) (plan (mut Needs)) (n Node)] (-> bool)
+  (block :done
+    (unless (= (kind n) "CallExpr") (return-from :done false))
+    (let [fn (unwrap (kid n 0))]
+      (unless (= (kind fn) "Member") (return-from :done false))
+      (let [base (kid fn 0) key (.text (kid fn 1))
+            owner (if (= (kind base) "Ident") (.text base) "")
+            args (.kids (kid (kid n 1) 0))
+            caller (and (= key "call") (= (kind base) "Member") (ownership? (.text (kid base 1))))
+            instance (ownership? key)
+            index (if instance 0 1)
+            fresh (and (= owner "Object") (= key "assign") (> (len args) 0)
+                       (= (kind (unwrap (get args 0))) "ObjectLit"))]
+        (unless (or fresh instance caller (property-key? owner key)) (return-from :done false))
+        (unless fresh
+          (when (<= (len args) index) (return-from :done false))
+          (for i (range 0 (+ index 1))
+            (when (= (kind (get args i)) "Spread") (return-from :done false))))
+        (cond
+          caller (do (methods/request! (mut (.methods plan)) (.text (kid base 1)))
+                     (visit! u (mut plan) (kid base 0)))
+          instance (visit! u (mut plan) base)
+          :else (methods/request! (mut (.methods plan)) owner))
+        (methods/request! (mut (.methods plan)) key)
+        (unless fresh (key! u (mut plan) (get args index)))
+        (unless (.source plan) (visit! u (mut plan) (kid n 1)))
+        true))))
+
+(defn visit! [(u (ptr Unit)) (plan (mut Needs)) (n Node)] (-> void)
+  (block :done
+  (let [k (kind n)]
+    (when (live/discarded? u n) (return-from :done 0))
+    ;; Async and generator functions inherit from dedicated prototypes,
+    ;; even if their own bodies contain no suspension. The module graph
+    ;; can also suspend directly at top level.
+    (when (or (and (b/function? k) (or (starts-with? k "Gen") (starts-with? k "Async")))
+              (= k "Await") (starts-with? k "AwaitUsing")
+              (and (= k "ForOf") (not (absent? (kid n 0)))))
+      (set! (.suspends plan) true))
+    (when (property-call! u (mut plan) n) (return-from :done 0))
+    (when (ordinary-method? n)
+      (methods/request! (mut (.methods plan)) (.text (kid n 0)))
+      (visit! u (mut plan) (kid n 1))
+      (return-from :done 0))
+    (cond
+      ;; Declaring a name or defining a method does not read that name.
+      ;; Destructuring shorthand reads a property even when its target
+      ;; shadows a global. Visit initializer and computed key effects below.
+      (or (= k "PatShort") (= k "Shorthand") (= k "CoverInit"))
+        (name! (mut plan) (.text (kid n 0)))
+      (or (= k "Ident") (= k "PropName"))
+        (unless (contains? (.local-refs u) (.lo n)) (name! (mut plan) (.text n)))
+      (or (= k "In") (and (= k "Computed") (not (contains? (.local-refs u) (.lo n)))))
+        (key! u (mut plan) (kid n 0))
+      (or (= k "Index") (= k "OptIndex")) (key! u (mut plan) (kid n 1))
+      (and (or (= k "PatProp") (= k "Prop")) (= (kind (kid n 0)) "Str")
+           (not (contains? (.local-refs u) (.lo (kid n 0)))))
+        (key! u (mut plan) (kid n 0))
+      (= k "ImportMeta") (set! (.uses-meta u) true)
+      (and (= k "This") (contains? (.local-refs u) (.lo n))) 0
+      (case k "With" true "This" true "ImportCall" true "ImportDeferCall" true false)
+        (set! (.source plan) true)
+      (= k "Regex") (set! (.patterns plan) true)
+      (and (= k "Num") (ends-with? (.text n) "n")) (set! (.integers plan) true)
+      (case k "UsingDecl" true "AwaitUsingDecl" true "UsingInit" true "AwaitUsingInit" true
+              "UsingLeft" true "AwaitUsingLeft" true false)
+        (set! (.resources plan) true)
+      :else 0)
+    (for child (.kids n)
+      (when (.source plan) (break))
+      (visit! u (mut plan) child)))) 0)
+
+(defn analyze [(u (ptr Unit)) (n Node)] (-> Needs)
+  (let [(mut plan) (zeroed Needs)]
+    (visit! u (mut plan) n)
+    (if (.source plan) (complete true) plan)))
+
+;;; Matches the versioned C interface in src/hopc/coil/links.hh.
+;;; Date observes process.env.TZ without invoking JS getters. Even when
+;;; the application never spells 'process', it needs that environment.
+(defn process? [(plan Needs)] (-> bool)
+  (or (.node-process plan) (.dates plan) (.modules plan)))
+
+;;; Hidden producers of jobs include process stream callbacks, atomics,
+;;; cleanup of weak registries and async disposal. These can run without
+;;; a direct spelling of Promise in the program.
+(defn jobs? [(plan Needs)] (-> bool)
+  (or (.jobs plan) (.suspends plan) (process? plan) (.resources plan)
+      (.binary plan) (.collections plan) (.shadow plan) (.modules plan)))
+
+(defn dispatch [(bundle bool)] (-> String)
+  (fmt "({} js_ops_v1 3 #({}))\n" (if bundle "%bundle-dispatch" "%host-dispatch") (op/symbols)))
+(defn links [(plan Needs) (bundle bool)] (-> String)
+  (let [(mut out) (buffer)]
+    (push-str! (mut out) (fmt "(%host-links js_links_v8 #({} {} {} {} {} {} {} {} {} {} {}"
+       (if (.source plan) "js_translate js_extend" "#f #f")
+       (if (.patterns plan) "js_patterns" "#f")
+       (if (.dates plan) "js_dates" "#f")
+       (if (.resources plan) "js_resources" "#f")
+       (if (.shadow plan) "js_shadow" "#f")
+       (if (.binary plan) "js_binary" "#f")
+       (if (.collections plan) "js_collections" "#f")
+       (if (.json plan) "js_json" "#f")
+       (if (.clone plan) "js_clone" "#f")
+       (if (.url plan) "js_url" "#f")
+       (if (.modules plan) "js_modules" "#f")))
+    ;; The linker needs only the selected relocations. Termination by
+    ;; #f keeps slot counts independent of the runtime's registry size.
+    (str/format! (mut out) " {} {} {} {} {} {} {} {}))\n(%host-links js_methods_v8 #("
+      (if (process? plan) "js_process" "#f")
+      (if (.node-module plan) "js_commonjs" "#f")
+      (if (.clock plan) "js_clock" "#f")
+      (if (.console plan) "js_console" "#f")
+      (if (.integers plan) "js_bigints" "#f")
+      (if (.all-methods plan) "js_dynamic" "#f")
+      (if (.suspends plan) "js_generators" "#f")
+      (if (jobs? plan) "js_jobs" "#f"))
+    (for i (range 0 methods/COUNT)
+      (when (or (.all-methods plan) (methods/selected? (.methods plan) i))
+        (push-str! (mut out) (methods/symbol i))
+        (push! (mut out) #\space)))
+    (push-str! (mut out) "#f))\n")
+    (unless (.source plan)
+      (push-str! (mut out) (dispatch bundle)))
+    (finish! (mut out))))

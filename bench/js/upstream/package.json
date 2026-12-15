@@ -1,0 +1,10 @@
+{
+  "name": "coil-scheme-comparators",
+  "private": true,
+  "dependencies": {
+    "@scriptc/libnode-darwin-arm64": "0.5.2",
+    "acorn": "8.15.0",
+    "esbuild": "0.25.12",
+    "scriptc": "0.5.2"
+  }
+}

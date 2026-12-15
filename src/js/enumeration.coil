@@ -1,0 +1,113 @@
+;;; A snapshot of the own enumerable string keys belongs to its shape.
+;;; A local that only reads its length and elements may borrow this vector.
+;;; No vector crosses the JS boundary. A read that can invoke JS, including
+;;; an inherited getter, first materializes the same private array for all
+;;; remaining uses of the binding.
+(module js.enumeration)
+(import "js.grammar" :use [Node])
+(import "js.bind" :as b :use [Unit Scope Binding found? fresh])
+(import "js.text" :use [kind kid fmt unwrap])
+(import "js.intrinsics" :as intr)
+(import "js.expr" :as x)
+(import "js.refs" :as r)
+(import "js.emit" :use [bind1 h1 h2])
+(import "js.ops" :as op)
+
+(defn length? [(n Node)] (-> bool)
+  (and (= (kind n) "Member") (= (kind (kid n 1)) "PropName") (= (.text (kid n 1)) "length")))
+
+(defn projected [(s (ptr Scope)) (n Node)] (-> (ptr Binding))
+  (if (and (or (= (kind n) "Index") (length? n)) (= (kind (kid n 0)) "Ident"))
+      (b/lookup s (.text (kid n 0))) (b/no-binding)))
+
+(defn observe-read [(s (ptr Scope)) (n Node)] (-> void)
+  (let [v (projected s n)]
+    (when (found? v) (set! (.key-uses v) (+ 1 (.key-uses v))))) 0)
+
+(defn observe-init [(s (ptr Scope)) (name Node) (rhs Node) (write bool)] (-> void)
+  (when (and (or (= (kind name) "BindName") (= (kind name) "Ident")) (intr/keys? rhs)
+             (not (.name-yield (b/frame s))) (not (.name-await (b/frame s))))
+    (let [v (b/lookup s (.text name))]
+      (when (and (found? v) (case (.storage v) "let" true "var" true "const" (not write) false))
+        (set! (.key-source v) (if (= (.key-source v) 0) (+ (.lo rhs) 1) -1))
+        ;; The binder counts an assignment target once as a use.
+        (when write (set! (.key-uses v) (+ 1 (.key-uses v))))))) 0)
+
+;; Count only value positions lowered by expr. References used as a
+;; receiver, deleted, or assigned through prevent borrowing.
+(defn observe [(s (ptr Scope)) (n Node) (k String)] (-> void)
+  (cond
+    (= k "Declarator")
+      (do (observe-init s (kid n 0) (kid n 1) false) (observe-read s (kid n 1)))
+    (= k "ExprStmt")
+      (let [a (kid n 0)]
+        (when (and (= (kind a) "Assignment") (= (.text (kid a 1)) "="))
+          (observe-init s (kid a 0) (kid a 2) true)) 0)
+    (= k "CallExpr") (do (for arg (.kids (kid (kid n 1) 0)) (observe-read s arg)) 0)
+    (= k "Assignment") (observe-read s (kid n 2))
+    (= k "Index") (observe-read s (kid n 1))
+    (or (>= (x/binary k) 0) (case k "Return" true "Cond" true "And" true "Or" true
+              "Coalesce" true "Elem" true "ElemLast" true "Seq" true "Not" true false))
+      (do (for child (.kids n) (observe-read s child)) 0)
+    :else 0) 0)
+
+(defn private? [(v (ptr Binding))] (-> bool)
+  (and (found? v) (> (.level v) 0) (> (.key-source v) 0)
+       (= (.key-uses v) (.reads v)) (not (.captured v)) (not (.global v))
+       (not (.redeclared v)) (= (.backing v) "") (= (.reference v) "")))
+
+(defn initializer [(u (ptr Unit)) (s (ptr Scope)) (target Node) (rhs Node)] (-> String)
+  (if (and (intr/enabled? u) (= (kind rhs) "CallExpr")
+           (or (= (kind target) "Ident") (= (kind target) "BindName")))
+    (let [v (b/lookup s (.text target))]
+      (if (and (private? v) (= (.key-source v) (+ 1 (.lo rhs))))
+          (intr/keys u s rhs op/KeyVector) ""))
+    ""))
+
+(defn read [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> String)
+  (let [v (projected s n)]
+    (if (not (private? v)) ""
+      (let [id (.id v) src (fresh u "names") i (fresh u "ordinal") name (fresh u "key")]
+        (bind1 src (r/read-var u s v)
+          (if (length? n)
+            (fmt "(if (vector? {}) (vector-length {}) {})" src src (h1 op/Length src))
+            (fmt "(let* (({} {}) ({} (%js-key-at {} {})))
+                    (if {} {} (begin (if (vector? {}) (set! {} {})) {})))"
+                 i (x/expr u s (kid n 1)) name src i name name src id
+                 (h1 op/ArrayFromVector src) (h2 op/Get id i))))))))
+;;; An ordinal is a hint about an already evaluated property key. The
+;;; native operation checks the current shape, snapshot, position and
+;;; actual key. No getter is speculated, even on mutated input objects.
+(defstruct Ordinal [(keys String) (index String)])
+(defn loop-key [(u (ptr Unit)) (s (ptr Scope)) (head Node) (target Node)
+                (keys String) (index String)] (-> void)
+  (when (and (intr/enabled? u) (= (kind target) "BindName")
+             (or (= (kind head) "LetLeft") (= (kind head) "ConstLeft")))
+    (let [v (b/own s (.text target))]
+      (when (and (found? v) (not (.captured v)))
+        (set! (.loop-keys v) keys)
+        (set! (.loop-index v) index)))) 0)
+(defn ordinal [(u (ptr Unit)) (s (ptr Scope)) (key Node)] (-> Ordinal)
+  (block :done
+    (let [miss (zeroed Ordinal) node (unwrap key) level (.level s) (mut n) node]
+      (unless (intr/enabled? u) (return-from :done miss))
+      (when (= (kind n) "Ident")
+        (let [v (b/lookup s (.text n))]
+          (unless (and (found? v) (= (.level v) level) (not (.captured v))) (return-from :done miss))
+          (unless (= (.loop-keys v) "")
+            (return-from :done (Ordinal :keys (.loop-keys v) :index (.loop-index v))))
+          (set! n (unwrap (.init v)))))
+      (unless (and (= (kind n) "Index") (= (kind (kid n 1)) "Ident")) (return-from :done miss))
+      (let [keys (projected s n) index (b/lookup s (.text (kid n 1)))]
+        ;; Reading metadata must not run a live module getter or an
+        ;; environment lookup. A raw lexical hole simply fails the probe.
+        (unless (and (private? keys) (= (.level keys) level)
+                     (found? index) (= (.level index) level) (not (.global index))
+                     (not (.external index)) (= (.reference index) "") (= (.backing index) ""))
+          (return-from :done miss))
+        (Ordinal :keys (.id keys) :index (.id index))))))
+(defn property [(opid i64) (base String) (key String) (hint Ordinal)] (-> String)
+  (if (= (.keys hint) "") (h2 opid base key)
+    (fmt "({} {} {} {} {} {} js-enum 0)"
+         (if (= opid op/HasOwn) "%js-has-enumerated" "%js-get-enumerated")
+         (+ 2 (* 8 opid)) base key (.keys hint) (.index hint))))

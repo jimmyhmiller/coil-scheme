@@ -18,7 +18,7 @@
 (import "scheme.arith" :as ar)
 (import "coil.math" :as math)
 
-(extern strtod :cc (cc/C) [(ptr i8) (ptr (ptr i8))] (-> f64))
+(extern strtod :cc (cc/NativeCc::C) [(ptr i8) (ptr (ptr i8))] (-> f64))
 
 (defn digit-value [(c u8) (radix i64)] (-> i64)
   (let [v (cond (and (>= c #\0) (<= c #\9)) (cast i64 (- c #\0))
@@ -35,14 +35,14 @@
 
 ;;; An exact integer from digits in `radix`, with its sign.
 ;;; Set while text is only being checked for whether it is a number: nothing is made.
-(def CHECKING (var-static bool false))
-(defn checking? [] (-> bool) (get CHECKING))
+(defn tls-checking [] (-> (ptr bool)) (primitive/alloc-thread-local bool false))
+(defn checking? [] (-> bool) (load (tls-checking)))
 
 ;;; Whether `text` is a number's external representation (in radix 10). Allocates nothing.
 (defn number-syntax? [(text (slice u8))] (-> bool)
-  (set CHECKING true)
+  (store! (tls-checking) true)
   (let [p (parse (primitive/cast (ptr h/Ctx) 0) text 10 false)]
-    (set CHECKING false)
+    (store! (tls-checking) false)
     (.ok p)))
 
 (defn integer-value [(ctx (ptr h/Ctx)) (digits (slice u8)) (radix i64) (negative bool) (immortal bool)] (-> u64)

@@ -1,0 +1,59 @@
+;;; Semantic checks must precede reachability and code generation. A
+;;; discarded function or untaken branch can still make the unit invalid.
+(module js.early)
+(import "js.grammar" :use [Node])
+(import "js.bind" :as b :use [Unit Scope error-at frame])
+(import "js.regexp" :as regexp)
+(import "js.text" :use [kind kid fmt str-token compact decode absent?])
+
+(defn number! [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> void)
+  (let [raw (.text n)]
+    (when (and (> (len raw) 1) (= (byte-at raw 0) #\0)
+               (or (.strict s) (ends-with? raw "n") (contains? raw "_")))
+      (let [num (compact raw)]
+        (when (and (> (len num) 1) (>= (byte-at num 1) #\0) (<= (byte-at num 1) #\9))
+          (error-at u n "invalid leading zero"))))) 0)
+(defn regex-end [(n Node)] (-> i64)
+  (let [t (.text n) (mut i) (- (len t) 1)]
+    (while (> i 0) (if (= (byte-at t i) #\/) (break) (set! i (- i 1)))) i))
+(defn regex! [(u (ptr Unit)) (n Node)] (-> void)
+  (let [t (.text n) i (regex-end n)]
+    (regexp/validate u n (sub t 1 i) (sub t (+ i 1) (len t)))) 0)
+(defn template-part! [(u (ptr Unit)) (n Node)] (-> void)
+  (let [t (.text n) k (kind n)]
+    (when (contains? t "\\")
+      (let [end (if (or (= k "TemplateHead") (= k "TemplateMiddle")) 2 1)]
+        (match (decode (sub t 1 (- (len t) end)) true true true true)
+          (Some [_] 0)
+          (None [] (error-at u n "invalid template escape")))))) 0)
+(defn template! [(u (ptr Unit)) (n Node)] (-> void)
+  (if (= (kind n) "TemplateFull") (template-part! u n)
+    (do (template-part! u (kid n 0))
+        (for part (.kids (kid n 2)) (template-part! u (kid part 0)))
+        (template-part! u (kid n 3)))) 0)
+(defn named? [(key Node) (name String) (quoted String) (strict bool)] (-> bool)
+  (let [k (kind key)]
+    (case k "Str" (= (str-token key strict) quoted)
+            "PropName" (= (.text key) name)
+            "Ident" (= (.text key) name)
+            false)))
+
+(defn looping? [(n Node)] (-> bool)
+  (case (kind n) "For" true "ForIn" true "ForOf" true "While" true "DoWhile" true
+        "Labeled" (looping? (kid n 1)) false))
+(defn jump! [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> void)
+  (let [f (frame s) label (.text (kid n 0)) cont (= (kind n) "Continue")
+        (mut valid) (and (= label "") (or (> (.loops f) 0) (and (not cont) (> (.switches f) 0))))]
+    (for target (.labels f)
+      (when (and (= (.name target) label) (or (not cont) (.looping target)))
+        (set! valid true)))
+    (unless valid (error-at u n (fmt "invalid {} target '{}'" (kind n) label)))) 0)
+(defn super! [(u (ptr Unit)) (s (ptr Scope)) (n Node) (role String)] (-> void)
+  (let [receiver (b/receiver-scope s)]
+    (cond
+      (= role "super-call")
+        (unless (.derived receiver) (error-at u n "super() outside derived constructor"))
+      (= role "super-property")
+        (unless (or (.method receiver) (.initializer receiver) (!= (.home receiver) ""))
+          (error-at u n "super property outside method"))
+      :else (error-at u n "invalid super expression"))) 0)

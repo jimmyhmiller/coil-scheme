@@ -1,0 +1,22 @@
+;;; Nodes introduced by lowering retain the declaration's source range.
+(module js.trees)
+(import "hl.rt" :use [value-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "js.grammar" :as g :use [Node Kind])
+(import "js.text" :use [kid])
+
+(defn empty-nodes [] (-> (ArrayList Node)) (ArrayList::new [Node] (value-allocator)))
+(defn as-kind [(n Node) (k Kind)] (-> Node)
+  (let [(mut copy) n] (set! (.kind copy) k) copy))
+(defn leaf [(from Node) (k Kind) (text String)] (-> Node)
+  (Node :kind k :text text :kids (empty-nodes) :lo (.lo from) :hi (.hi from) :gen 0))
+(defn single [(from Node) (k Kind) (x Node)] (-> Node)
+  (let [(mut out) (leaf from k "")]
+    (push! (mut (.kids out)) x) out))
+(defn pair [(from Node) (k Kind) (x Node) (y Node)] (-> Node)
+  (let [(mut out) (single from k x)]
+    (push! (mut (.kids out)) y) out))
+(defn replace [(n Node) (at i64) (node Node)] (-> Node)
+  (let [(mut out) n (mut kids) (empty-nodes)]
+    (for i (range 0 (len (.kids n))) (push! (mut kids) (if (= at i) node (kid n i))))
+    (set! (.kids out) kids) out))

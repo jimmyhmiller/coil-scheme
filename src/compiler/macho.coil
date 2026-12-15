@@ -1,0 +1,345 @@
+;;; Native arm64 object output. The Scheme image adds metadata sections
+;;; to Coil's ordinary code and data. The linker must keep a procedure's
+;;; 8-byte certificate together with its entry. Each Scheme object also
+;;; has an alternate entry for the tagged pointer into its first word.
+(module scheme.macho)
+(import "coil.alloc" :use [malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.string" :as str)
+(import "coil.primitive" :as p)
+(import "coil.var" :use [var-static])
+(import "native-backend.rt.bytes" :as le)
+(import "native.asm" :as asm)
+(import "scheme.escape" :use [fail!])
+
+(const TEXT 1)
+(const DATA 2)
+(const FRAMES 3)
+(const CELLS 4)
+(const LINES 5)
+(const LOCAL 0)
+(const DEFINED 1)
+(const UNDEFINED 2)
+(const ALT-ENTRY 0x0200)
+(const WEAK-DEF 0x0080)
+;;; These ranges are discovered by section lookup at runtime. There is
+;;; no relocation from live code to each entry to keep it alive.
+(const NO-DEAD-STRIP 0x10000000)
+(const PRIVATE 0x10)
+(const POINTER 0x0e000000)
+(const BRANCH26 0x2d000000)
+(const PAGE21 0x3d000000)
+(const PAGEOFF12 0x4c000000)
+
+(defstruct Symbol
+  [(name String) (section i64) (offset i64) (binding i64) (flags i64)
+   (index i64) (strx i64) (desc i64)])
+(defstruct Reloc [(at i64) (target i64) (flags i64)])
+(defstruct Section
+  [(name String) (segment String) (align i64) (flags i64) (offset i64) (reloff i64)
+   (bytes (ArrayList u8)) (relocs (ArrayList Reloc))])
+(defstruct File
+  [(sections (ArrayList (ptr Section))) (symbols (ArrayList Symbol)) (extra (ArrayList Symbol))
+   (path String) (roots i64)])
+
+(def FILE (var-static u64 0))
+(defn active? [] (-> bool) (!= (get FILE) 0))
+(defn current [] (-> (ptr File)) (p/cast (ptr File) (get FILE)))
+(defn section [(id i64)] (-> (ptr Section)) (get (.sections (current)) (- id 1)))
+(defn add-section! [(name String) (segment String) (align i64) (flags i64)] (-> void)
+  (let [a (malloc-allocator) s (box! a Section (zeroed Section))]
+    (set! (.name s) name)
+    (set! (.segment s) segment)
+    (set! (.align s) align)
+    (set! (.flags s) flags)
+    (set! (.bytes s) (ArrayList::new [u8] a))
+    (set! (.relocs s) (ArrayList::new [Reloc] a))
+    (push! (mut (.sections (current))) s)))
+(defn start! [(path String)] (-> void)
+  (let [a (malloc-allocator) f (box! a File (zeroed File))]
+    (set FILE (p/cast u64 f))
+    (set! (.path f) path)
+    (set! (.sections f) (ArrayList::new [(ptr Section)] a))
+    (set! (.symbols f) (ArrayList::new [Symbol] a))
+    (set! (.extra f) (ArrayList::new [Symbol] a))
+    (add-section! "__text" "__TEXT" 4 0x80000400)
+    (add-section! "__data" "__DATA" 3 0)
+    (add-section! "__sc_frames" "__DATA" 3 NO-DEAD-STRIP)
+    (add-section! "__sc_cells" "__DATA" 3 NO-DEAD-STRIP)
+    (add-section! "__sc_lines" "__DATA" 3 NO-DEAD-STRIP)))
+
+;;; A leaf image contains only literal objects and link-time addresses.
+;;; The system linker can place them with the GOT and protect the whole
+;;; range after relocation. Ordinary images keep writable cell storage.
+(defn constant-data! [] (-> void)
+  (set! (.name (section DATA)) "__const"))
+
+;;; Nonnegative ids are the backend's symbol numbers. Negative ids name
+;;; anchors and link-time symbols local to the object writer. No id is a
+;;; pointer into a growable array.
+(defn symbol [(id i64)] (-> (ptr Symbol))
+  (let [f (current)]
+    (if (< id 0) (elem (mut (.extra f)) (- -1 id))
+        (elem (mut (.symbols f)) id))))
+(defn reserve! [(id i64)] (-> void)
+  (let [f (current)]
+    (while (>= id (len (.symbols f))) (push! (mut (.symbols f)) (zeroed Symbol)))))
+(defn name-of [(prefix String) (n i64)] (-> String)
+  (let [(mut b) (str/StringBuilder::new (malloc-allocator))]
+    (str/format! (mut b) "{}{}" prefix n)
+    (as-str b)))
+(defn auxiliary! [(name String) (binding i64) (flags i64)] (-> i64)
+  (let [f (current) (mut s) (zeroed Symbol)]
+    (set! (.name s) name)
+    (set! (.binding s) binding)
+    (set! (.flags s) flags)
+    (push! (mut (.extra f)) s)
+    (- 0 (len (.extra f)))))
+(defn offset [(sec i64)] (-> i64)
+  (len (.bytes (section sec))))
+(defn define! [(id i64) (sec i64) (delta i64) (desc i64)] (-> void)
+  (reserve! id)
+  (let [s (symbol id)]
+    (unless (= (.section s) 0) (fail! "duplicate image symbol"))
+    (when (= (len (.name s)) 0) (set! (.name s) (name-of "scs" id)))
+    (set! (.section s) sec)
+    (set! (.offset s) (+ (offset sec) delta))
+    (set! (.desc s) desc)))
+(defn export! [(name String) (flags i64)] (-> void)
+  (define! (auxiliary! name DEFINED flags) DATA 0 0))
+(defn shared! [(id i64) (base bool) (prefix String)] (-> void)
+  (reserve! id)
+  (let [s (symbol id)]
+    (set! (.name s) (name-of prefix id))
+    (set! (.binding s) (if base DEFINED UNDEFINED))
+    (set! (.flags s) (if base PRIVATE 0))))
+
+;;; Components agree on the numbering of the entire shared prelude.
+;;; Only a relocation to one of those numbers requires an import. Both
+;;; the direct object writer and the textual assembler use this table.
+(defstruct Imports [(prefix String) (pending (ArrayList u8)) (linked bool)])
+(def IMPORTS (var-static u64 0))
+(defn imports [] (-> (ptr Imports)) (p/cast (ptr Imports) (get IMPORTS)))
+(defn begin-imports! [(prefix String)] (-> void)
+  (let [a (malloc-allocator) table (box! a Imports (zeroed Imports))]
+    (set! (.prefix table) prefix)
+    (set! (.pending table) (ArrayList::new [u8] a))
+    (set IMPORTS (p/cast u64 table))))
+(defn declare-import! [(id u32)] (-> void)
+  (let [table (imports) i (cast i64 id)]
+    (when (>= i (len (.pending table)))
+      (extend-zeroed! (mut (.pending table)) (- (+ i 1) (len (.pending table)))))
+    (set! (mut (.pending table)) i 1)))
+(defn use-import! [(id i64)] (-> void)
+  (when (and (!= (get IMPORTS) 0) (>= id 0))
+    (let [table (imports)]
+      (when (and (< id (len (.pending table))) (!= (get (.pending table) id) 0))
+        (set! (mut (.pending table)) id 0)
+        (set! (.linked table) true)
+        (if (active?) (shared! id false (.prefix table))
+            (println ".set scs{}, {}{}" id (.prefix table) id))))) 0)
+(defn assembly-ref! [(id u32)] (-> u32)
+  (use-import! (cast i64 id)) id)
+
+(defn word! [(sec i64) (value u64)] (-> void)
+  (le/u64! (mut (.bytes (section sec))) (p/cast i64 value)))
+(defn relocation! [(sec i64) (at i64) (id i64) (flags i64)] (-> void)
+  (use-import! id)
+  (push! (mut (.relocs (section sec))) (Reloc :at at :target id :flags flags)))
+(defn pointer! [(sec i64) (id i64) (delta u64)] (-> void)
+  (relocation! sec (offset sec) id POINTER)
+  (word! sec delta))
+(defn extern! [(name String)] (-> void)
+  (pointer! DATA (auxiliary! name UNDEFINED 0) 0))
+(defn root-table! [] (-> void)
+  (let [id (auxiliary! "sc_roots" LOCAL 0)]
+    (set! (.roots (current)) id)
+    (pointer! DATA id 0)))
+(defn object! [(sec i64) (id i64) (tag i64) (shared String)] (-> void)
+  (if (= shared "")
+      (define! (auxiliary! (name-of "sco" id) LOCAL 0) sec 0 0)
+      (define! (auxiliary! shared DEFINED PRIVATE) sec 0 WEAK-DEF))
+  (define! id sec tag ALT-ENTRY))
+(defn align-text! [(alignment i64)] (-> void)
+  (let [s (section TEXT)]
+    (while (!= (& (offset TEXT) (- alignment 1)) 0)
+      (le/u32! (mut (.bytes s)) 0xd503201f))))
+(defn procedure! [(id i64) (cert u64) (compact bool)] (-> void)
+  (align-text! (if compact 8 16))
+  (define! (auxiliary! (name-of "scproc" id) LOCAL 0) TEXT 0 0)
+  (unless compact (word! TEXT 0))
+  (word! TEXT cert)
+  (define! id TEXT 0 ALT-ENTRY))
+(defn instruction! [(word u32)] (-> void)
+  (le/u32! (mut (.bytes (section TEXT))) (cast i64 word)))
+(defn instructions! [(code (slice u8))] (-> void)
+  (extend! (mut (.bytes (section TEXT))) (data code) (len code)))
+(defn code-ref! [(at i64) (id i64) (kind i64)] (-> void)
+  (let [flags (cond (= kind asm/R-BRANCH26) BRANCH26
+                    (= kind asm/R-PAGE21) PAGE21
+                    (= kind asm/R-PAGEOFF12) PAGEOFF12
+                    :else (fail! "unsupported arm64 code relocation"))]
+    (relocation! TEXT at id flags)))
+(defn frame! [(id i64) (at u64) (length u64) (location i64)] (-> void)
+  (pointer! FRAMES id at)
+  (word! FRAMES length)
+  (pointer! FRAMES location 0))
+;;; One relocated entry and two names per run. Choose a single width
+;;; per group, preserving random access and binary search on sampled PCs.
+;;; AArch64 instructions are four bytes. Encode lengths minus one because
+;;; no source interval is empty. Width zero in an old image denotes 16.
+;;; See src/hopc/coil/stack-map.hh for the corresponding reader.
+(defn line-width [(at i64) (length i64) (line i64) (column i64) (base i64)] (-> i64)
+  (cond
+    (or (> at 0xffffffff) (> length 0xffffffff)) (fail! "stack interval exceeds the procedure address range")
+    (!= (& (| at length) 3) 0) 16
+    (and (< at 8192) (<= length 1024) (>= line base) (< (- line base) 64) (< column 128)) 4
+    (and (< at 262144) (<= length 262144) (< line 65536) (< column 65536)) 8
+    :else 16))
+(defn line-group! [(id i64) (file i64) (name i64) (line i64) (column i64) (count i64) (width i64)] (-> void)
+  (when (> count 0xffffffff) (fail! "too many stack intervals"))
+  (pointer! LINES id 0)
+  (pointer! LINES file 0)
+  (pointer! LINES name 0)
+  (let [s (section LINES)]
+    (le/u32! (mut (.bytes s)) line)
+    (le/u32! (mut (.bytes s)) column)
+    (le/u32! (mut (.bytes s)) count)
+    (le/u32! (mut (.bytes s)) width)))
+(defn line! [(at i64) (length i64) (line i64) (column i64) (base i64) (width i64)] (-> void)
+  (let [s (section LINES)]
+    (cond
+      (= width 4)
+        (le/u32! (mut (.bytes s))
+          (| (| (>> at 2) (<< (- (>> length 2) 1) 11)) (| (<< (- line base) 19) (<< column 25))))
+      (= width 8)
+        (do (le/u16! (mut (.bytes s)) (>> at 2))
+            (le/u16! (mut (.bytes s)) (- (>> length 2) 1))
+            (le/u16! (mut (.bytes s)) line)
+            (le/u16! (mut (.bytes s)) column))
+      :else
+        (do (le/u32! (mut (.bytes s)) at)
+            (le/u32! (mut (.bytes s)) length)
+            (le/u32! (mut (.bytes s)) line)
+            (le/u32! (mut (.bytes s)) column)))))
+(defn end-line-group! [] (-> void)
+  (le/align! (mut (.bytes (section LINES))) 8))
+
+;;; ld groups symbols as locals, exported definitions, then imports.
+;;; Relocations are kept in section order during generation and written
+;;; in descending address order, with the final symbol-table indices.
+(defn number! [(list (mut (ArrayList Symbol))) (binding i64)
+                (names (mut (ArrayList u8))) (start i64)] (-> i64)
+  (let [(mut n) start]
+    (for i (range 0 (len list))
+      (let [s (elem (mut list) i)]
+        (when (and (= (.binding s) binding) (!= (len (.name s)) 0))
+          (unless (= (= (.section s) 0) (= binding UNDEFINED))
+            (panic "invalid definition of {} in image" (.name s)))
+          (set! (.index s) n)
+          (set! n (+ n 1))
+          (set! (.strx s) (len names))
+          (le/text! (mut names) (.name s) 0)
+          (le/u8! (mut names) 0))))
+    n))
+(defn group! [(binding i64) (names (mut (ArrayList u8))) (start i64)] (-> i64)
+  (let [f (current)
+        end (number! (mut (.symbols f)) binding (mut names) start)]
+    (number! (mut (.extra f)) binding (mut names) end)))
+
+(defn write-symbols! [(out (mut (ArrayList u8))) (symbols (ArrayList Symbol)) (binding i64)] (-> void)
+  (for s symbols
+    (when (and (= (.binding s) binding) (!= (len (.name s)) 0))
+      (le/u32! (mut out) (.strx s))
+      (le/u8! (mut out) (| (.flags s) (cond (= binding LOCAL) 0x0e (= binding DEFINED) 0x0f :else 1)))
+      (le/u8! (mut out) (.section s))
+      (le/u16! (mut out) (.desc s))
+      (le/u64! (mut out) (if (= binding UNDEFINED) 0 (+ (.offset (section (.section s))) (.offset s)))))))
+
+(defn write-relocs! [(out (mut (ArrayList u8))) (s (ptr Section))] (-> void)
+  (let [(mut j) (len (.relocs s))]
+    (while (> j 0)
+      (set! j (- j 1))
+      (let [r (get (.relocs s) j) target (symbol (.target r))]
+        (when (= (.strx target) 0) (fail! "missing Mach-O relocation target"))
+        (le/u32! (mut out) (.at r))
+        (le/u32! (mut out) (| (.index target) (.flags r)))))))
+
+(defn header! [(out (mut (ArrayList u8))) (n i64) (start i64) (size i64)
+               (symoff i64) (names i64) (locals i64) (defined i64) (total i64)] (-> void)
+  (for w [0xfeedfacf 0x0100000c 0 1 4 (- start 32) 0x2000 0] (le/u32! (mut out) w))
+  ;; LC_SEGMENT_64 and section_64 records.
+  (le/u32! (mut out) 0x19)
+  (le/u32! (mut out) (+ 72 (* n 80)))
+  (le/text! (mut out) "" 16)
+  (for w [0 size start size] (le/u64! (mut out) w))
+  (for w [7 7 n 0] (le/u32! (mut out) w))
+  (for s (.sections (current))
+    (le/text! (mut out) (.name s) 16)
+    (le/text! (mut out) (.segment s) 16)
+    (le/u64! (mut out) (.offset s))
+    (le/u64! (mut out) (len (.bytes s)))
+    (for w [(+ start (.offset s)) (.align s) (.reloff s) (len (.relocs s)) (.flags s) 0 0 0]
+      (le/u32! (mut out) w)))
+  ;; LC_BUILD_VERSION, LC_SYMTAB and LC_DYSYMTAB.
+  (for w [0x32 24 1 0xb0000 0 0
+          2 24 symoff total (+ symoff (* total 16)) names
+          0xb 80 0 locals locals (- defined locals) defined (- total defined)]
+    (le/u32! (mut out) w))
+  (for _ (range 0 12) (le/u32! (mut out) 0)))
+
+;;; Write a complete, checked layout without building another in-memory
+;;; copy of the text, data, line table or strings. All relocations are
+;;; resolved before opening the destination, even on an invalid input.
+(defn write-part? [(w (ptr io/Writer)) (bytes (slice u8))] (-> bool)
+  (or (= (len bytes) 0)
+      (match (io/write-all w (p/cast (ptr i8) (data bytes)) (len bytes))
+        (Ok [n] (= n (len bytes))) (Err [_] false))))
+(defn write-image! [(f (ptr File)) (header (slice u8)) (tables (slice u8)) (names (slice u8))] (-> void)
+  (let [(mut file) (match (fs/open-file (malloc-allocator) (.path f)
+                            (| fs/O_WRONLY (| fs/O_CREAT fs/O_TRUNC)) fs/FILE_MODE_DEFAULT)
+                     (Ok [v] v) (Err [_] (fail! "cannot open AOT object")))
+        (mut writer) (zeroed io/Writer)
+        w (fs/File::writer (mut writer) (mut file))
+        (mut ok) (write-part? w header)]
+    (for s (.sections f)
+      (when ok
+        (le/align! (mut (.bytes s)) 8)
+        (set! ok (write-part? w (slice (.bytes s))))))
+    (set! ok (and ok (and (write-part? w tables) (write-part? w names))))
+    (match (fs/File::close (mut file))
+      (Ok [_] (unless ok (fail! "cannot write AOT object")))
+      (Err [_] (fail! "cannot close AOT object")))))
+
+(defn finish! [] (-> void)
+  (let [f (current) a (malloc-allocator) (mut out) (ArrayList::new [u8] a)
+        (mut header) (ArrayList::new [u8] a)
+        (mut names) (ArrayList::new [u8] a)
+        n (len (.sections f)) start (+ 232 (* 80 n)) (mut size) 0]
+    (for s (.sections f)
+      (set! (.offset s) size)
+      (set! size (& (+ (+ size (len (.bytes s))) 7) -8)))
+    (le/u8! (mut names) 0)
+    (let [locals (group! LOCAL (mut names) 0)
+          defined (group! DEFINED (mut names) locals)
+          total (group! UNDEFINED (mut names) defined)
+          (mut symoff) (+ start size)]
+      (le/align! (mut names) 8)
+      (for s (.sections f)
+        (when (> (len (.relocs s)) 0) (set! (.reloff s) symoff))
+        (set! symoff (+ symoff (* 8 (len (.relocs s))))))
+      (when (or (> (+ (+ symoff (* 16 total)) (len names)) 0xffffffff)
+                (> size 0x7fffffff) (> total 0xffffff))
+        (fail! "AOT object exceeds the Mach-O relocation range"))
+      (reserve! (mut header) start)
+      (header! (mut header) n start size symoff (len names) locals defined total)
+      (unless (= (len header) start) (fail! "invalid Mach-O header length"))
+      (reserve! (mut out) (+ (- symoff (+ start size)) (* 16 total)))
+      (for s (.sections f) (write-relocs! (mut out) s))
+      (unless (= (+ (+ start size) (len out)) symoff) (fail! "invalid Mach-O symbol table position"))
+      (for binding [LOCAL DEFINED UNDEFINED]
+        (write-symbols! (mut out) (.symbols f) binding)
+        (write-symbols! (mut out) (.extra f) binding))
+      (write-image! f (slice header) (slice out) (slice names)))))

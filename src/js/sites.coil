@@ -1,0 +1,109 @@
+;;; Source-directed calls. The target is captured before arguments. Even
+;;; for literal source, EvalAt tests the identity of the intrinsic after
+;;; all the argument expressions have run. A replacement sees the original
+;;; receiver, argument count and values, never the private environment.
+(module js.sites)
+(import "coil.arraylist" :use [ArrayList])
+(import "js.data" :as d)
+(import "coil.string" :as str)
+(import "coil.fs" :as fs)
+(import "coil.json" :as j)
+(import "hl.rt" :use [value-allocator])
+(import "js.pool" :as pool)
+(import "scheme.escape" :as esc)
+(import "js.grammar" :use [Node])
+(import "js.bind" :as b :use [Unit Scope fresh])
+(import "js.text" :use [kind kid fmt lit fail decoded strings buffer join])
+(import "js.emit" :use [U GLOBAL h1 h2 h4 h5 host boolean bind1 realm-bindings])
+(import "js.ops" :as op)
+(import "js.refs" :as ref)
+(import "js.expr" :as x)
+(import "js.evaluate" :as ev)
+(import "js.capture" :as cap)
+
+(defstruct Trial [(code String) (error String)])
+(defn try-source [(u (ptr Unit)) (syntax String) (params String) (body String) (layout String)] (-> Trial)
+  (let [previous (esc/message) buf (esc/push!)
+        trial (if (= (esc/_setjmp buf) 0)
+                (Trial :code (ev/translate syntax params body layout (.preserve-frames u)) :error "")
+                (Trial :code "#f" :error (cast String (esc/message))))]
+    (esc/pop!)
+    (set! (.message (esc/state)) previous)
+    trial))
+(defn wrapper [(code String)] (-> String)
+  (h4 op/Function (fmt "(lambda (ignored) {})" code) "0" "(vector \"\" js-undefined)" "8"))
+
+(defn apply-eval [(u (ptr Unit)) (s (ptr Scope)) (fn String) (receiver String)
+                  (values Node) (actuals (ArrayList String)) (spread bool)] (-> String)
+  (let [env (cap/pack u s values) (mut all) (strings)
+        literal (if (and (not spread) (> (len (.kids values)) 0)
+                         (case (kind (kid values 0)) "Str" true "TemplateFull" true false))
+                    (decoded (kid values 0)) (None [String]))
+        trial (match literal
+                   (Some [body] (try-source u (if (.strict s) "strict" "eval") "" body (.layout env)))
+                   (None [] (Trial :code "" :error "")))
+        compiled (.code trial)]
+    (push! (mut all) fn) (push! (mut all) receiver)
+    (when (= compiled "")
+      (push! (mut all) (boolean (.strict s)))
+      (push! (mut all) (.values env)))
+    (for item actuals (push! (mut all) item))
+    (unless (= compiled "")
+      (push! (mut all)
+        (if (= compiled "#f") (fmt "(vector #f {})" (lit (.error trial)))
+            (fmt "(vector {} #f 0)"
+              (wrapper (fmt "({} js-global {})" compiled (.values env)))))))
+    (host (cond spread op/SpreadEval (= compiled "") op/EvalCaptured :else op/EvalAt) all)))
+
+(defn direct [(u (ptr Unit)) (s (ptr Scope)) (callee Node) (args Node)] (-> String)
+  (let [target (ref/address u s callee) read (ref/read-ref u s target)
+        values (kid args 0) (mut parts) (strings)
+        spread (d/segments u s values false (mut parts))]
+    (ref/wrap target (apply-eval u s read (.base target) values parts spread))))
+
+;;; Register a producer of fresh functions, never a function instance.
+;;; The runtime performs ordinary lookup, conversions and constructor
+;;; dispatch. Only the resulting exact strings select a producer.
+(defn static-constructor [(u (ptr Unit)) (s (ptr Scope)) (n Node)] (-> void)
+  (block :done
+    (let [target (kid n 0)]
+      (when (or (.embedded u) (!= (kind target) "Ident") (!= (.text target) "Function")
+                (b/found? (b/lookup s "Function"))) (return-from :done 0)))
+    (let [args (.kids (kid (kid n 1) 0)) (mut params) (strings) (mut body) (cast String "")]
+      (for i (range 0 (len args))
+        (let [arg (get args i)]
+          (unless (or (= (kind arg) "Str") (= (kind arg) "TemplateFull")) (return-from :done 0))
+          (match (decoded arg)
+            (Some [part] (if (= (+ i 1) (len args)) (set! body part) (do (push! (mut params) part) 0)))
+            (None [] (return-from :done 0)))))
+      (let [formal (join params ",") key (fmt "{}:{}{}" (len formal) formal body)]
+        (match (get (.factories u) key) (Some [_] (return-from :done 0)) (None [] 0))
+        (set! (mut (.factories u)) key true)
+        (let [code (.code (try-source u "function" formal body ""))
+              factory (if (= code "#f") "#f" (b/constant u code))
+              construct (if (= code "#f") "#f" (wrapper (fmt "({} js-global js-undefined)" factory)))
+              realm (if (= code "#f") "#f"
+                      (fmt "(lambda (realm importer) {}{})" (realm-bindings) (wrapper (fmt "({} realm js-undefined)" factory))))]
+          (b/constant u (h5 op/SourceFactory "\"function\"" (lit formal) (lit body) construct realm)) 0)))))
+
+;;; The packager explicitly lists parsed Script sources in their owning
+;;; component. A declaration is mandatory, unlike speculative eval sites.
+(defn register-scripts [(u (ptr Unit)) (file String)] (-> void)
+  (let [a (value-allocator)
+        data (match (fs/read-text a file)
+               (Ok [s] s) (Err [_] (fail file "" 0 "could not read script sources")))
+        d (match (j/parse a data)
+            (Ok [doc] doc) (Err [_] (fail file "" 0 "invalid script source manifest")))
+        root (j/token d 0)]
+    (unless (j/is-array? root) (fail file "" 0 "expected an array of script sources"))
+    (for i (range 1 (+ 1 (j/child-count root)))
+      (let [item (j/token d i)]
+        (unless (j/is-string? item) (fail file "" 0 "expected a script source string"))
+        (let [body (match (j/string-decode a d item)
+                      (Ok [s] s) (Err [_] (fail file "" 0 "invalid script source string")))
+              code (ev/expression body false "" true true (pool/empty) (.preserve-frames u))
+              factory (b/constant u code)
+              construct (wrapper (fmt "({} js-global js-undefined)" factory))
+              realm (fmt "(lambda (realm importer) {}{})" (realm-bindings)
+                         (wrapper (fmt "({} realm importer)" factory)))]
+          (b/constant u (h5 op/SourceFactory "\"script\"" "\"\"" (lit body) construct realm)) 0)))))
