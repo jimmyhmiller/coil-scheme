@@ -3,7 +3,6 @@
 (import "scheme.expand" :as ex)
 (import "scheme.ast" :as a)
 (import "scheme.compile" :as comp)
-(import "scheme.emit" :as emit)
 (import "scheme.data" :as d)
 (import "scheme.runtime" :as rt)
 (import "scheme.objects" :as o)
@@ -88,7 +87,7 @@
   (unless (o/symbol? v) (esc/fail! "%host-links: expected a symbol"))
   (let [name (d/symbol-text v) (mut b) (str/StringBuilder::new (malloc-allocator))]
     (when (= 0 (len name)) (esc/fail! "%host-links: empty symbol"))
-    (for c name
+    (for [c name]
       (unless (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90))
                   (and (>= c 97) (<= c 122)) (= c 95))
         (esc/fail! "%host-links: invalid symbol")))
@@ -121,7 +120,7 @@
     (set! (.value-shift image) (o/fixnum-value shift))
     (set! (.shift host) (.value-shift image))
     (set! (.used host) (ArrayList::new [bool] (malloc-allocator)))
-    (for i (range 0 (o/vector-length slots))
+    (for [i (range 0 (o/vector-length slots))]
       (let [token (im/token!) entry (o/vector-ref slots i)
             ;; (leaf name) promises no Scheme allocation, no re-entry
             ;; and read-only operands with no VM access. A plain name makes no such claim.
@@ -152,7 +151,7 @@
     (set! (.targets t) (ArrayList::new [String] a))
     (set! (.shift host) (o/fixnum-value shift))
     (set! (.used host) (ArrayList::new [bool] a))
-    (for i (range 0 (o/vector-length slots))
+    (for [i (range 0 (o/vector-length slots))]
       (push! (mut (.targets t)) (link-name (o/vector-ref slots i)))
       (push! (mut (.used host)) false))) 0)
 
@@ -165,14 +164,14 @@
 (defn layout [(mask String) (host ex/HostUses) (part bool)] (-> Layout)
   (let [(mut result) (Layout :prelude "" :profiles (ArrayList::new [String] (malloc-allocator)))]
     (unless (= mask "")
-      (for bits (split mask ".")
+      (for [bits (split mask ".")]
         (when (= (len bits) 0) (esc/fail! "empty bundle bitmap"))
         (if (= (.prelude result) "") (set! (.prelude result) bits)
             (do (unless (and (.bundle host) (= (len bits) (len (.used host))))
                   (esc/fail! "wrong bundle host table size"))
                 (when (and part (> (len (.profiles result)) 0))
                   (esc/fail! "a bundle part requires a single host bitmap"))
-                (for existing (.profiles result)
+                (for [existing (.profiles result)]
                   (when (= existing bits) (esc/fail! "duplicate bundle host bitmap")))
                 (push! (mut (.profiles result)) bits))))
       (when (and (.bundle host) (= (len (.profiles result)) 0))
@@ -181,9 +180,9 @@
 
 (defn check-host! [(host (mut ex/HostUses)) (plan Layout)] (-> void)
   (when (> (len (.profiles plan)) 0)
-    (for i (range 0 (len (.used host)))
+    (for [i (range 0 (len (.used host)))]
       (let [(mut selected) false]
-        (for bits (.profiles plan)
+        (for [bits (.profiles plan)]
           (case (get bits i) 48 (do) 49 (set! selected true) (esc/fail! "invalid bundle host bit")))
         (when (and (not selected) (or (.all host) (get (.used host) i)))
           (esc/fail! "bundle prelude is missing a host operation"))
@@ -197,12 +196,12 @@
 (defn emit-dispatch! [(t Dispatch) (host ex/HostUses) (open bool) (layout Layout) (prefix String)] (-> void)
   (unless (= (.name t) "")
     (link-table! (.name t) false)
-    (for bits (.profiles layout)
+    (for [bits (.profiles layout)]
       (let [alias (profile-name prefix bits)]
         (if (mo/active?)
             (mo/define! (mo/auxiliary! alias mo/DEFINED mo/PRIVATE) mo/DATA 0 mo/ALT-ENTRY)
             (println ".private_extern {}\n.alt_entry {}\n{}:" alias alias alias))))
-    (for i (range 0 (len (.targets t)))
+    (for [i (range 0 (len (.targets t)))]
       (link-slot! (if (or open (.all host) (get (.used host) i)) (get (.targets t) i) "")))) 0)
 
 (defn host-links! [(ctx (ptr h/Ctx)) (forms (slice u64)) (part bool)
@@ -236,7 +235,7 @@
                 (when (im/emitting?)
                   (link-table! (link-name (o/car args)) false)
                   (let [slots (o/car (o/cdr args))]
-                    (for i (range 0 (o/vector-length slots))
+                    (for [i (range 0 (o/vector-length slots))]
                       (let [v (o/vector-ref slots i)]
                         (link-slot! (if (= v o/FALSE) "" (link-name v)))))))))))
       (set! n (+ n 1)))
@@ -347,24 +346,24 @@
 
 (defn values! [(xs (ArrayList u64))] (-> void)
   (im/quad! (len xs))
-  (for v xs (im/value! v)))
+  (for [v xs] (im/value! v)))
 
 ;;; Only macro definition environments (and their parents) can be
 ;;; referenced by later expansions. Drop the compiled procedures' scopes.
 (defn frames! [(w (ptr a/World)) (x (ptr ex/Expander))] (-> void)
   (let [im (im/current) (mut count) 0]
     (set! (mut (.frames im)) 0 0)
-    (for m (.macros x)
+    (for [m (.macros x)]
       (let [(mut i) (.env m)]
         (while (and (>= i 0) (not (contains? (.frames im) i)))
           (set! (mut (.frames im)) i 0)
           (set! i (.parent (a/frame w i))))))
-    (for i (range 0 (len (.frames w)))
+    (for [i (range 0 (len (.frames w)))]
       (when (contains? (.frames im) i)
         (set! (mut (.frames im)) i count)
         (set! count (+ count 1))))
     (im/quad! count)
-    (for i (range 0 (len (.frames w)))
+    (for [i (range 0 (len (.frames w)))]
       (when (contains? (.frames im) i)
         (let [f (a/frame w i) (mut j) (.last f)
               (mut ids) (ArrayList::new [i64] (malloc-allocator))]
@@ -388,7 +387,7 @@
 ;;; objects must fail to link, never silently address a different cell.
 (defn hash-part [(h u64) (text String)] (-> u64)
   (let [(mut key) h]
-    (for c text (set! key (primitive/imul (^ key (cast u64 c)) 1099511628211)))
+    (for [c text] (set! key (primitive/imul (^ key (cast u64 c)) 1099511628211)))
     key))
 (defn shared-prefix [(mask String) (dispatch Dispatch) (host ex/HostUses)] (-> String)
   (if (= mask "") "_scheme_shared_"
@@ -397,7 +396,7 @@
         ;; Equal demand bits must refer to the same numbered operations.
         (when (.bundle host)
           (set! key (hash-part (^ key (cast u64 (.shift host))) (.name dispatch)))
-          (for name (.targets dispatch)
+          (for [name (.targets dispatch)]
             (set! key (hash-part (primitive/imul key 1099511628211) name))))
         (str/format! (mut b) "_scheme_shared_{}_" key)
         (finish! (mut b)))))
@@ -405,12 +404,12 @@
 (defn share-prelude! [(vm (ptr boot/Vm)) (mask String) (dispatch Dispatch)] (-> String)
   (let [ctx (.ctx vm) im (im/current) prefix (shared-prefix mask dispatch (.host (.x vm)))]
     (im/symbol! (primitive/cast u64 (.sa-slot (.compiler vm))))
-    (for cell (.cells ctx)
+    (for [cell (.cells ctx)]
       (im/symbol! cell)
       (let [v (o/cell-value cell)]
         (when (or (o/object? v) (o/pair? v)) (im/symbol! v))))
     (unless (im/emitting?) (mo/begin-imports! prefix))
-    (for v (.ids im)
+    (for [v (.ids im)]
       (let [id (im/symbol! v)]
         (cond
           (not (im/emitting?)) (mo/declare-import! id)
@@ -424,8 +423,8 @@
 
 (defn guards! [(ctx (ptr h/Ctx)) (first i64)] (-> void)
     (im/quad! (.guard-count ctx))
-    (for i (range 1 (.guard-count ctx)) (im/raw! (load (index (.guards ctx) i))))
-    (for cell (.guard-head ctx)
+    (for [i (range 1 (.guard-count ctx))] (im/raw! (load (index (.guards ctx) i))))
+    (for [cell (.guard-head ctx)]
       (match (get (.guard-head ctx) cell)
         (Some [head]
           (let [(mut j) head]
@@ -440,7 +439,7 @@
 
 (defn actions! [(im (ptr im/Image)) (first i64)] (-> void)
   (im/quad! (- (len (.actions im)) first))
-  (for i (range first (len (.actions im)))
+  (for [i (range first (len (.actions im)))]
     (let [action (get (.actions im) i)]
       (im/value! (.cell action))
       (im/value! (.value action)))))
@@ -448,7 +447,7 @@
 (defn save-part! [(vm (ptr boot/Vm)) (cells i64) (actions i64) (guards i64)
                   (objects i64) (name (slice u8)) (profile String)] (-> void)
   (when (= (len name) 0) (esc/fail! "empty bundle symbol"))
-  (for c name
+  (for [c name]
     (unless (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90))
                 (and (>= c 97) (<= c 122)) (= c 95))
       (esc/fail! "invalid bundle symbol")))
@@ -459,7 +458,7 @@
           (mo/export! (as-str b) mo/PRIVATE))
         (println ".data\n.p2align 3\n.private_extern _scheme_component_{}\n_scheme_component_{}:" name name))
     (im/quad! (- (len (.cells ctx)) cells))
-    (for i (range cells (len (.cells ctx))) (im/value! (get (.cells ctx) i)))
+    (for [i (range cells (len (.cells ctx)))] (im/value! (get (.cells ctx) i)))
     (guards! ctx guards)
     (actions! im actions)
     ;; Even a self-contained component must reject a different layout.
@@ -477,7 +476,7 @@
     (im/quad! (.rt-count ctx))
     (let [tramp (load (.rt-table ctx))]
       (if (= tramp 0) (im/quad! 0) (im/pointer! tramp)))
-    (for i (range 1 (.rt-count ctx))
+    (for [i (range 1 (.rt-count ctx))]
       (match (get (.routines im) (load (index (.rt-table ctx) i)))
         (Some [name] (if (mo/active?) (mo/extern! name) (println ".quad {}" name)))
         (None [] (esc/fail! "missing external name for runtime routine"))))
@@ -491,10 +490,10 @@
     (let [im (im/current) ctx (.ctx vm)]
       (unless (and (.leaf im) (> (.rt-count ctx) 0) (= (load (.rt-table ctx)) 0))
         (return-from :done false))
-      (for i (range 1 (.rt-count ctx))
+      (for [i (range 1 (.rt-count ctx))]
         (unless (contains? (.leaf-targets im) (load (index (.rt-table ctx) i)))
           (return-from :done false)))
-      (for action (.actions im)
+      (for [action (.actions im)]
         (when (!= (.cell action) 0) (return-from :done false)))
       true)))
 
@@ -502,7 +501,7 @@
   (if (mo/active?) (mo/export! "_scheme_image" 0) (println ".globl _scheme_image\n_scheme_image:"))
   (runtime-table! (.ctx vm))
   (im/quad! (len (.actions (im/current))))
-  (for action (.actions (im/current)) (im/value! (.value action)))
+  (for [action (.actions (im/current))] (im/value! (.value action)))
   (im/objects! 0))
 
 (defn save! [(vm (ptr boot/Vm)) (open bool)] (-> void)
@@ -532,7 +531,7 @@
     ; Only an open environment can look up otherwise unreferenced cells
     ; by name. All other cells become live through generated relocations,
     ; startup actions, continuation state, guards or object fields.
-    (when open (for cell (.cells ctx) (im/symbol! cell)))
+    (when open (for [cell (.cells ctx)] (im/symbol! cell)))
     (guards! ctx 1)
     (if (get im/BUNDLE) (if (mo/active?) (mo/extern! "_scheme_components") (println ".quad _scheme_components")) (im/quad! 0))
     (actions! im 0)
@@ -551,37 +550,37 @@
       (values! (.nary-cells x))
       (values! (.arity-cells x))
       (im/quad! (len (.globals w)))
-      (for g (.globals w)
+      (for [g (.globals w)]
         (im/value! (d/string-from-utf8! ctx true (.name g)))
-        (for sym (.table g)
+        (for [sym (.table g)]
           (match (get (.table g) sym)
             (Some [b] (im/value! sym) (binding! b))
             (None [] (do))))
         (im/quad! 0))
       (frames! w x)
       (im/quad! (len (.macros x)))
-      (for m (.macros x)
+      (for [m (.macros x)]
         (values! (.literals m)) (values! (.patterns m)) (values! (.templates m))
         (im/value! (.ellipsis m))
         (im/quad! (im/frame-id (.env m))))
       (im/quad! (len (.library-names x)))
-      (for i (range 0 (len (.library-names x)))
+      (for [i (range 0 (len (.library-names x)))]
         (im/value! (d/string-from-utf8! ctx true (get (.library-names x) i)))
         (im/quad! (get (.library-globals x) i))
         (let [exports (get (.library-exports x) i)]
           (im/quad! (len (load exports)))
-          (for e (load exports) (im/value! (.name e)) (binding! (.binding e))))))
+          (for [e (load exports)] (im/value! (.name e)) (binding! (.binding e))))))
     (im/objects! 0)
     ; The transitive object walk has now assigned an ID to every live
     ; cell. Emit just those GC roots, in their original allocation order.
     (if (mo/active?) (mo/define! (.roots (mo/current)) mo/DATA 0 0) (println "sc_roots:"))
     (let [(mut live) 0]
-      (for cell (.cells ctx) (when (contains? (.ids im) cell) (set! live (+ live 1))))
+      (for [cell (.cells ctx)] (when (contains? (.ids im) cell) (set! live (+ live 1))))
       (im/quad! live)
-      (for cell (.cells ctx) (when (contains? (.ids im) cell) (im/value! cell))))
+      (for [cell (.cells ctx)] (when (contains? (.ids im) cell) (im/value! cell))))
     ; Include only interned names reachable from code or metadata. An
     ; uninterned symbol with identical spelling stays distinct.
-    (for key (.symbols ctx)
+    (for [key (.symbols ctx)]
       (match (get (.symbols ctx) key)
         (Some [v] (when (contains? (.ids im) v) (im/value! v)))
         (None [] (do))))
@@ -615,36 +614,12 @@
   (println "#define SC_UNDEFINED {}" o/UNDEFINED)
   (println "#define SC_EOF {}" o/EOF)
   (println "#define SC_KIND_STRING {}" o/KIND-STRING)
-  (println "#define SC_KIND_HOST_ROPE {}" o/KIND-HOST-ROPE)
-  (println "#define SC_ROPE_WORDS {}" (o/words-of o/KIND-HOST-ROPE 0))
-  (println "#define SC_KIND_HOST_SLICE {}" o/KIND-HOST-SLICE)
-  (println "#define SC_KIND_HOST_EXTERNAL_STRING {}" o/KIND-HOST-EXTERNAL-STRING)
-  (println "#define SC_EXTERNAL_STRING_WORDS {}" (o/words-of o/KIND-HOST-EXTERNAL-STRING 0))
-  (println "#define SC_KIND_HOST_CAPTURES {}" o/KIND-HOST-CAPTURES)
-  (println "#define SC_KIND_HOST_PRIVATE {}" o/KIND-HOST-PRIVATE)
-  (println "#define SC_PRIVATE_WORDS {}" (o/words-of o/KIND-HOST-PRIVATE 0))
-  (println "#define SC_SLICE_WORDS {}" (o/words-of o/KIND-HOST-SLICE 0))
-  (println "#define SC_SLICE_MIN {}" emit/SLICE-MIN)
-  (println "#define SC_ROPE_MIN {}" emit/ROPE-MIN)
   (println "#define SC_KIND_VECTOR {}" o/KIND-VECTOR)
   (println "#define SC_KIND_BIGNUM {}" o/KIND-BIGNUM)
   (println "#define SC_KIND_FLONUM {}" o/KIND-FLONUM)
   (println "#define SC_KIND_CLOSURE {}" o/KIND-CLOSURE)
-  (println "#define SC_KIND_HOST_OBJECT {}" o/KIND-HOST-OBJECT)
-  (println "#define SC_KIND_REGEXP_GUARD {}" o/KIND-REGEXP-GUARD)
-  (println "#define SC_REGEXP_GUARD_WORDS {}" (o/words-of o/KIND-REGEXP-GUARD 0))
-  (println "#define SC_KIND_ARRAY_GUARD {}" o/KIND-ARRAY-GUARD)
-  (println "#define SC_ARRAY_GUARD_WORDS {}" (o/words-of o/KIND-ARRAY-GUARD 0))
-  (println "#define SC_KIND_HOST_EXCEPTION {}" o/KIND-HOST-EXCEPTION)
-  (println "#define SC_KIND_CLASS_PLAN {}" o/KIND-CLASS-PLAN)
-  (println "#define SC_CLASS_PLAN_WORDS {}" (o/words-of o/KIND-CLASS-PLAN 0))
-  (println "#define SC_KIND_HOST_ITERATION {}" o/KIND-HOST-ITERATION)
-  (println "#define SC_ITERATION_WORDS {}" (o/words-of o/KIND-HOST-ITERATION 0))
-  (println "#define SC_KIND_HOST_CACHE {}" o/KIND-HOST-CACHE)
-  (println "#define SC_CACHE_WORDS {}" (o/words-of o/KIND-HOST-CACHE 0))
   (println "#define SC_FLAG_NEGATIVE {}" o/FLAG-NEGATIVE)
   (println "#define SC_FLAG_IMMUTABLE {}" o/FLAG-IMMUTABLE)
-  (println "#define SC_HOST_DATA {}" o/HOST-OBJECT-DATA)
   (println "#define SC_KIND_BYTEVECTOR {}" o/KIND-BYTEVECTOR)
   (println "#define SC_CLOSURE_CODE {}" o/CLOSURE-CODE)
   (println "#define SC_CTX_NATIVE_LIMIT {}" h/CTX-NATIVE-LIMIT)

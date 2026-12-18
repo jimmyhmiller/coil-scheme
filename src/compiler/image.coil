@@ -97,7 +97,7 @@
 (defn literal-name [(v u64)] (-> String)
   (let [(mut b) (str/StringBuilder::new (malloc-allocator))]
     (str/format! (mut b) "_scheme_literal_{}_" (o/header-of v))
-    (for i (range 0 (o/string-length v))
+    (for [i (range 0 (o/string-length v))]
       (let [ch (cast i64 (o/string-ref v i))]
         (if (or (and (>= ch 48) (<= ch 57)) (and (>= ch 65) (<= ch 90)) (and (>= ch 97) (<= ch 122)))
             (push! (mut b) (cast u8 ch))
@@ -110,12 +110,12 @@
 (defn string-id! [(im (ptr Image)) (v u64)] (-> u32)
   (block :found
     (let [n (o/string-length v) (mut key) (: 14695981039346656037 u64)]
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (set! key (primitive/imul (^ key (cast u64 (o/string-ref v i))) 1099511628211)))
       (match (get (.strings im) key)
         (Some [prev]
           (when (= n (o/string-length prev))
-            (for i (range 0 n)
+            (for [i (range 0 n)]
               (unless (= (o/string-ref v i) (o/string-ref prev i))
                 (return-from :found (new-id! im v))))
             (match (get (.ids im) prev)
@@ -165,7 +165,7 @@
 ;;; clears exactly the omitted registers and falls through to the body.
 ;;; These are raw C ABI functions, never Scheme closure entry points.
 (defn reserve-helper! [(prim i64)] (-> void)
-  (for count (range 1 7)
+  (for [count (range 1 7)]
     (let [token (token!)]
       (set! (mut (.helpers (current))) (+ (* 8 prim) count) (symbol! token)))))
 
@@ -183,7 +183,7 @@
             (do (mo/align-text! 16)
                 (mo/define! (mo/auxiliary! (mo/name-of "scprim" (cast i64 id)) mo/LOCAL 0) mo/TEXT 0 0))
             (println ".text\n.p2align 4\nscprim{}:" id))
-        (for count (range 1 8)
+        (for [count (range 1 8)]
           (let [label (if (= count 7) id (helper-id helper count))]
             (if (mo/active?) (mo/define! (cast i64 label) mo/TEXT 0 mo/ALT-ENTRY)
                 (println ".alt_entry scs{}\nscs{}:" label label))
@@ -257,10 +257,10 @@
       (println "b scs{}" (mo/assembly-ref! id))))
 
 (defn emit-tails! [] (-> void)
-  (for tail (.tails (current))
+  (for [tail (.tails (current))]
     (when (.shared tail)
       (entry-label! (.id tail) false)
-      (for i (range 0 (.size tail)) (entry-word! (get (.words tail) i)))
+      (for [i (range 0 (.size tail))] (entry-word! (get (.words tail) i)))
       (if (< (.target tail) 0) (entry-word! 0xd65f03c0)
           (entry-jump! (cast u32 (.target tail)))))) 0)
 
@@ -268,7 +268,7 @@
   (unless (and (= (% top 8) 0) (>= top 0) (< top 32768))
     (panic "scheme: unencodable root frontier offset"))
   (let [publish (arm/word-of arm/STR 1 0 (/ top 8) 0 0)]
-    (for idx (range 0 (len (.host-entries (current))))
+    (for [idx (range 0 (len (.host-entries (current))))]
       (let [entry (get (.host-entries (current)) idx) id (.id entry) op (arm/word-of arm/MOVZ 1 1 (.operation entry) 0 0)]
         (when (!= (.arg entry) 0)
           (entry-label! (.arg-id entry) false)
@@ -323,7 +323,7 @@
 (defn value! [(v u64)] (-> void)
   (if (or (o/object? v) (o/pair? v)) (pointer! v) (raw! v)))
 
-;;; A procedure usually references many positions in one JS function.
+;;; A procedure usually references many positions in one source function.
 ;;; Plain six-field sites can share their file and function metadata.
 ;;; Keep the full vector format for inlined chains and custom locations.
 (defn coordinate? [(v u64)] (-> bool)
@@ -452,7 +452,7 @@
                 (object-field! (mut lines) sec 1 true (o/cdr v) (or (o/object? (o/cdr v)) (o/pair? (o/cdr v)))))
             (let [hdr (o/header-of v) start (o/value-start hdr) n (o/object-words hdr)
                   end (+ start (o/value-words hdr))]
-              (for j (range 0 n)
+              (for [j (range 0 n)]
                 (let [raw (load (index (o/object-address v) j))
                       cell (and (= j 1) (o/cell? v))
                       word (cond (and (= j 2) (o/alias? v)) (o/fixnum (frame-id (o/fixnum-value raw)))

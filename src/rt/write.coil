@@ -41,9 +41,9 @@
       (push! (mut spine) x)
       (if (o/pair? x)
           (do (find-labels! p (o/car x)) (set! x (o/cdr x)))
-          (do (for i (range 0 (o/vector-length x)) (find-labels! p (o/vector-ref x i)))
+          (do (for [i (range 0 (o/vector-length x))] (find-labels! p (o/vector-ref x i)))
               (set! x o/NULL))))
-    (for y spine (when (= (get-or (.seen p) y 0) 1) (set! (mut (.seen p)) y 2)))
+    (for [y spine] (when (= (get-or (.seen p) y 0) 1) (set! (mut (.seen p)) y 2)))
     (free! (mut spine))))
 
 ;;; Whether `x` has been reached before, marking it for a label if it must have one.
@@ -88,9 +88,9 @@
 
 (defn write-string! [(p (ptr Printer)) (s u64)] (-> void)
   (if (= (.mode p) MODE-DISPLAY)
-      (for i (range 0 (o/string-length s)) (d/encode! (mut (.sb p)) (cast i64 (o/string-ref s i))))
+      (for [i (range 0 (o/string-length s))] (d/encode! (mut (.sb p)) (cast i64 (o/string-ref s i))))
       (do (push! (mut (.sb p)) #\")
-          (for i (range 0 (o/string-length s))
+          (for [i (range 0 (o/string-length s))]
             (let [cp (cast i64 (o/string-ref s i))]
               (cond (= cp 34) (push-str! (mut (.sb p)) "\\\"")
                     (= cp 92) (push-str! (mut (.sb p)) "\\\\")
@@ -106,7 +106,7 @@
 (defn needs-bars? [(text (slice u8))] (-> bool)
   (or (= (len text) 0)
       (block :check
-        (for c text
+        (for [c text]
           (when (or (<= c 32) (= c #\() (= c #\)) (= c #\") (= c #\;) (= c #\|) (= c #\') (= c #\`) (= c #\,) (= c #\\))
             (return-from :check true)))
         (let [c (get text 0)]
@@ -123,7 +123,7 @@
   (let [text (d/symbol-text sym)]
     (if (and (!= (.mode p) MODE-DISPLAY) (needs-bars? text))
         (do (push! (mut (.sb p)) #\|)
-            (for c text (cond (= c #\|) (push-str! (mut (.sb p)) "\\|")
+            (for [c text] (cond (= c #\|) (push-str! (mut (.sb p)) "\\|")
                               (= c #\\) (push-str! (mut (.sb p)) "\\\\")
                               :else (push! (mut (.sb p)) c)))
             (push! (mut (.sb p)) #\|))
@@ -153,13 +153,13 @@
           (= k o/KIND-VECTOR)
             (unless (label! p v)
               (push-str! (mut (.sb p)) "#(")
-              (for i (range 0 (o/vector-length v))
+              (for [i (range 0 (o/vector-length v))]
                 (when (> i 0) (push! (mut (.sb p)) #\space))
                 (print! p (o/vector-ref v i)))
               (push! (mut (.sb p)) #\)))
           (= k o/KIND-BYTEVECTOR)
             (do (push-str! (mut (.sb p)) "#u8(")
-                (for i (range 0 (o/bytevector-length v))
+                (for [i (range 0 (o/bytevector-length v))]
                   (when (> i 0) (push! (mut (.sb p)) #\space))
                   (str/format! (mut (.sb p)) "{}" (o/bytevector-ref v i)))
                 (push! (mut (.sb p)) #\)))

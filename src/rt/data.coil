@@ -73,7 +73,7 @@
     (if (<= count 16)
         (let [dst (index (o/string-data to) at)
               src (index (o/string-data from) start)]
-          (for i (range 0 count) (store! (index dst i) (load (index src i)))))
+          (for [i (range 0 count)] (store! (index dst i) (load (index src i)))))
         (h/copy-bytes! (primitive/cast (ptr u8) (index (o/string-data to) at))
                        (primitive/cast (ptr u8) (index (o/string-data from) start))
                        (* 4 count)))))
@@ -88,7 +88,7 @@
 
 (defn string-of-codes! [(ctx (ptr h/Ctx)) (immortal bool) (codes (slice u32))] (-> u64)
   (let [s (object! ctx immortal o/KIND-STRING (len codes))]
-    (for i (range 0 (len codes)) (o/string-set! s i (get codes i)))
+    (for [i (range 0 (len codes))] (o/string-set! s i (get codes i)))
     s))
 
 (defn string-from-utf8! [(ctx (ptr h/Ctx)) (immortal bool) (text (slice u8))] (-> u64)
@@ -105,14 +105,14 @@
 ;;; The string's text as UTF-8, in memory the caller owns.
 (defn utf8-of [(s u64)] (-> (slice u8))
   (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
-    (for i (range 0 (o/string-length s)) (encode! (mut sb) (cast i64 (o/string-ref s i))))
+    (for [i (range 0 (o/string-length s))] (encode! (mut sb) (cast i64 (o/string-ref s i))))
     (finish! (mut sb))))
 
 ;;; ---- symbols ----
 
 (defn hash-text [(text (slice u8))] (-> u64)
   (let [(mut hsh) (: 14695981039346656037 u64)]
-    (for b text (set! hsh (primitive/imul (^ hsh (cast u64 b)) 1099511628211)))
+    (for [b text] (set! hsh (primitive/imul (^ hsh (cast u64 b)) 1099511628211)))
     hsh))
 
 ;;; The symbol whose name is `text`: the same one every time.
@@ -143,7 +143,7 @@
         src (o/string-data s)
         (mut ascii) true]
     (clear! (mut (.sym-buf ctx)))
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [cp (load (index src i))]
         (if (< cp 128)
             (push! (mut (.sym-buf ctx)) (cast u8 cp))
@@ -189,7 +189,7 @@
   (let [mark (h/root-mark ctx)
         (mut i) (- (len xs) 1)
         acc (h/protect! ctx o/NULL)]
-    (for x xs (h/protect! ctx x))
+    (for [x xs] (h/protect! ctx x))
     (while (>= i 0)
       (h/set-protected! ctx acc (pair! ctx immortal (h/protected ctx (+ acc 1 i)) (h/protected ctx acc)))
       (set! i (- i 1)))
@@ -204,7 +204,7 @@
     (o/pair? v) (let [a (freeze! ctx (o/car v)) dd (freeze! ctx (o/cdr v))] (h/immortal-pair! ctx a dd))
     (o/vector? v)
       (let [out (h/immortal-object! ctx o/KIND-VECTOR (o/vector-length v) o/FLAG-IMMUTABLE)]
-        (for i (range 0 (o/vector-length v)) (o/vector-set! out i (freeze! ctx (o/vector-ref v i))))
+        (for [i (range 0 (o/vector-length v))] (o/vector-set! out i (freeze! ctx (o/vector-ref v i))))
         out)
     :else
       ; Anything else (strings, numbers, bytevectors…) copied word for word.
@@ -212,6 +212,6 @@
             n (o/object-words h)
             p (h/immortal-words! ctx n)
             src (o/object-address v)]
-        (for i (range 0 n) (store! (index p i) (load (index src i))))
+        (for [i (range 0 n)] (store! (index p i) (load (index src i))))
         (store! p (| h o/FLAG-IMMUTABLE))
         (o/object-value p))))

@@ -40,185 +40,8 @@
 
 (defstruct Spec [(runtime (slice u8)) (prims (ArrayList Prim)) (exprs (ArrayList Expr)) (kids (ArrayList i64)) (path (slice u8))])
 
-;;; The operations, and which of each one's arguments are numbers known when
-;;; the compiler runs (i) rather than values (v).
-(defn op-shape [(name (slice u8))] (-> (slice u8))
-  (cond
-    (= name "host-enumerated") "vvvvvi"
-    (= name "host-keys") "vvvi"
-    (= name "host-invoke") "vvvvvvv"
-    (= name "host-inherits") "vv"
-    (= name "host-checked-inherits") "vv"
-    (= name "host-quote") "v"
-    (= name "host-decimal") "v"
-    (or (= name "f-trunc-bits") (= name "f-floor-js") (= name "f-clamp-u8") (= name "f-js-int32")) "v"
-    (= name "host-class") "v"
-    (= name "host-view-data") "v"
-    (= name "host-vector-map") "vvvvvvvvvvvv"
-    (= name "host-map-access") "vvvvi"
-    (or (= name "host-f64-box") (= name "host-f32-box")) "vv"
-    (= name "host-f32-write") "vvv"
-    (= name "host-read") "vv"
-    (= name "host-write") "vvv"
-    (= name "host-slot") "vv"
-    (= name "host-step-field") "vvvv"
-    (= name "host-concat") "vvvvvvv"
-    (= name "host-path") "vvv"
-    (= name "host-field-unit") "vvvvv"
-    (= name "host-commit-fields") "vvvvvvvvvvvvvv"
-    (= name "host-transition") "vvv"
-    (= name "host-slot!") "vvv"
-    (= name "host-computed") "vvviv"
-    (= name "host-regexp-literal") "v"
-    (= name "host-blank") "vvi"
-    (= name "host-literal") "ivvvvvv"
-    (= name "host-old-literal") "vvvvvvv"
-    (= name "host-wide-literal") "vvvvvvvvvvvvvvvv"
-    (= name "host-push") "vv"
-    (= name "host-index-load") "vv"
-    (= name "host-index-store") "vvv"
-    (= name "host-output") "vv"
-    (= name "host-array-chain?") "vv"
-    (= name "host-array-iterator?") "v"
-    (= name "host-string-iterator?") "v"
-    (= name "host-spread-length") "v"
-    (= name "host-array-species?") "v"
-    (= name "host-spread-array") "vv"
-    (= name "host-copy-record") "vvv"
-    (= name "host-append-spread") "vvvi"
-    (= name "host-open-iterator") "vvv"
-    (= name "host-iterator-step") "vvv"
-    (= name "host-generator-enter") "vv"
-    (= name "host-generator-leave") "vvv"
-    (= name "host-units") "v"
-    (= name "host-code-point") "vv"
-    (= name "host-close-iterator") "vvv"
-    (= name "host-index-vector?") "vvv"
-    (= name "host-integer-vector?") "vvi"
-    (= name "host-boolean-vector?") "vv"
-    (= name "host-dense-elements?") "vvi"
-    (= name "host-array") "ivvvvv"
-    (= name "host-empty-array") "vv"
-    (= name "host-filled-array") "vvv"
-    (= name "host-array-protos?") "vv"
-    (= name "host-resize-array") "vv"
-    (= name "host-search") "vvii"
-    (= name "host-extract") "vvvvi"
-    (= name "host-replace-unit") "vvv"
-    (= name "host-plain-exec?") "vvi"
-    (= name "host-reject-prefixes") "vvvvvv"
-    (= name "host-regexp-reject?") "vv"
-    (= name "host-regexp-test") "vv"
-    (= name "host-regexp-result") "vvvvv"
-    (= name "host-regexp-search") "vv"
-    (= name "host-function") "vvvvvv"
-    (= name "ld") "vi"
-    (= name "buffered-char") "vv"
-    (= name "buffer-ascii!") "vv"
-    (or (= name "ld32") (= name "ld32s")) "vi"
-    (or (= name "ld16") (= name "ld16s")) "vi"
-    (or (= name "ld8") (= name "ld8s")) "vi"
-    (= name "st!") "viv"
-    (= name "st-wb!") "vviv"
-    (= name "st-wb-old!") "vviv"
-    (= name "st32!") "viv"
-    (= name "st16!") "viv"
-    (= name "st8!") "viv"
-    (= name "add") "vv"
-    (= name "sub") "vv"
-    (= name "mul") "vv"
-    (= name "band") "vv"
-    (= name "bor") "vv"
-    (= name "bxor") "vv"
-    (= name "shl") "vv"
-    (= name "sar") "vv"
-    (= name "shr") "vv"
-    (= name "popcnt") "v"
-    (= name "eq") "vv"
-    (= name "ne") "vv"
-    (= name "lt") "vv"
-    (= name "le") "vv"
-    (= name "gt") "vv"
-    (= name "ge") "vv"
-    (= name "ult") "vv"
-    (= name "ule") "vv"
-    (= name "select") "vvv"
-    (= name "bool") "v"
-    (= name "flonums!") "vv"
-    (= name "compnums!") "vv"
-    (= name "f-add") "vv"
-    (= name "f-sub") "vv"
-    (= name "f-mul") "vv"
-    (= name "f-div") "vv"
-    (= name "f-add-if") "vv"
-    (= name "f-add-fi") "vv"
-    (= name "f-sub-if") "vv"
-    (= name "f-sub-fi") "vv"
-    (= name "f-mul-if") "vv"
-    (= name "f-mul-fi") "vv"
-    (= name "js-extreme") "vvii"
-    (= name "js-float-cmp") "vvii"
-    (= name "f-div-ii") "vv"
-    (= name "f-div-if") "vv"
-    (= name "f-div-fi") "vv"
-    (= name "f-from-fixnum") "v"
-    (= name "f-abs") "v"
-    (= name "f-neg") "v"
-    (= name "f-sqrt") "v"
-    (= name "f-lt") "vv"
-    (= name "f-le") "vv"
-    (= name "f-gt") "vv"
-    (= name "f-ge") "vv"
-    (= name "f-eq") "vv"
-    (= name "f-eq-if") "vv"
-    (= name "f-eq-zero") "v"
-    (= name "f-gt-zero") "v"
-    (= name "f-lt-zero") "v"
-    (= name "f-ge-zero") "v"
-    (= name "c-add") "vv"
-    (= name "c-sub") "vv"
-    (= name "c-mul") "vv"
-    (= name "alloc-compnum") "vv"
-    (= name "alloc-vector") "vv"
-    (= name "addo") "vv"
-    (= name "subo") "vv"
-    (= name "mulo") "vv"
-    (= name "alloc-pair") "vv"
-    (= name "alloc-values2") "vv"
-    (= name "string-equal-fast") "vv"
-    (= name "string-cmp-fast") "vv"
-    (= name "memq-fast") "vv"
-    (= name "length-fast") "v"
-    (= name "in-bailout?") ""
-    (= name "gc-count") ""
-    (= name "append-vectors") "vv"
-    (= name "append-strings") "vv"
-    (= name "copy-subvector") "vvv"
-    (= name "assq-fast") "vv"
-    (= name "non-number-object?") "v"
-    (= name "header") "v"
-    (= name "untag-obj") "v"
-    (= name "untag-pair") "v"
-    (= name "length") "v"
-    (= name "in-bounds?") "vv"
-    (= name "rt-depth-known?") "v"
-    (= name "ancestor-at-depth") "vv"
-    (= name "kind-is") "vi"
-    (= name "sdiv") "vv"
-    (= name "srem") "vv"
-    (= name "mutable-kind-is") "vi"
-    (= name "ctx") ""
-    (= name "in-heap?") "v"
-    (= name "in-nursery?") "v"
-    (= name "in-old?") "v"
-    (= name "fixnum?") "v"
-    (= name "pair?") "v"
-    (= name "object?") "v"
-    (= name "char?") "v"
-    (= name "both-fixnums?") "vv"
-    (= name "truthy") "v"
-    (= name "do") ""
-    :else "?"))
+(import "slang.operations" :as ops :use [op-shape])
+(import "slang.standard" :as standard)
 
 (defn upper? [(s (slice u8))] (-> bool)
   (and (> (len s) 0) (>= (get s 0) #\A) (<= (get s 0) #\Z)))
@@ -247,7 +70,7 @@
                 (unless (or (= name "do") (= (len args) (len (op-shape name))))
                   (t/die (mut c) tok "the wrong number of arguments for this operation"))
                 (let [first (len (.kids s))]
-                  (for x args (push! (mut (.kids s)) x))
+                  (for [x args] (push! (mut (.kids s)) x))
                   (push! (mut (.exprs s)) (Expr :kind E-CALL :name name :num 0 :first first :count (len args) :line (.line tok) :col (.col tok)))
                   (- (len (.exprs s)) 1)))
               (let [kind (cond (>= (t/index-of params name) 0) E-PARAM
@@ -315,7 +138,7 @@
 (defn int [(n i64)] (-> (slice u8)) (t/int-text n))
 
 (defn cat [(parts (slice (slice u8)))] (-> (slice u8))
-  (let [(mut out) ""] (for p parts (set! out (t/cat2 out p))) out))
+  (let [(mut out) ""] (for [p parts] (set! out (t/cat2 out p))) out))
 
 ;;; The Coil for expression `i` as a value (or, `immediate`, as a number
 ;;; known when the compiler runs).
@@ -329,7 +152,7 @@
       (= (.name e) "do")
         (let [(mut parts) (ArrayList::new [(slice u8)] (malloc-allocator))]
           (push! (mut parts) "(do")
-          (for j (range 0 (.count e)) (push! (mut parts) (t/cat2 " " (code s (get (.kids s) (+ (.first e) j)) false))))
+          (for [j (range 0 (.count e))] (push! (mut parts) (t/cat2 " " (code s (get (.kids s) (+ (.first e) j)) false))))
           (push! (mut parts) ")")
           (cat (slice parts)))
       :else
@@ -337,7 +160,7 @@
               (mut parts) (ArrayList::new [(slice u8)] (malloc-allocator))]
           (when immediate (t/fail-at (.path s) (.line e) (.col e) "an operation's value is not known when the compiler runs"))
           (push! (mut parts) (cat ["(e/" (.name e) " g"]))
-          (for j (range 0 (.count e))
+          (for [j (range 0 (.count e))]
             (push! (mut parts) (t/cat2 " " (code s (get (.kids s) (+ (.first e) j)) (= (get shape j) #\i)))))
           (push! (mut parts) ")")
           (cat (slice parts))))))
@@ -348,9 +171,9 @@
   (and (= (.try-routine p) "") (> (len (.params p)) 0) (> (len (.cases p)) 0)
        (or (= (.slow p) "") (.error-only p))
        (block :all
-         (for c (.cases p)
+         (for [c (.cases p)]
            (let [checked (block :case
-                           (for i (.guards c)
+                           (for [i (.guards c)]
                              (let [g (get (.exprs s) i)]
                                (when (and (= (.kind g) E-CALL) (= (.name g) "pair?") (= (.count g) 1))
                                  (let [arg (get (.exprs s) (get (.kids s) (.first g)))]
@@ -374,7 +197,7 @@
                       (= name "lt") (= name "le") (= name "ult") (= name "ule")
                       (= name "eq") (= name "ne") (= name "bool") (= name "select"))
             (return-from :done false)))
-        (for j (range 0 (.count x))
+        (for [j (range 0 (.count x))]
           (unless (word-expression? s (get (.kids s) (+ (.first x) j)))
             (return-from :done false))))
       true)))
@@ -390,19 +213,9 @@
   (let [x (get (.exprs s) i)]
     (and (= (.kind x) E-CALL)
          (let [name (.name x)]
-           (or (= name "alloc-pair") (= name "alloc-values2") (= name "alloc-vector") (= name "alloc-compnum")
-               (= name "host-array") (= name "host-empty-array") (= name "host-filled-array") (= name "host-spread-array") (= name "host-copy-record") (= name "host-regexp-literal") (= name "host-blank") (= name "host-literal")
-               (= name "host-open-iterator") (= name "host-iterator-step") (= name "host-f64-box") (= name "host-f32-box")
-               (= name "host-wide-literal") (= name "host-old-literal") (= name "host-output") (= name "host-index-store")
-               (= name "host-concat") (= name "host-extract") (= name "host-function") (= name "host-replace-unit") (= name "host-push") (= name "host-quote")
-               (= name "host-keys") (= name "append-strings")
-               (= name "f-add") (= name "f-sub") (= name "f-mul") (= name "f-div")
-               (= name "f-add-if") (= name "f-add-fi") (= name "f-sub-if") (= name "f-sub-fi")
-               (= name "f-mul-if") (= name "f-mul-fi") (= name "f-div-if") (= name "f-div-fi") (= name "f-div-ii")
-               (= name "f-from-fixnum") (= name "f-abs") (= name "f-neg") (= name "f-sqrt")
-               (= name "c-add") (= name "c-sub") (= name "c-mul")
+           (or (= (ops/effect name) standard/ALLOCATES)
                (block :found
-                 (for j (range 0 (.count x))
+                 (for [j (range 0 (.count x))]
                    (when (inline-allocation? s (get (.kids s) (+ (.first x) j)))
                      (return-from :found true)))
                  false))))))
@@ -412,9 +225,9 @@
 (defn invokes? [(s Spec) (i i64)] (-> bool)
   (let [x (get (.exprs s) i)]
     (and (= (.kind x) E-CALL)
-         (or (= (.name x) "host-invoke")
+         (or (= (ops/effect (.name x)) standard/INVOKES)
              (block :found
-               (for j (range 0 (.count x))
+               (for [j (range 0 (.count x))]
                  (when (invokes? s (get (.kids s) (+ (.first x) j)))
                    (return-from :found true)))
                false)))))
@@ -427,7 +240,7 @@
     (or (and (= (.kind x) E-PARAM) (= (.name x) name))
         (and (= (.kind x) E-CALL)
              (block :found
-               (for j (range 0 (.count x))
+               (for [j (range 0 (.count x))]
                  (when (mentions? s (get (.kids s) (+ (.first x) j)) name)
                    (return-from :found true)))
                false)))))
@@ -436,14 +249,14 @@
     (when (or (= (len (.cases p)) 0) (.cold (get (.cases p) 0)) (> (len (.params p)) 60))
       (return-from :mask 0))
     (let [(mut mask) (- (<< 1 (len (.params p))) 1)]
-      (for c (.cases p)
+      (for [c (.cases p)]
         (when (.cold c) (return-from :mask mask))
-        (for j (range 0 (len (.params p)))
+        (for [j (range 0 (len (.params p)))]
           (let [name (get (.params p) j) bit (<< 1 j)]
             (when (and (!= (& mask bit) 0)
                        (or (mentions? s (.result c) name)
                            (block :used
-                             (for guard (.guards c)
+                             (for [guard (.guards c)]
                                (when (mentions? s guard name) (return-from :used true)))
                              false)))
               (set! mask (- mask bit)))))))
@@ -454,49 +267,49 @@
         n (len (.prims s))]
     (t/line! (mut o) (cat ["(const COUNT " (int n) ")"]))
     (t/emit! (mut o) "(def NAMES [")
-    (for p (.prims s) (t/emit! (mut o) (cat ["\"" (.name p) "\" "])))
+    (for [p (.prims s)] (t/emit! (mut o) (cat ["\"" (.name p) "\" "])))
     (t/line! (mut o) "])")
     (t/emit! (mut o) "(def ARITIES [")
-    (for p (.prims s) (t/emit! (mut o) (cat [(int (len (.params p))) " "])))
+    (for [p (.prims s)] (t/emit! (mut o) (cat [(int (len (.params p))) " "])))
     (t/line! (mut o) "])")
     (t/emit! (mut o) "(def SLOW [")
-    (for p (.prims s) (t/emit! (mut o) (if (= (.slow p) "") "false " "true ")))
+    (for [p (.prims s)] (t/emit! (mut o) (if (= (.slow p) "") "false " "true ")))
     (t/line! (mut o) "])")
     ; Host calls fit the register calling convention (context plus
     ; seven values). Share their generated guards and fallbacks in
     ; compact images instead of expanding each occurrence.
     (t/emit! (mut o) "(def OUTLINE [")
-    (for p (.prims s)
+    (for [p (.prims s)]
       (t/emit! (mut o) (if (and (= (.slow p) "rt-host") (= (len (.params p)) 7))
                             "true " "false ")))
     (t/line! (mut o) "])")
     (t/line! (mut o) "(defn outline? [(i i64)] (-> bool) (get OUTLINE i))")
     (t/emit! (mut o) "(def WORD-ONLY [")
-    (for p (.prims s) (t/emit! (mut o) (if (word-only? s p) "true " "false ")))
+    (for [p (.prims s)] (t/emit! (mut o) (if (word-only? s p) "true " "false ")))
     (t/line! (mut o) "])")
     (t/line! (mut o) "(defn word-only? [(i i64)] (-> bool) (get WORD-ONLY i))")
     (t/emit! (mut o) "(def INLINE-ALLOCATION [")
-    (for p (.prims s)
+    (for [p (.prims s)]
       (t/emit! (mut o) (block :found
-                         (for c (.cases p)
+                         (for [c (.cases p)]
                            (when (inline-allocation? s (.result c)) (return-from :found "true ")))
                          "false ")))
     (t/line! (mut o) "])")
     (t/line! (mut o) "(defn inline-allocation? [(i i64)] (-> bool) (get INLINE-ALLOCATION i))")
     (t/emit! (mut o) "(def INVOKES [")
-    (for p (.prims s)
+    (for [p (.prims s)]
       (t/emit! (mut o) (block :found
-                         (for c (.cases p)
+                         (for [c (.cases p)]
                            (when (invokes? s (.result c)) (return-from :found "true ")))
                          "false ")))
     (t/line! (mut o) "])")
     (t/line! (mut o) "(defn invokes? [(i i64)] (-> bool) (get INVOKES i))")
     (t/emit! (mut o) "(def LATE-MASKS [")
-    (for p (.prims s) (t/emit! (mut o) (cat [(int (late-mask s p)) " "])))
+    (for [p (.prims s)] (t/emit! (mut o) (cat [(int (late-mask s p)) " "])))
     (t/line! (mut o) "])")
     (t/line! (mut o) "(defn late-mask [(i i64)] (-> i64) (get LATE-MASKS i))")
     (t/emit! (mut o) "(def PAIR-ARGUMENT [")
-    (for p (.prims s) (t/emit! (mut o) (if (pair-argument? s p) "true " "false ")))
+    (for [p (.prims s)] (t/emit! (mut o) (if (pair-argument? s p) "true " "false ")))
     (t/line! (mut o) "])")
     (t/line! (mut o) "(defn pair-argument? [(i i64)] (-> bool) (get PAIR-ARGUMENT i))")
     (t/line! (mut o) "(defn name [(i i64)] (-> (slice u8)) (get NAMES i))")
@@ -506,23 +319,23 @@
     (t/line! (mut o) "(defn slow? [(i i64)] (-> bool) (get SLOW i))")
     (t/line! (mut o) "(defn public? [(i i64)] (-> bool) true)")
     (t/line! (mut o) "(defn lookup [(text (slice u8))] (-> i64)")
-    (t/line! (mut o) "  (block :found (for i (range 0 COUNT) (when (= (get NAMES i) text) (return-from :found i))) -1))")
+    (t/line! (mut o) "  (block :found (for [i (range 0 COUNT)] (when (= (get NAMES i) text) (return-from :found i))) -1))")
     (t/text-of (mut o))))
 
 (defn routine! [(names (mut (ArrayList (slice u8)))) (name (slice u8))] (-> void)
   (block :done
-    (for previous names (when (= previous name) (return-from :done 0)))
+    (for [previous names] (when (= previous name) (return-from :done 0)))
     (push! (mut names) name)) 0)
 
 ;;; Give each runtime entry a C symbol so ld can drop the rest of the
 ;;; archive. Preserve the distinction between a predicate and a mutator.
 (defn link-name [(name (slice u8))] (-> (slice u8))
   (let [(mut bytes) (ArrayList::new [u8] (malloc-allocator))]
-    (for b name
+    (for [b name]
       (cond
         (or (= b #\/) (= b #\-)) (push! (mut bytes) #\_)
-        (= b #\!) (for ch (cast (slice u8) "_bang") (push! (mut bytes) ch))
-        (= b #\?) (for ch (cast (slice u8) "_p") (push! (mut bytes) ch))
+        (= b #\!) (for [ch (cast (slice u8) "_bang")] (push! (mut bytes) ch))
+        (= b #\?) (for [ch (cast (slice u8) "_p")] (push! (mut bytes) ch))
         :else (push! (mut bytes) b)))
     (cat ["scheme_slot_" (slice bytes)])))
 
@@ -531,15 +344,15 @@
         (mut copy) s
         sp (primitive/cast (ptr Spec) (mut copy))]
     (t/line! (mut o) "(import \"scheme.objects\" :as o)")
-    (t/line! (mut o) "(import \"scheme.emit\" :as e)")
+    (t/line! (mut o) (cat ["(import \"" ops/EMITTER "\" :as e)"]))
     (t/line! (mut o) (cat ["(import \"" (.runtime s) "\" :as rt)"]))
-    (for i (range 0 (len (.prims s)))
+    (for [i (range 0 (len (.prims s)))]
       (let [p (get (.prims s) i) mask (late-mask s p)
             (mut pending) mask (mut argv) (if (= mask 0) "args" "[")]
         (t/line! (mut o) (cat [";;; " (.name p)]))
         (t/line! (mut o) (cat ["(defn emit-" (int i) " [(g (ptr e/Gen)) (args (slice u32)) (late i64)] (-> u32)"]))
         (t/emit! (mut o) "  (let [")
-        (for j (range 0 (len (.params p)))
+        (for [j (range 0 (len (.params p)))]
           (let [id (t/cat2 "p-" (get (.params p) j))
                 slot (if (= (& mask (<< 1 j)) 0) id (cat ["(mut " id ")"]))]
             (t/emit! (mut o) (cat [slot " (get args " (int j) ") "]))
@@ -547,15 +360,15 @@
         (when (!= mask 0) (set! argv (t/cat2 argv "]")))
         (t/line! (mut o) "]")
         (t/line! (mut o) "    (e/prim-begin! g)")
-        (for cs (.cases p)
+        (for [cs (.cases p)]
           (t/line! (mut o) (if (.cold cs) "    (e/case-begin-cold! g)" "    (e/case-begin! g)"))
           (when (and (.cold cs) (!= pending 0))
-            (for j (range 0 (len (.params p)))
+            (for [j (range 0 (len (.params p)))]
               (let [bit (<< 1 j) id (t/cat2 "p-" (get (.params p) j))]
                 (when (!= (& pending bit) 0)
                   (t/line! (mut o) (cat ["    (when (!= (& late " (int bit) ") 0) (set! " id " (e/ld g " id " o/CELL-VALUE)))"])))))
             (set! pending 0))
-          (for gd (.guards cs) (t/line! (mut o) (cat ["    (unless (.case-dead g) (e/case-guard! g " (code sp gd false) "))"])))
+          (for [gd (.guards cs)] (t/line! (mut o) (cat ["    (unless (.case-dead g) (e/case-guard! g " (code sp gd false) "))"])))
           ; A result #t-or-#f, bool(c), can be a branch on c.
           (let [r (get (.exprs sp) (.result cs))]
             (if (and (= (.kind r) E-CALL) (= (.name r) "bool") (= (.count r) 1))
@@ -563,7 +376,7 @@
                 (t/line! (mut o) (cat ["    (if (.case-dead g) (e/case-end! g (e/k g 0)) (e/case-end! g " (code sp (.result cs) false) "))"])))))
         (unless (= (.try-routine p) "")
           (let [(mut inputs) "["]
-            (for name (.try-params p) (set! inputs (cat [inputs "p-" name " "])))
+            (for [name (.try-params p)] (set! inputs (cat [inputs "p-" name " "])))
             (t/line! (mut o) (cat ["    (e/try-case! g (primitive/cast (ptr i8) (fnptr-of rt/" (.try-routine p) ")) " inputs "] " (if (.try-cold p) "true" "false") ")"]))))
         (cond
           (= (.slow p) "") (t/line! (mut o) "    (e/no-slow-case! g)")
@@ -577,22 +390,22 @@
     (t/line! (mut o) "(import \"scheme.heap\" :as h)")
     (t/line! (mut o) "(import \"scheme.image\" :as im)")
     (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))]
-      (for p (.prims s)
-        (for name [(.slow p) (.try-routine p)]
+      (for [p (.prims s)]
+        (for [name [(.slow p) (.try-routine p)]]
           (unless (= name "") (routine! (mut names) (t/cat2 "rt/" name)))))
-      (for name ["h/remember-slow!" "rt/rt-add" "rt/rt-alloc-flonum" "rt/rt-arity"
+      (for [name ["h/remember-slow!" "rt/rt-add" "rt/rt-alloc-flonum" "rt/rt-arity"
                   "rt/rt-box" "rt/rt-box-float" "rt/rt-capture" "rt/rt-capture-forward"
                   "rt/rt-closure" "rt/rt-cons" "rt/rt-flonum-check" "rt/rt-invalidate-cell"
                   "rt/rt-make-record" "rt/rt-not-procedure" "rt/rt-reinstate" "rt/rt-rest"
                   "rt/rt-spread" "rt/rt-spread-vector" "rt/rt-stack-overflow" "rt/rt-string-append-list"
                   "rt/rt-sub" "rt/rt-tail-return" "rt/rt-unary-real" "rt/rt-unbound"
-                  "rt/rt-uncaught" "rt/rt-vector-args"]
+                  "rt/rt-uncaught" "rt/rt-vector-args"]]
         (routine! (mut names) name))
-      (for name names
+      (for [name names]
         (t/line! (mut o) (cat ["(export-c [" name " :as \"" (link-name name) "\"])"])))
       (t/line! (mut o) "(defn register! [(ctx (ptr h/Ctx))] (-> void)")
       (t/line! (mut o) "  (let [image (im/current)]")
-      (for name names
+      (for [name names]
         (t/line! (mut o) (cat ["    (let [entry (primitive/cast u64 (primitive/cast (ptr i8) (fnptr-of " name ")))]"]))
         (t/line! (mut o) (cat ["      (set! (mut (.routines image)) entry \"_" (link-name name) "\")"]))
         (t/line! (mut o) "      (when (get im/BUNDLE) (h/register-rt! ctx entry)))"))
@@ -601,7 +414,7 @@
     (t/line! (mut o) "  (emit-late! g i args 0))")
     (t/line! (mut o) "(defn emit-late! [(g (ptr e/Gen)) (i i64) (args (slice u32)) (late i64)] (-> u32)")
     (t/emit! (mut o) "  (cond")
-    (for i (range 0 (len (.prims s))) (t/emit! (mut o) (cat [" (= i " (int i) ") (emit-" (int i) " g args late)"])))
+    (for [i (range 0 (len (.prims s)))] (t/emit! (mut o) (cat [" (= i " (int i) ") (emit-" (int i) " g args late)"])))
     (t/line! (mut o) " :else (panic \"no primitive numbered {}\" i)))")
     (t/line! (mut o) "(import \"coil.primitive\" :as primitive)")
     (t/text-of (mut o))))

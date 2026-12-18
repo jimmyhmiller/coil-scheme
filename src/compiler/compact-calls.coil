@@ -29,7 +29,7 @@
 ;;; ADRP/ADD pairs remain valid via the regular symbol relocations.
 (defn mark! [(words (ptr u32)) (n i64) (pos (ptr i64))] (-> bool)
   (block :check
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [w (cast i64 (load (index words i))) m (mask w)]
         (when (or (= (& w 0x9f000000) 0x10000000) (= (& w 0x3b000000) 0x18000000))
           (return-from :check false))
@@ -73,13 +73,13 @@
 (defn tail-label! [(words (ptr u32)) (size i64) (target i64)] (-> i64)
   (block :done
     (let [im (im/current) (mut key) (p/cast u64 target)]
-      (for i (range 0 size)
+      (for [i (range 0 size)]
         (set! key (p/imul (^ key (cast u64 (load (index words i)))) 1099511628211)))
       (match (get (.tail-index im) key)
         (Some [idx]
           (let [e (elem (mut (.tails im)) idx)]
             (unless (and (= (.size e) size) (= (.target e) target)) (return-from :done -1))
-            (for i (range 0 size)
+            (for [i (range 0 size)]
               (unless (= (load (index words i)) (get (.words e) i)) (return-from :done -1)))
             (unless (.shared e)
               (set! (.id e) (im/symbol! (im/token!)))
@@ -89,7 +89,7 @@
           (let [(mut e) (zeroed im/SharedTail)]
             (set! (.size e) size)
             (set! (.target e) target)
-            (for i (range 0 size) (set! (.words e) i (load (index words i))))
+            (for [i (range 0 size)] (set! (.words e) i (load (index words i))))
             (set! (mut (.tail-index im)) key (len (.tails im)))
             (push! (mut (.tails im)) e) -1))))))
 
@@ -118,7 +118,7 @@
     (when (< first i)
       (let [id (tail-label! (index words first) (- i first) (cast i64 sym))]
         (when (>= id 0)
-          (for j (range first i) (store! (index pos j) -1))
+          (for [j (range first i)] (store! (index pos j) -1))
           (set! (mut (.reloc-symbol out)) r id))))))
 
 (defstruct Branch [(at i64) (symbol i64)])
@@ -144,7 +144,7 @@
 (defn exits! [(out (ptr machine/Compiled)) (words (ptr u32)) (n i64) (pos (ptr i64)) (self u32)] (-> void)
   (let [(mut extra) (ArrayList::new [Branch] (malloc-allocator))
         nr (len (.reloc-at out)) (mut r) 0 (mut begin) 0]
-    (for i (range 3 n)
+    (for [i (range 3 n)]
       (let [op (load (index words i)) ret (= op 0xd65f03c0)]
         (when (and (or ret (= op 0x14000000)) (= (load (index pos i)) 0)
                    (= (& (load (index words (- i 1))) 0xffc003ff) 0x910003ff)
@@ -165,7 +165,7 @@
                   (let [target (if ret -1 (get (.reloc-symbol out) r))
                         id (tail-label! (index words first) (- i first) target)]
                     (when (>= id 0)
-                      (for j (range first i) (store! (index pos j) -1))
+                      (for [j (range first i)] (store! (index pos j) -1))
                       (if ret
                           (do (store! (index words i) 0x14000000)
                               (push! (mut extra) (Branch :at (* i 4) :symbol id)))
@@ -196,13 +196,13 @@
 (defn transfers! [(out (ptr machine/Compiled)) (words (ptr u32)) (n i64) (pos (ptr i64))] (-> void)
   ;; Keep relocations and source rows exact. mark! already protected
   ;; local branch targets. An IR value mark can share a paired instruction.
-  (for at (.reloc-at out)
+  (for [at (.reloc-at out)]
     (let [i (/ at 4)]
       (boundary! pos i)
       (boundary! pos (+ i 1))))
-  (for j (range 0 (/ (len (.rows out)) 2))
+  (for [j (range 0 (/ (len (.rows out)) 2))]
     (boundary! pos (/ (cast i64 (get (.rows out) (* j 2))) 4)))
-  (for i (range 1 n)
+  (for [i (range 1 n)]
     (let [b (cast i64 (load (index words i)))]
       (when (and (= (& b 0xff800000) 0xf9000000)
                  (= (load (index pos i)) 0) (>= (load (index pos (- i 1))) 0))
@@ -219,17 +219,17 @@
 ;;; decrease the absolute displacement of a branch.
 (defn pack! [(out (ptr machine/Compiled)) (words (ptr u32)) (n i64) (pos (ptr i64))] (-> void)
   (let [(mut size) 0]
-    (for j (range 0 (/ (len (.marks out)) 2))
+    (for [j (range 0 (/ (len (.marks out)) 2))]
       (let [k (+ (* j 2) 1) at (get (.marks out) k)]
         (when (= (load (index pos (/ (cast i64 at) 4))) -2)
           (set! (mut (.marks out)) k (- at 4)))))
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [slot (index pos i) keep (>= (load slot) 0)]
         (store! slot size)
         (when keep (set! size (+ size 1)))))
     (store! (index pos n) size)
     (when (< size n)
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (let [to (load (index pos i))]
           (when (!= to (load (index pos (+ i 1))))
             (let [w (cast i64 (load (index words i))) m (mask w)]
@@ -239,12 +239,12 @@
                         offset (- (load (index pos dst)) to)
                         opcode (- w (<< (& (>> w shift) m) shift))]
                     (store! (index words to) (cast u32 (| opcode (<< (& offset m) shift))))))))))
-      (for j (range 0 (len (.reloc-at out)))
+      (for [j (range 0 (len (.reloc-at out)))]
         (set! (mut (.reloc-at out)) j (pc pos (get (.reloc-at out) j))))
-      (for j (range 0 (/ (len (.rows out)) 2))
+      (for [j (range 0 (/ (len (.rows out)) 2))]
         (let [k (* j 2)]
           (set! (mut (.rows out)) k (cast u64 (pc pos (cast i64 (get (.rows out) k)))))))
-      (for j (range 0 (/ (len (.marks out)) 2))
+      (for [j (range 0 (/ (len (.marks out)) 2))]
         (let [k (+ (* j 2) 1)]
           (set! (mut (.marks out)) k (cast u64 (pc pos (cast i64 (get (.marks out) k)))))))
       (while (> (len (.code out)) (* 4 size)) (pop! (mut (.code out)))))))
@@ -257,7 +257,7 @@
         (extend-zeroed! (mut positions) (+ n 1))
         (let [pos (.data positions)]
           (when (mark! words n pos)
-            (for r (range 0 (len (.reloc-at out)))
+            (for [r (range 0 (len (.reloc-at out)))]
               (let [i (/ (get (.reloc-at out) r) 4) sym (cast u32 (get (.reloc-symbol out) r))]
                 (when (and (= (get (.reloc-kind out) r) asm/R-BRANCH26)
                            (> i 0) (= (load (index words i)) 0x94000000) (= (load (index pos i)) 0))

@@ -51,7 +51,7 @@ _scheme_components:
 .quad _scheme_component_part, 0
 DATA
 cat >"$d/run.cc" <<'CC'
-#include "scheme.hh"
+#include "scheme-host.hh"
 #include <barrier>
 #include <cassert>
 #include <pthread.h>
@@ -131,7 +131,7 @@ int main() {
     assert(!pthread_attr_destroy(&attr));
 }
 CC
-c++ -std=c++20 -Isrc/hopc/coil -I"$build" -c "$d/run.cc" -o "$d/run.o"
+c++ -std=c++20 -Isrc -I"$build" -c "$d/run.cc" -o "$d/run.o"
 link_parts() {
   c++ "$d/run.o" "$d"/{base,part}.o "$d"/table.s "$build/scheme-runtime.a" -Wl,-dead_strip -o "$d/run"
 }

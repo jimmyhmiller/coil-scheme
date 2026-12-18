@@ -2,8 +2,10 @@
 
 An R7RS-small Scheme written in Coil. The expander turns each top-level form into a tree, the compiler lowers procedures to CIR, and Coil's native backend generates machine code. You can link a standalone executable ahead of time or compile forms as they load.
 
+Install Coil and keep its matching source checkout at `../coil` for the native backend. Run `make` to build both the interactive driver and the standalone tools on Apple Silicon macOS.
+
 ```sh
-coil build src/main.coil --release -O3 -o build/scheme
+make build/scheme
 build/scheme program.scm      # run a program
 build/scheme                  # a REPL
 tests/run.sh                  # the tests (the small ones also with the collector run at every allocation)
@@ -32,52 +34,6 @@ The static compiler uses the optimizing backend at level 2 for every procedure, 
 The compiler writes a relocatable arm64 Mach-O object directly. Use `SCHEME_AOT_FORMAT=assembly` to inspect the alternative assembly path. Known entry calls and tail jumps use direct branches. The linker resolves tagged literal addresses, global cells, closure entries and runtime metadata. The object writer traces the same value fields as the collector, so shared and cyclic objects keep their identity. Startup registers the cells as GC roots and installs the saved guards. The first dynamic symbol lookup loads the reachable interned names.
 
 See [the image writer](src/compiler/image.coil), [the compiler driver](src/aot.coil) and [executable startup](src/startup.coil). The linked code format currently targets arm64 Mach-O.
-
-## JavaScript through Coil Scheme AOT
-
-The default JavaScript compiler is [coil-js](src/js). It is written in
-Coil and uses a declarative JavaScript grammar. It emits Scheme, which
-`scheme-asm` compiles to native code. Both frontends use the same Scheme
-collector and JavaScript runtime. The native executable can compile
-dynamically supplied code for `eval` and the function constructors.
-
-```sh
-make -j4 coil-js
-./coil-js bench/js/squares.js -o build/squares
-build/squares -
-./coil-js --emit-scheme bench/js/squares.js -o build/squares.scm
-./scheme-aot --with-coil-js --compact build/squares.scm -o build/squares-small
-python3 tests/coil-js.py --stress
-bash tests/aot-compact.sh --with-coil-js
-```
-
-`--compact` uses shared runtime helpers and the fast native backend
-for application code. The default standalone command optimizes for
-execution speed. For Node projects, the sibling
-[`portable-node`](../portable-node/project.md) checkout resolves the
-project and links Node library components into the same native image.
-See [the setup and benchmark guide](bench/js/README.md) for dependencies,
-standards checks and benchmark commands.
-
-### HopC comparison
-
-`./hop-coil` runs Hopc with `-s` to emit Scheme. A form reader and adapter
-translate the Hop dialect to Scheme accepted by `./scheme-aot`. The same
-compiler, frame layout and collector as the standalone Scheme command
-above run the resulting program. The executable links JavaScript runtime
-primitives and PCRE2 statically. See [the setup and benchmark guide](bench/js/README.md).
-
-```sh
-bench/js/setup.sh
-HOP_COIL_DUMP=out/forms ./hop-coil bench/js/squares.js -o build/squares
-build/squares -                     # 91620376576
-tests/hop-coil.sh
-bench/js/apps/run.py all --rounds 2 # warmed Node and Coil, ten npm workloads and N-body
-```
-
-Inspect `out/forms/hop.scm` and `out/forms/program.scm` to see both stages.
-To rebuild from the latter, run
-`./scheme-aot --with-js-runtime out/forms/program.scm -o build/squares`.
 
 ## Standard conformance
 
@@ -119,6 +75,8 @@ Calls of known procedures (bound by `let`, `letrec`, named `let` or an internal 
 `SCHEME_DUMP_CODE=DIR` writes each procedure's machine code to `DIR`, with an index of addresses, for reading with a disassembler.
 
 ## Layout
+
+The [core package](core/Coil.toml) provides the compiler, runtime, readers and Scheme libraries. The [main package](Coil.toml) selects the standard object layouts, primitives and compiler operations in `profile/`. An embedder can depend on the core package and supply its own declarations and operations. Every tool that reads the same image must use the same profile.
 
 - `src/lang/`: the languages' readers.
 - `src/scheme/`: files written in them.

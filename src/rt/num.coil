@@ -55,7 +55,7 @@
                      (and (= radix 2) (<= n 60)))]
         (if fast
             (let [(mut acc) 0]
-              (for c digits (set! acc (+ (* acc radix) (digit-value c radix))))
+              (for [c digits] (set! acc (+ (* acc radix) (digit-value c radix))))
               (let [v (if negative (- 0 acc) acc)]
                 (if (o/fits-fixnum? v)
                     (o/fixnum v)
@@ -63,14 +63,14 @@
             (ar/integer! ctx (big/from-digits digits radix negative) immortal)))))
 
 (defn all-digits? [(s (slice u8)) (radix i64)] (-> bool)
-  (and (> (len s) 0) (block :done (for c s (when (< (digit-value c radix) 0) (return-from :done false))) true)))
+  (and (> (len s) 0) (block :done (for [c s] (when (< (digit-value c radix) 0) (return-from :done false))) true)))
 
 (defn exponent-marker? [(c u8)] (-> bool)
   (or (= c #\e) (= c #\E) (= c #\s) (= c #\S) (= c #\f) (= c #\F) (= c #\d) (= c #\D) (= c #\l) (= c #\L)))
 
 (defn lower [(s (slice u8))] (-> (slice u8))
   (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
-    (for c s (push! (mut sb) (if (and (>= c #\A) (<= c #\Z)) (+ c 32) c)))
+    (for [c s] (push! (mut sb) (if (and (>= c #\A) (<= c #\Z)) (+ c 32) c)))
     (finish! (mut sb))))
 
 ;;; A decimal: digits with at most one point, at least one digit, then
@@ -142,13 +142,13 @@
       (if (< n 120)
           (let [mem (primitive/alloc-stack-bytes (: 128 u64))
                 buf (primitive/cast (ptr u8) mem)]
-            (for j (range 0 n)
+            (for [j (range 0 n)]
               (let [c (get s j)]
                 (store! (primitive/index buf j) (if (exponent-marker? c) #\e c))))
             (store! (primitive/index buf n) 0)
             (strtod (primitive/cast (ptr i8) buf) (primitive/cast (ptr (ptr i8)) 0)))
           (let [(mut buf) (ArrayList::new [u8] (malloc-allocator))]
-            (for c s (push! (mut buf) (if (exponent-marker? c) #\e c)))
+            (for [c s] (push! (mut buf) (if (exponent-marker? c) #\e c)))
             (push! (mut buf) 0)
             (let [x (strtod (primitive/cast (ptr i8) (.data buf)) (primitive/cast (ptr (ptr i8)) 0))]
               (free! (mut buf))
@@ -195,7 +195,7 @@
 ;;; A real, or a complex as real±imag i, ±imag i, ±i, or magnitude@angle.
 (defn parse-complex [(ctx (ptr h/Ctx)) (body (slice u8)) (radix i64) (exactness u8) (immortal bool)] (-> Parsed)
   (let [m (len body)
-        at (block :find (for j (range 0 m) (when (= (get body j) #\@) (return-from :find j))) -1)]
+        at (block :find (for [j (range 0 m)] (when (= (get body j) #\@) (return-from :find j))) -1)]
     (cond
       (>= at 0)
         (let [mag (protect-parsed ctx (parse-real ctx (subslice body 0 at) radix exactness immortal))
@@ -277,7 +277,7 @@
           (let [negative (= (get body 0) #\-)
                 signed (or negative (= (get body 0) #\+))
                 digits (if signed (subslice body 1 m) body)
-                slash (block :find (for j (range 0 (len digits)) (when (= (get digits j) #\/) (return-from :find j))) -1)]
+                slash (block :find (for [j (range 0 (len digits))] (when (= (get digits j) #\/) (return-from :find j))) -1)]
             (cond
               (all-digits? digits radix)
                 (if (= exactness #\i)
@@ -315,7 +315,7 @@
         (set! scale (- scale (if eneg (- 0 ev) ev)))))
     (let [m (big/from-digits (slice digits) 10 negative)
           (mut p) (big/from-i64 1)]
-      (for _ (range 0 (if (< scale 0) (- 0 scale) scale)) (set! p (big/mul p (big/from-i64 10))))
+      (for [_ (range 0 (if (< scale 0) (- 0 scale) scale))] (set! p (big/mul p (big/from-i64 10))))
       (if (>= scale 0)
           (ar/ratio! ctx m p immortal)
           (ar/integer! ctx (big/mul m p) immortal)))))
@@ -329,7 +329,7 @@
         :else (let [(mut t) (str/StringBuilder::new (malloc-allocator))]
                 (str/format! (mut t) "{:?}" x)
                 (let [text (finish! (mut t))]
-                  (for i (range 0 (len text))
+                  (for [i (range 0 (len text))]
                     (push! (mut sb) (get text i))
                     (when (and (= (get text i) #\e) (< (+ i 1) (len text)) (!= (get text (+ i 1)) #\-))
                       (push! (mut sb) #\+)))))))

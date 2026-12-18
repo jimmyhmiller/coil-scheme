@@ -165,7 +165,7 @@
               :else (push! (mut (.item-stack r)) (read-node! r)))))
     (let [first (len (.kids r))
           count (- (len (.item-stack r)) base)]
-      (for j (range base (+ base count)) (push! (mut (.kids r)) (get (.item-stack r) j)))
+      (for [j (range base (+ base count))] (push! (mut (.kids r)) (get (.item-stack r) j)))
       (while (> (len (.item-stack r)) base) (pop! (mut (.item-stack r))))
       (add! r (Node :kind kind :a 0 :b tail :text "" :first first :count count :line line)))))
 
@@ -222,7 +222,7 @@
     out))
 
 (defn all-hex? [(s (slice u8))] (-> bool)
-  (and (> (len s) 0) (block :hex (for ch s (when (< (hex-digit (cast i64 ch)) 0) (return-from :hex false))) true)))
+  (and (> (len s) 0) (block :hex (for [ch s] (when (< (hex-digit (cast i64 ch)) 0) (return-from :hex false))) true)))
 
 (defn char-names [(name (slice u8))] (-> i64)
   (cond (= name "alarm") 7 (= name "backspace") 8 (= name "delete") 127 (= name "escape") 27
@@ -232,7 +232,7 @@
 
 (defn lower-ascii [(text (slice u8))] (-> (slice u8))
   (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
-    (for c text (push! (mut sb) (if (and (>= c #\A) (<= c #\Z)) (+ c 32) c)))
+    (for [c text] (push! (mut sb) (if (and (>= c #\A) (<= c #\Z)) (+ c 32) c)))
     (finish! (mut sb))))
 
 (defn token! [(r (ptr Reader))] (-> (slice u8))
@@ -276,7 +276,7 @@
                   (let [rest (token! r)
                         name (subslice (.src r) start (.at r))]
                     (if (and (or (= first 120) (= first 88)) (all-hex? rest))
-                        (let [(mut v) 0] (for ch rest (set! v (+ (* v 16) (hex-digit (cast i64 ch))))) (simple r D-CHAR v "" line))
+                        (let [(mut v) 0] (for [ch rest] (set! v (+ (* v 16) (hex-digit (cast i64 ch))))) (simple r D-CHAR v "" line))
                         (let [cp (char-names (if (.fold r) (lower-ascii name) name))]
                           (when (< cp 0) (fail r "an unknown character name"))
                           (simple r D-CHAR cp "" line)))))))
@@ -288,7 +288,7 @@
       (and (= c 117) (<= (+ (.at r) 4) (len (.src r))) (= (subslice (.src r) (.at r) (+ (.at r) 4)) "#u8\""))
         (do (next! r) (next! r) (next! r) (next! r)
             (let [(mut text) (escaped-text! r 34) (mut sb) (str/StringBuilder::new (malloc-allocator))]
-              (for ch text
+              (for [ch text]
                 (when (or (> ch 0x10ffff) (and (>= ch 0xd800) (<= ch 0xdfff)))
                   (fail r "invalid Unicode scalar in UTF-8 bytevector"))
                 (d/encode! (mut sb) (cast i64 ch)))
@@ -330,13 +330,13 @@
         (do (next! r)
             (let [text (escaped-text! r 34)
                   first (len (.codes r))]
-              (for ch text (push! (mut (.codes r)) ch))
+              (for [ch text] (push! (mut (.codes r)) ch))
               (add! r (Node :kind D-STRING :a 0 :b -1 :text "" :first first :count (len text) :line line))))
       (= c 124)
         (do (next! r)
             (let [text (escaped-text! r 124)
                   (mut sb) (str/StringBuilder::new (malloc-allocator))]
-              (for ch text (d/encode! (mut sb) (cast i64 ch)))
+              (for [ch text] (d/encode! (mut sb) (cast i64 ch)))
               (simple r D-SYMBOL 0 (finish! (mut sb)) line)))
       (= c 35) (read-hash! r line)
       :else
@@ -394,7 +394,7 @@
                 :else (fail-at r n (number-message (.text n)))))
       (= k D-REF)
         (block :found
-          (for j (range 0 (len (.numbers labels)))
+          (for [j (range 0 (len (.numbers labels)))]
             (when (= (get (.numbers labels) j) (.a n)) (return-from :found (h/protected ctx (get (.values labels) j)))))
           (fail-at r n "#n# refers to no label"))
       (= k D-LABEL)
@@ -410,16 +410,16 @@
               count (if hex (>> (len bytes) 1) (len bytes))
               bv (d/object! ctx immortal o/KIND-BYTEVECTOR count)]
           (if hex
-              (for j (range 0 count)
+              (for [j (range 0 count)]
                 (let [i (* 2 j) hi (hex-digit (cast i64 (get bytes i)))
                       lo (hex-digit (cast i64 (get bytes (+ i 1))))]
                   (when (or (< hi 0) (< lo 0)) (fail-at r n "invalid hexadecimal byte"))
                   (o/bytevector-set! bv j (cast u8 (+ (* 16 hi) lo)))))
-              (for j (range 0 count) (o/bytevector-set! bv j (get bytes j))))
+              (for [j (range 0 count)] (o/bytevector-set! bv j (get bytes j))))
           bv)
       (= k D-BYTEVECTOR)
         (let [bv (d/object! ctx immortal o/KIND-BYTEVECTOR (.count n))]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (let [e (make! ctx r (get (.kids r) (+ (.first n) j)) immortal labels)]
               (unless (and (o/fixnum? e) (>= (o/fixnum-value e) 0) (< (o/fixnum-value e) 256))
                 (fail-at r n "a bytevector holds bytes"))
@@ -433,7 +433,7 @@
                 count (- (len (.values labels)) base)]
             ; Labels belong to the whole datum. Move their roots below the
             ; container's temporary roots before a sibling can reuse them.
-            (for j (range 0 count)
+            (for [j (range 0 count)]
               (let [i (+ base j) target (+ mark j)]
                 (h/set-protected! ctx target (h/protected ctx (get (.values labels) i)))
                 (set! (mut (.values labels)) i target)))
@@ -447,7 +447,7 @@
         count (.count n)]
     (if (= (.kind n) D-VECTOR)
         (do (h/set-protected! ctx slot (d/object! ctx immortal o/KIND-VECTOR count))
-            (for j (range 0 count)
+            (for [j (range 0 count)]
               (let [e (make! ctx r (get (.kids r) (+ (.first n) j)) immortal labels)
                     v (h/protected ctx slot)]
                 (o/vector-set! v j e)
@@ -457,15 +457,15 @@
             (h/set-protected! ctx slot o/NULL)
         (if (and (not immortal) (not (.has-labels r)))
             (let [base (h/root-mark ctx)]
-              (for _ (range 0 (+ count 1)) (h/protect! ctx o/FALSE))
-              (for j (range 0 count)
+              (for [_ (range 0 (+ count 1))] (h/protect! ctx o/FALSE))
+              (for [j (range 0 count)]
                 (h/set-protected! ctx (+ base j) (make! ctx r (get (.kids r) (+ (.first n) j)) false labels)))
               (when (>= (.b n) 0)
                 (h/set-protected! ctx (+ base count) (make! ctx r (.b n) false labels)))
               (let [tail-val (if (>= (.b n) 0) (h/protected ctx (+ base count)) o/NULL)
                     pairs (h/heap-words! ctx (* 2 count))
                     tail-after (if (>= (.b n) 0) (h/protected ctx (+ base count)) o/NULL)]
-                (for j (range 0 count)
+                (for [j (range 0 count)]
                   (let [pair (index pairs (* 2 j))]
                     (store! pair (h/protected ctx (+ base j)))
                     (store! (index pair 1)
@@ -473,12 +473,12 @@
                 (h/release! ctx base)
                 (h/set-protected! ctx slot (o/pair-value pairs))))
         (let [base (h/root-mark ctx)]
-          (for k (range 0 count)
+          (for [k (range 0 count)]
             (let [next (if (= k 0) o/NULL (h/protected ctx (- (+ base k) 1)))]
               (h/protect! ctx (d/pair! ctx immortal o/UNSPECIFIED next))))
           (let [last (- (+ base count) 1)]
             (h/set-protected! ctx slot (h/protected ctx last))
-            (for j (range 0 count)
+            (for [j (range 0 count)]
               (let [e (make! ctx r (get (.kids r) (+ (.first n) j)) immortal labels)
                     pr (h/protected ctx (- last j))]
                 (o/set-car! pr e)
@@ -562,13 +562,13 @@
       (cond
         vector
           (let [v (d/object! (.ctx p) true o/KIND-VECTOR count)]
-            (for j (range 0 count)
+            (for [j (range 0 count)]
               (o/vector-set! v (- (- count j) 1) (pop-item! p)))
             v)
         (= count 0) o/NULL
         :else
           (let [pairs (h/immortal-words! (.ctx p) (* count 2))]
-            (for j (range 0 count)
+            (for [j (range 0 count)]
               (let [pair (index pairs (* 2 (- (- count j) 1)))]
                 (store! pair (pop-item! p))
                 (store! (index pair 1) tail)
@@ -585,7 +585,7 @@
         (when (<= (len word) 18)
           (let [(mut n) 0]
             (block :other
-              (for c word
+              (for [c word]
                 (when (or (< c #\0) (> c #\9)) (return-from :other (do)))
                 (set! n (+ (* 10 n) (- (cast i64 c) 48))))
               (when (o/fits-fixnum? n) (return-from :done (o/fixnum n))))))

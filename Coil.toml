@@ -1,23 +1,17 @@
 [package]
 name = "scheme"
-source-roots = ["src", "tests"]
-exclude = ["src/js"]
+entry = "src/main.coil"
+source-roots = ["profile", "tests"]
 
 [dependencies]
-native-backend = { path = "../coil/src/native-backend" }
+scheme-core = { path = "core" }
 
 [readers]
-".objects" = "slang.readers"
-".prims" = "slang.readers"
-".primcode" = "slang.readers"
-".scm" = "slang.readers"
-".casing" = "slang.readers"
+".objects" = "slang.readers/reader"
+".prims" = "slang.readers/reader"
+".primcode" = "slang.readers/reader"
 
 [modules]
 "scheme.objects" = "src/scheme/scheme.objects"
 "scheme.prims" = "src/scheme/scheme.prims"
 "scheme.prim-code" = "src/scheme/scheme.primcode"
-"scheme.prelude" = "src/scheme/prelude.scm"
-"scheme.chibi-test" = "src/scheme/chibi-test.scm"
-"scheme.casing" = "src/scheme/special.casing"
-"scheme.repl" = "src/scheme/repl.scm"

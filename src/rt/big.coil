@@ -53,7 +53,7 @@
       (let [m (get (.mag b) 0)] (if (.neg b) (primitive/cast i64 (primitive/isub (: 0 u64) m)) (primitive/cast i64 m)))))
 
 (defn copy [(b Big)] (-> Big)
-  (let [(mut m) (mag-new)] (for x (.mag b) (push! (mut m) x)) (Big :neg (.neg b) :mag m)))
+  (let [(mut m) (mag-new)] (for [x (.mag b)] (push! (mut m) x)) (Big :neg (.neg b) :mag m)))
 
 (defn negate [(b Big)] (-> Big)
   (let [c (copy b)] (Big :neg (and (not (.neg b)) (not (zero? b))) :mag (.mag c))))
@@ -75,7 +75,7 @@
   (let [(mut out) (mag-new)
         n (if (> (len a) (len b)) (len a) (len b))
         (mut carry) (: 0 u64)]
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [x (if (< i (len a)) (get a i) 0)
             y (if (< i (len b)) (get b i) 0)
             s (+ (cast u128 x) (+ (cast u128 y) (cast u128 carry)))]
@@ -88,7 +88,7 @@
 (defn mag-sub [(a (ArrayList u64)) (b (ArrayList u64))] (-> (ArrayList u64))
   (let [(mut out) (mag-new)
         (mut borrow) (: 0 u64)]
-    (for i (range 0 (len a))
+    (for [i (range 0 (len a))]
       (let [x (get a i)
             y (if (< i (len b)) (get b i) 0)
             d1 (primitive/isub x y)
@@ -103,11 +103,11 @@
 (defn mag-mul [(a (ArrayList u64)) (b (ArrayList u64))] (-> (ArrayList u64))
   (let [(mut out) (mag-new)]
     (when (and (> (len a) 0) (> (len b) 0))
-      (for _ (range 0 (+ (len a) (len b))) (push! (mut out) 0))
-      (for i (range 0 (len a))
+      (for [_ (range 0 (+ (len a) (len b)))] (push! (mut out) 0))
+      (for [i (range 0 (len a))]
         (let [(mut carry) (: 0 u128)
               x (cast u128 (get a i))]
-          (for j (range 0 (len b))
+          (for [j (range 0 (len b))]
             (let [t (+ (+ (* x (cast u128 (get b j))) (cast u128 (get out (+ i j)))) carry)]
               (set! (mut out) (+ i j) (cast u64 (& t LIMB-MASK)))
               (set! carry (>> t 64))))
@@ -124,7 +124,7 @@
 (defn mag-divmod-limb [(a (ArrayList u64)) (d u64) (rem (ptr u64))] (-> (ArrayList u64))
   (let [(mut q) (mag-new)
         (mut r) (: 0 u128)]
-    (for _ (range 0 (len a)) (push! (mut q) 0))
+    (for [_ (range 0 (len a))] (push! (mut q) 0))
     (let [(mut i) (- (len a) 1)]
       (while (>= i 0)
         (let [cur (| (<< r 64) (cast u128 (get a i)))]
@@ -140,11 +140,11 @@
   (let [(mut out) (mag-new)
         words (/ bits 64)
         s (% bits 64)]
-    (for _ (range 0 words) (push! (mut out) 0))
+    (for [_ (range 0 words)] (push! (mut out) 0))
     (if (= s 0)
-        (for x a (push! (mut out) x))
+        (for [x a] (push! (mut out) x))
         (let [(mut carry) (: 0 u64)]
-          (for x a
+          (for [x a]
             (push! (mut out) (| (<< x (cast u64 s)) carry))
             (set! carry (>> x (cast u64 (- 64 s)))))
           (when (!= carry 0) (push! (mut out) carry))))
@@ -155,7 +155,7 @@
   (let [(mut out) (mag-new)
         words (/ bits 64)
         s (% bits 64)]
-    (for i (range words (len a))
+    (for [i (range words (len a))]
       (let [x (get a i)
             next (if (< (+ i 1) (len a)) (get a (+ i 1)) 0)]
         (push! (mut out) (if (= s 0) x (| (>> x (cast u64 s)) (<< next (cast u64 (- 64 s))))))))
@@ -170,7 +170,7 @@
 (defn mag-divmod [(a (ArrayList u64)) (b (ArrayList u64)) (rem (mut (ArrayList u64)))] (-> (ArrayList u64))
   (clear! (mut rem))
   (cond
-    (< (mag-cmp a b) 0) (do (for x a (push! (mut rem) x)) (mag-new))
+    (< (mag-cmp a b) 0) (do (for [x a] (push! (mut rem) x)) (mag-new))
     (= (len b) 1)
       (let [(mut r) (: 0 u64)
             q (mag-divmod-limb a (get b 0) (mut r))]
@@ -188,7 +188,7 @@
               base (: 18446744073709551616 u128)
               vtop (cast u128 (get v (- n 1)))
               vnext (cast u128 (get v (- n 2)))]
-          (for _ (range 0 m) (push! (mut q) 0))
+          (for [_ (range 0 m)] (push! (mut q) 0))
           (let [(mut j) (- m 1)]
             (while (>= j 0)
               (let [num (| (<< (cast u128 (get u (+ j n))) 64) (cast u128 (get u (+ j (- n 1)))))
@@ -201,7 +201,7 @@
                   (set! rhat (+ rhat vtop)))
                 ; u[j..j+n] -= qhat * v
                 (let [(mut borrow) (: 0 i128) (mut carry) (: 0 u128)]
-                  (for i (range 0 n)
+                  (for [i (range 0 n)]
                     (let [p (+ (* qhat (cast u128 (get v i))) carry)
                           sub (- (- (cast i128 (get u (+ i j))) (cast i128 (& p LIMB-MASK))) borrow)]
                       (set! carry (>> p 64))
@@ -213,7 +213,7 @@
                         ; Too much was taken: add v back once.
                         (let [(mut c) (: 0 u128)]
                           (set! qhat (- qhat 1))
-                          (for i (range 0 n)
+                          (for [i (range 0 n)]
                             (let [t (+ (+ (cast u128 (get u (+ i j))) (cast u128 (get v i))) c)]
                               (set! (mut u) (+ i j) (cast u64 (& t LIMB-MASK)))
                               (set! c (>> t 64))))
@@ -224,7 +224,7 @@
           (trim! (mut q))
           (trim! (mut u))
           (let [(mut remainder) (shift-right u s)]
-            (for x remainder (push! (mut rem) x))
+            (for [x remainder] (push! (mut rem) x))
             (free! (mut remainder)))
           (free! (mut u))
           (free! (mut v))
@@ -300,12 +300,12 @@
 ;;; Digits (already checked) in `radix` as a Big.
 (defn from-digits [(digits (slice u8)) (radix i64) (neg bool)] (-> Big)
   (let [(mut m) (mag-new)]
-    (for c digits
+    (for [c digits]
       (let [v (cond (and (>= c #\0) (<= c #\9)) (- c #\0)
                     (and (>= c #\a) (<= c #\z)) (+ 10 (- c #\a))
                     :else (+ 10 (- c #\A)))
             (mut carry) (cast u128 v)]
-        (for i (range 0 (len m))
+        (for [i (range 0 (len m))]
           (let [t (+ (* (cast u128 (get m i)) (cast u128 radix)) carry)]
             (set! (mut m) i (cast u64 (& t LIMB-MASK)))
             (set! carry (>> t 64))))
@@ -330,7 +330,7 @@
 
 (defn any-below? [(m (ArrayList u64)) (i i64)] (-> bool)
   (block :any
-    (for k (range 0 (if (< i 0) 0 i)) (when (bit-set? m k) (return-from :any true)))
+    (for [k (range 0 (if (< i 0) 0 i))] (when (bit-set? m k) (return-from :any true)))
     false))
 
 ;;; The nearest double to a/b (b positive), ties to even.
@@ -424,7 +424,7 @@
         b (if swap a0 b0)
         nb (if swap na0 nb0)
         (mut carry) (: 0 u64)]
-    (for i (range 0 nb)
+    (for [i (range 0 nb)]
       (let [x (load (index a i))
             y (load (index b i))
             s1 (primitive/iadd x y)
@@ -433,7 +433,7 @@
             c2 (if (< s2 s1) (: 1 u64) 0)]
         (store! (index dst i) s2)
         (set! carry (| c1 c2))))
-    (for i (range nb na)
+    (for [i (range nb na)]
       (let [x (load (index a i))
             s (primitive/iadd x carry)]
         (store! (index dst i) s)
@@ -445,7 +445,7 @@
 ;;; dst = a - b (assumes a >= b). Works in place if dst == a.
 (defn limbs-sub! [(dst (ptr u64)) (a (ptr u64)) (na i64) (b (ptr u64)) (nb i64)] (-> i64)
   (let [(mut borrow) (: 0 u64)]
-    (for i (range 0 nb)
+    (for [i (range 0 nb)]
       (let [x (load (index a i))
             y (load (index b i))
             d1 (primitive/isub x y)
@@ -454,7 +454,7 @@
             b2 (if (< d1 borrow) (: 1 u64) 0)]
         (store! (index dst i) d2)
         (set! borrow (| b1 b2))))
-    (for i (range nb na)
+    (for [i (range nb na)]
       (let [x (load (index a i))
             d (primitive/isub x borrow)]
         (store! (index dst i) d)
@@ -472,7 +472,7 @@
             (let [(mut carry) (: 0 u64)
                   us (cast u64 s)
                   rs (cast u64 (- 64 s))]
-              (for i (range 0 na)
+              (for [i (range 0 na)]
                 (let [x (load (index a i))]
                   (store! (index dst (+ words i)) (| (<< x us) carry))
                   (set! carry (>> x rs))))
@@ -490,7 +490,7 @@
               (do (copy-limbs! dst (index a words) out) out)
               (let [us (cast u64 s)
                     ls (cast u64 (- 64 s))]
-                (for i (range 0 (- out 1))
+                (for [i (range 0 (- out 1))]
                   (store! (index dst i)
                           (| (>> (load (index a (+ words i))) us)
                              (<< (load (index a (+ (+ words i) 1))) ls))))
@@ -505,7 +505,7 @@
     :else
       (let [(mut carry) (: 0 u128)
             kk (cast u128 k)]
-        (for i (range 0 na)
+        (for [i (range 0 na)]
           (let [t (+ (* (cast u128 (load (index a i))) kk) carry)]
             (store! (index dst i) (cast u64 (& t LIMB-MASK)))
             (set! carry (>> t 64))))
@@ -519,23 +519,23 @@
       0
       (let [out (* 2 na)]
         (zero-limbs! dst out)
-        (for i (range 0 (- na 1))
+        (for [i (range 0 (- na 1))]
           (let [ai (cast u128 (load (index a i)))
                 (mut carry) (: 0 u128)]
-            (for j (range (+ i 1) na)
+            (for [j (range (+ i 1) na)]
               (let [t (+ (+ (* ai (cast u128 (load (index a j)))) (cast u128 (load (index dst (+ i j))))) carry)]
                 (store! (index dst (+ i j)) (cast u64 (& t LIMB-MASK)))
                 (set! carry (>> t 64))))
             (store! (index dst (+ i na)) (cast u64 carry))))
         ; Double off-diagonal terms.
         (let [(mut c) (: 0 u64)]
-          (for k (range 1 out)
+          (for [k (range 1 out)]
             (let [x (load (index dst k))]
               (store! (index dst k) (| (<< x 1) c))
               (set! c (>> x 63)))))
         ; Add diagonal squares a[i]^2.
         (let [(mut carry) (: 0 u128)]
-          (for i (range 0 na)
+          (for [i (range 0 na)]
             (let [ai (cast u128 (load (index a i)))
                   sq (* ai ai)
                   t0 (+ (+ (cast u128 (load (index dst (* 2 i)))) (& sq LIMB-MASK)) carry)
@@ -554,10 +554,10 @@
     (= na 1) (limbs-mul-limb! dst b nb (load a))
     :else
       (do (zero-limbs! dst (+ na nb))
-          (for i (range 0 na)
+          (for [i (range 0 na)]
             (let [ai (cast u128 (load (index a i)))
                   (mut carry) (: 0 u128)]
-              (for j (range 0 nb)
+              (for [j (range 0 nb)]
                 (let [t (+ (+ (* ai (cast u128 (load (index b j)))) (cast u128 (load (index dst (+ i j))))) carry)]
                   (store! (index dst (+ i j)) (cast u64 (& t LIMB-MASK)))
                   (set! carry (>> t 64))))
@@ -567,7 +567,7 @@
 ;;; Add src[0..ns] into dst[0..nd] (nd >= ns, carry fits within nd).
 (defn limbs-add-into! [(dst (ptr u64)) (nd i64) (src (ptr u64)) (ns i64)] (-> void)
   (let [(mut carry) (: 0 u64)]
-    (for i (range 0 ns)
+    (for [i (range 0 ns)]
       (let [x (load (index dst i))
             y (load (index src i))
             s1 (primitive/iadd x y)
@@ -680,7 +680,7 @@
         vn (limbs-shl! v b nb s)
         un0 (limbs-shl! u a na s)
         n vn]
-    (for k (range un0 (+ na 1)) (store! (index u k) 0))
+    (for [k (range un0 (+ na 1))] (store! (index u k) 0))
     (let [m (+ (- na n) 1)
           base (: 18446744073709551616 u128)
           vtop (cast u128 (load (index v (- n 1))))
@@ -699,7 +699,7 @@
           ; u[j..j+n] -= qhat * v
           (let [(mut carry) (: 0 u128)
                 (mut borrow) (: 0 u64)]
-            (for i (range 0 n)
+            (for [i (range 0 n)]
               (let [p (+ (* qhat (cast u128 (load (index v i)))) carry)
                     lo (cast u64 (& p LIMB-MASK))
                     ui (load (index u (+ i j)))
@@ -721,7 +721,7 @@
                 ; Add v back once.
                 (set! qhat (- qhat 1))
                 (let [(mut c) (: 0 u64)]
-                  (for i (range 0 n)
+                  (for [i (range 0 n)]
                     (let [x (load (index u (+ i j)))
                           y (load (index v i))
                           s1 (primitive/iadd x y)
@@ -836,7 +836,7 @@
         (mut cb) (: 1 u64)
         (mut cr) (: 1 u64)
         (mut out) (mag-new)]
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [ma (if (< i na) (get (.mag a) i) (: 0 u64))
             mb (if (< i nb) (get (.mag b) i) (: 0 u64))
             ta (if aneg
@@ -881,9 +881,9 @@
   (if (.neg a)
       (let [(mut na) (bit-not a)
             (mut c) 0]
-        (for x (.mag na) (set! c (+ c (u64-popcount x))))
+        (for [x (.mag na)] (set! c (+ c (u64-popcount x))))
         (big-free! (mut na))
         (- (- 0 c) 1))
       (let [(mut c) 0]
-        (for x (.mag a) (set! c (+ c (u64-popcount x))))
+        (for [x (.mag a)] (set! c (+ c (u64-popcount x))))
         c)))

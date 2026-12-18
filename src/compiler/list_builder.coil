@@ -34,7 +34,7 @@
       (= (.kind n) a/N-PRIM)
         (and (pure-prim? (prims/name (.a n)))
              (block :all
-               (for j (range 0 (.count n))
+               (for [j (range 0 (.count n))]
                  (unless (pure? w (a/kid w n j)) (return-from :all false)))
                true))
       :else false)))
@@ -58,7 +58,7 @@
                 (return-from :call false))
               (set! (.cell s) (.value op)))
         :else (return-from :call false))
-      (for j (range 0 (.count n))
+      (for [j (range 0 (.count n))]
         (unless (pure? w (a/kid w n j)) (return-from :call false)))
       true)))
 

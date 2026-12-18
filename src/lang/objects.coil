@@ -56,12 +56,12 @@
 
 ;;; How many of the fields are values.
 (defn value-fields-of [(fields (ArrayList Field))] (-> i64)
-  (let [(mut n) 0] (for f fields (unless (.raw f) (set! n (+ n 1)))) n))
+  (let [(mut n) 0] (for [f fields] (unless (.raw f) (set! n (+ n 1)))) n))
 
 ;;; How many raw fields come before the first value, if there is a value.
 (defn raw-prefix [(fields (ArrayList Field))] (-> i64)
   (block :done
-    (for i (range 0 (len fields)) (unless (.raw (get fields i)) (return-from :done i)))
+    (for [i (range 0 (len fields))] (unless (.raw (get fields i)) (return-from :done i)))
     (len fields)))
 
 (defn parse [(src (slice u8)) (path (slice u8))] (-> Spec)
@@ -91,7 +91,7 @@
                 (let [name (t/name! (mut c) "an immediate's name")
                       number (cast i64 (t/num! (mut c) "an immediate's number"))
                       payload (t/accept! (mut c) "payload")]
-                  (for i (.immediates s)
+                  (for [i (.immediates s)]
                     (when (= (.number i) number) (t/die (mut c) tok "two immediates have the same number")))
                   (push! (mut (.immediates s)) (Immediate :name name :number number :payload payload))))
           (= word "flag")
@@ -133,13 +133,13 @@
 ;;; The parts, one after another.
 (defn cat [(parts (slice (slice u8)))] (-> (slice u8))
   (let [(mut out) ""]
-    (for p parts (set! out (t/cat2 out p)))
+    (for [p parts] (set! out (t/cat2 out p)))
     out))
 
 ;;; A `def` of the table `vals`, indexed by kind number.
 (defn table! [(o (mut t/Out)) (name (slice u8)) (vals (ArrayList i64))] (-> void)
   (t/emit! (mut o) (cat ["(def " name " ["]))
-  (for v vals (t/emit! (mut o) (cat [" " (int v)])))
+  (for [v vals] (t/emit! (mut o) (cat [" " (int v)])))
   (t/line! (mut o) "])"))
 
 (defn const! [(o (mut t/Out)) (name (slice u8)) (value (slice u8))] (-> void)
@@ -189,14 +189,14 @@
     ; Pairs.
     (t/line! (mut o) "(defn pair-address [(v u64)] (-> (ptr u64)) (primitive/cast (ptr u64) (- v PAIR-TAG)))")
     (t/line! (mut o) "(defn pair-value [(p (ptr u64))] (-> u64) (+ (primitive/cast u64 p) PAIR-TAG))")
-    (for i (range 0 2)
+    (for [i (range 0 2)]
       (let [f (get (.pair-fields s) i)
             off (- (* i 8) (.pair-tag s))]
         (const! (mut o) (t/upper f) (int off))
         (t/line! (mut o) (cat ["(defn " f " [(v u64)] (-> u64) (primitive/load " (at off) "))"]))
         (t/line! (mut o) (cat ["(defn set-" f "! [(v u64) (x u64)] (-> void) (primitive/store! " (at off) " x))"]))))
     ; Immediates.
-    (for i (.immediates s)
+    (for [i (.immediates s)]
       (let [base (hex (cast u64 (| (<< (.number i) (.immediate-bits s)) (.immediate-tag s))))
             name (.name i)]
         (if (.payload i)
@@ -206,7 +206,7 @@
                 (t/line! (mut o) (cat ["(defn " name "-payload [(v u64)] (-> i64) (primitive/cast i64 (>> v 8)))"])))
             (const! (mut o) (t/upper name) base))))
     ; Headers.
-    (for i (range 0 (len (.flags s)))
+    (for [i (range 0 (len (.flags s)))]
       (const! (mut o) (cat ["FLAG-" (t/upper (get (.flags s) i))])
               (hex (<< (: 1 u64) (cast u64 (+ (get (.flag-bits s) i) (.header-bits s)))))))
     (t/line! (mut o) "(defn header [(kind i64) (length i64) (flags u64)] (-> u64)")
@@ -220,13 +220,13 @@
     (t/line! (mut o) "(defn flag? [(v u64) (flag u64)] (-> bool) (!= (& (header-of v) flag) 0))")
     (t/line! (mut o) "(defn set-flag! [(v u64) (flag u64)] (-> void) (primitive/store! (object-address v) (| (header-of v) flag)))")
     (const! (mut o) "KINDS" (int (len (.kinds s))))
-    (for k (.kinds s)
+    (for [k (.kinds s)]
       (let [name (.name k)
             up (t/upper name)
             nfields (len (.fields k))]
         (const! (mut o) (cat ["KIND-" up]) (int (.number k)))
         (t/line! (mut o) (cat ["(defn " name "? [(v u64)] (-> bool) (and (object? v) (= (kind-of v) KIND-" up ")))"]))
-        (for i (range 0 nfields)
+        (for [i (range 0 nfields)]
           (let [fname (cat [name "-" (.name (get (.fields k) i))])
                 off (- (* (+ i 1) 8) otag)]
             (const! (mut o) (t/upper fname) (int off))
@@ -254,7 +254,7 @@
           (mut vstart) (ArrayList::new [i64] (malloc-allocator))
           (mut vfixed) (ArrayList::new [i64] (malloc-allocator))
           (mut vpart) (ArrayList::new [i64] (malloc-allocator))]
-      (for k (.kinds s)
+      (for [k (.kinds s)]
         (push! (mut fixed) (+ 1 (len (.fields k))))
         (push! (mut ebytes) (if (= (.part k) "") 0 (elem-bytes (.part k))))
         (push! (mut vstart) (+ 1 (if (= (value-fields k) 0) (len (.fields k)) (raw-prefix (.fields k)))))
@@ -280,7 +280,7 @@
     (t/line! (mut o) "  (let [kind (header-kind h)] (known-kind! kind) (get KIND-VALUE-START kind)))")
     (t/line! (mut o) "(defn kind-name [(kind i64)] (-> (slice u8))")
     (t/emit! (mut o) "  (cond")
-    (for k (.kinds s)
+    (for [k (.kinds s)]
       (t/emit! (mut o) (cat [" (= kind " (int (.number k)) ") \"" (.name k) "\""])))
     (t/line! (mut o) " :else \"?\"))")
     (t/text-of (mut o))))

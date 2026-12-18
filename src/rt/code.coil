@@ -83,7 +83,7 @@
     (let [start (round-up (.used a) 16)
           p (primitive/index (.chunk a) (+ start ENTRY-PREFIX))]
       (store! (primitive/cast (ptr u64) (primitive/index p ENTRY-CERTIFICATE)) certificate)
-      (for i (range 0 n) (set! (index p i) (get code i)))
+      (for [i (range 0 n)] (set! (index p i) (get code i)))
       (set! (.used a) (+ start bytes))
       (set! (.bytes a) (+ (.bytes a) n))
       (primitive/cast u64 p))))

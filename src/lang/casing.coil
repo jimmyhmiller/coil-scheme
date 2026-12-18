@@ -10,7 +10,7 @@
 
 (defn hex [(s (slice u8)) (path (slice u8)) (line i64)] (-> i64)
   (let [(mut v) 0]
-    (for c s
+    (for [c s]
       (let [d (t/hex-value c)]
         (when (< d 0) (t/fail-at path line 1 "not a hex number"))
         (set! v (+ (* v 16) d))))
@@ -53,7 +53,7 @@
               (t/emit! (mut kinds) (t/cat2 (t/int-text k) " "))
               (t/emit! (mut starts) (t/cat2 (t/int-text total) " "))
               (t/emit! (mut counts) (t/cat2 (t/int-text (- (len ws) 2)) " "))
-              (for j (range 2 (len ws))
+              (for [j (range 2 (len ws))]
                 (t/emit! (mut data) (t/cat2 (t/int-text (hex (get ws j) path line-no)) " ")))
               (set! total (+ total (- (len ws) 2)))
               (set! entries (+ entries 1))))))
@@ -66,5 +66,5 @@
       (t/line! (mut o) (t/cat3 "(def COUNTS [" (t/text-of (mut counts)) "])"))
       (t/line! (mut o) (t/cat3 "(def DATA [" (t/text-of (mut data)) "])"))
       (t/line! (mut o) "(defn lookup [(kind i64) (cp i64)] (-> i64)")
-      (t/line! (mut o) "  (block :found (for i (range 0 ENTRIES) (when (and (= (get KEYS i) cp) (= (get KINDS i) kind)) (return-from :found i))) -1))")
+      (t/line! (mut o) "  (block :found (for [i (range 0 ENTRIES)] (when (and (= (get KEYS i) cp) (= (get KINDS i) kind)) (return-from :found i))) -1))")
       (t/text-of (mut o)))))

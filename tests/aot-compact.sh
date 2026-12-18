@@ -29,16 +29,16 @@ Path(sys.argv[1]).write_text(r'''
 (print (and (equal? #u8"A\x0;λ𝄞\n\\\"" #u8(65 0 206 187 240 157 132 158 10 92 34))
             (equal? #u8x"00aFfF807e" #u8(0 175 255 128 126))
             (equal? #u8x"" #u8())))
-(print (%source-map #("example.js" "outer")
+(print (%source-map #("example.scm" "outer")
          (%source-at #(0 11 9 1 2 3)
            (let ((x 51))
-             (%source-map #("inner.js" "inner") (%source-at #(0 1 4 1 1 1) (- x 9)))))))
+             (%source-map #("inner.scm" "inner") (%source-at #(0 1 4 1 1 1) (- x 9)))))))
 ; A packed location may use the largest 20-bit coordinates or fall
 ; back to a vector. Nested maps change both dictionaries together.
-(print (%source-map #("outer.js" "outer" "second") #(0 1 1 1 0 2 2 8)
+(print (%source-map #("outer.scm" "outer" "second") #(0 1 1 1 0 2 2 8)
         (%source-at 2199023255551
           (let ((v 23))
-            (+ (%source-map #("inner.js" "inner") #(0 1 1 1)
+            (+ (%source-map #("inner.scm" "inner") #(0 1 1 1)
                 (%source-at 1048577 v))
                (%source-at #(0 2000000 10 1 1 1) v))))))
 ; Fragments expand at the reference site and can refer to earlier entries.
@@ -255,77 +255,3 @@ reject '(%fragments #(1) (%fragment -1))' '%fragment index out of range'
 reject '(%fragments #((%fragment 0)) (%fragment 0))' '%fragment index out of range'
 reject '(%fragments #((%fragment 1) 2) (%fragment 0))' '%fragment index out of range'
 reject '(%fragments #(1) (%fragment "0"))' '%fragment needs an integer index'
-
-# Optional JS coverage exercises the shared host primitive entry points
-# and literal/source tables with each of the two AArch64 writers.
-if [ "${1-}" = --with-coil-js ]; then
-  python3 - "$tmp/literals.js" "$tmp/pack.js" "$tmp/blocks.js" <<'PY'
-import json
-import sys
-from pathlib import Path
-prefix = 'abcλ中' * 400
-literals = [json.dumps(prefix, ensure_ascii=False),
-            json.dumps(prefix + '\n\0γ'),
-            json.dumps(prefix + '🎵', ensure_ascii=False),
-            json.dumps(prefix + '\ud800z\udc00')]
-fields = ' '.join(f'#slot{i};' for i in range(4200))
-Path(sys.argv[1]).write_text('''"use strict";
-// Non-ASCII text before and inside a nested function tests byte offsets.
-const before = "🎵", raw = ''' + literals[0] + ''';
-function outer(π) {
-  function inner(λ) { /* 🎵 */ return [π, λ, raw, ''' + ', '.join(literals[1:]) + ''']; }
-  return inner;
-}
-class Fields { ''' + fields + '''
-  set(value) { this.#slot4199 = value; return [this.#slot0, this.#slot4199]; }
-}
-const fn = outer(21);
-console.log(JSON.stringify(fn(2)), JSON.stringify(new Fields().set(12)));
-console.log(outer.toString(), fn.toString());
-''', encoding='utf8')
-rows = ','.join(f'[{i}, bump({i})]' for i in range(750))
-constants = ','.join(f'[0x{i:06X}, 0b{i:b}, 0o{i:o}]' for i in range(750))
-Path(sys.argv[2]).write_text('''
-"use strict";
-let count = 0;
-function bump(i) { if (count !== i) throw Error("order"); return ++count; }
-const all = [''' + rows + '''];
-console.log(count, all.length, all[0][1], all[749][1]);
-function table() { return [''' + constants + ''']; }
-const a = table(), b = table();
-a[18][0] = "changed";
-console.log(a[18][0], b[18][0], b[749][1], b[256][2]);
-console.log(0x1f_ffff_ffff_ffff, 0x20_0000_0000_0001, 0X0, Object.is(-0B0, -0));
-''', encoding='utf8')
-# Start the source table at zero with an unescaped long literal. Include
-# spans in the first, interior and trailing blocks. Split a four-byte
-# scalar between the first two, then read a literal across two more.
-source = 'function start(){return 2}\r\nfunction whole(){/*'
-source += 'x' * (65534-len(source.encode())) + '🎵*/\r\n'
-source += 'function middle(){return "Λ"}\r\n'
-source += 'const table = "' + ('abcdefghijλ' * 13200) + '";\r\n'
-source += 'function end(){return table.slice(-24)}\r\n'
-source += 'return [middle, end, table.length, table.slice(0, 35)]}\r\n'
-source += 'const [mid, last, n, prefix] = whole();\r\n'
-source += 'console.log(whole.toString(),start.toString(),mid.toString(),last.toString());\r\n'
-source += 'console.log(mid(), last(), n, prefix);\r\n'
-Path(sys.argv[3]).write_bytes(source.encode())
-PY
-  for input in tests/coil-js/grouped-chains.js "$tmp/literals.js" "$tmp/pack.js" "$tmp/blocks.js"; do
-    node "$input" >"$tmp/js-want"
-    for writer in object assembly; do
-      modes=compact
-      case "$input" in "$tmp/pack.js"|"$tmp/blocks.js") modes="compact optimized";; esac
-      for mode in $modes; do
-        flag=
-        if [ "$mode" = compact ]; then flag=--compact; fi
-        cp "$input" "$tmp/app.js"
-        SCHEME_AOT_FORMAT=$writer ./coil-js $flag "$tmp/app.js" -o "$tmp/app"
-        rm "$tmp/app.js"
-        SCHEME_GC_STRESS=1 "$tmp/app" >"$tmp/actual"
-        diff -u "$tmp/js-want" "$tmp/actual"
-        echo "ok $writer $mode $(basename "$input")"
-      done
-    done
-  done
-fi

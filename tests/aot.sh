@@ -177,8 +177,8 @@ cat >"$tmp/extrema.scm" <<'SCM'
 (define x (inexact (string->number (cadr (command-line)))))
 (define y (inexact (string->number (caddr (command-line)))))
 (write (abs x)) (newline)
-(write (* (/ 4294967296.0 y) (%js-fmax/u 2147483647.0 +inf.0))) (newline)
-(write (- (/ 1.0 y) (%js-fmin/u 9007199254740991.0 1.0))) (newline)
+(write (* (/ 4294967296.0 y) (max 2147483647.0 +inf.0))) (newline)
+(write (- (/ 1.0 y) (min 9007199254740991.0 1.0))) (newline)
 SCM
 compile_program "$tmp/extrema.scm" -o "$tmp/program"
 "$tmp/program" -0.0 2e300 >"$tmp/out"

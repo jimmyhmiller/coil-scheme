@@ -56,7 +56,7 @@
   (let [(mut as) (ArrayList::new [u32] (malloc-allocator))
         (mut flags) (ArrayList::new [u32] (malloc-allocator))
         (mut types) (ArrayList::new [u8] (malloc-allocator))]
-    (for a args (push! (mut as) a) (push! (mut flags) 0))
+    (for [a args] (push! (mut as) a) (push! (mut flags) 0))
     (push! (mut types) (cast u8 cop/T-I64))
     (cir/call! fp (cir/none) target (primitive/cast (ptr (ArrayList u32)) (mut as))
                (primitive/cast (ptr (ArrayList u32)) (mut flags)) (primitive/cast (ptr (ArrayList u8)) (mut types)) true)

@@ -26,14 +26,14 @@
 (defn number! [(s (ptr Cursor))] (-> i64) (primitive/cast i64 (next! s)))
 (defn values! [(s (ptr Cursor))] (-> (ArrayList u64))
   (let [(mut xs) (ArrayList::new [u64] (malloc-allocator)) n (number! s)]
-    (for i (range 0 n) (push! (mut xs) (next! s)))
+    (for [i (range 0 n)] (push! (mut xs) (next! s)))
     xs))
 (defn relocate [(ctx (ptr h/Ctx)) (v u64)] (-> u64)
   (if (o/cell? v) (primitive/iadd v (.cell-delta ctx)) v))
 
 (defn image-cells! [(s (ptr Cursor)) (ctx (ptr h/Ctx))] (-> (ArrayList u64))
   (let [(mut xs) (ArrayList::new [u64] (malloc-allocator)) n (number! s)]
-    (for i (range 0 n) (push! (mut xs) (relocate ctx (next! s))))
+    (for [i (range 0 n)] (push! (mut xs) (relocate ctx (next! s))))
     xs))
 
 (defn binding! [(s (ptr Cursor)) (ctx (ptr h/Ctx))] (-> a/Binding)
@@ -68,30 +68,30 @@
         (set! (.nary-cells x) (image-cells! s ctx))
         (set! (.arity-cells x) (image-cells! s ctx))
         (let [n (number! s)]
-          (for i (range 0 n)
+          (for [i (range 0 n)]
             (let [g (a/globals! w (d/utf8-of (next! s))) (mut sym) (next! s)]
               (while (!= sym 0)
                 (a/bind-global! w g sym (binding! s ctx))
                 (set! sym (next! s))))))
         (let [n (number! s)]
-          (for i (range 0 n)
+          (for [i (range 0 n)]
             (let [parent (number! s) globals (number! s) count (number! s)
                   f (a/frame! w parent globals -1)]
-              (for j (range 0 count)
+              (for [j (range 0 count)]
                 (let [id (next! s) b (binding! s ctx)] (a/bind! w f id b))))))
         (let [n (number! s)]
-          (for i (range 0 n)
+          (for [i (range 0 n)]
             (let [ls (values! s) ps (values! s) ts (values! s) ell (next! s) env (number! s)]
               (push! (mut (.macros x))
                      (sr/Macro :literals ls :patterns ps :templates ts :ellipsis ell :env env
                                :is-ellipsis (fnptr-of ex/ellipsis?) :is-underscore (fnptr-of ex/underscore?)
                                :resolver (ex/fn-of-resolve x))))))
         (let [n (number! s)]
-          (for i (range 0 n)
+          (for [i (range 0 n)]
             (push! (mut (.library-names x)) (d/utf8-of (next! s)))
             (push! (mut (.library-globals x)) (number! s))
             (let [count (number! s) (mut exports) (ArrayList::new [ex/Export] (malloc-allocator))]
-              (for j (range 0 count)
+              (for [j (range 0 count)]
                 (let [name (next! s) b (binding! s ctx)]
                   (push! (mut exports) (ex/Export :name name :binding b))))
               (push! (mut (.library-exports x)) (alloc/box! (malloc-allocator) (ArrayList ex/Export) exports)))))))))
@@ -110,7 +110,7 @@
 ;;; and registering every dependency. A set bit can only disable a fast path.
 (defn read-guards! [(s (ptr Cursor)) (ctx (ptr h/Ctx))] (-> void)
     (let [n (number! s)]
-      (for i (range 1 n)
+      (for [i (range 1 n)]
         (when (>= i (.guard-count ctx)) (h/guard-slot! ctx))
         (let [slot (index (.guards ctx) i)]
           (store! slot (| (load slot) (next! s))))))
@@ -144,7 +144,7 @@
   (let [(mut cursor) (Cursor :p (primitive/cast (ptr u64) p))
         s (primitive/cast (ptr Cursor) (mut cursor))
         n (number! s)]
-    (for i (range 0 n) (push! (mut (.cells ctx)) (relocate ctx (next! s))))
+    (for [i (range 0 n)] (push! (mut (.cells ctx)) (relocate ctx (next! s))))
     (read-guards! s ctx)
     (run-actions! s vm ctx false)))
 
@@ -161,7 +161,7 @@
 (defn scheme_context_new [] (-> (ptr h/Ctx))
   (h/ctx-new 2097152 67108864))
 
-;;; The main program learns its options during JS bootstrap. Bound its
+;;; The main program learns its options during host bootstrap. Bound its
 ;;; live old generation after collecting any transient bootstrap objects.
 ;;; Workers can supply the same budget before their first allocation.
 (defn install-budget! [(ctx (ptr h/Ctx)) (bytes i64) (notify (ptr i8))] (-> void)
@@ -210,7 +210,7 @@
     (store! (boot/tls-vm) (primitive/cast u64 vm))
     (let [n (number! s)]
       (unless (and (> n 0) (<= n (.rt-cap ctx))) (panic "scheme: invalid runtime table"))
-      (for i (range 0 n) (store! (index (.rt-table ctx) i) (next! s)))
+      (for [i (range 0 n)] (store! (index (.rt-table ctx) i) (next! s)))
       (set! (.rt-count ctx) n))
     (let [code (next! s) winders (next! s) wind-to (next! s)]
       (rt/set-continuation-entries! code (relocate ctx winders) (relocate ctx wind-to)))
@@ -260,7 +260,7 @@
     (set! (.rt-count ctx) n)
     (set! (.p s) (index (.p s) n))
     (let [count (number! s)]
-      (for i (range 0 count) (boot/call-closure vm (next! s))))
+      (for [i (range 0 count)] (boot/call-closure vm (next! s))))
     (: 0 i32)))
 
 (export-c scheme_start)
@@ -268,7 +268,7 @@
   (args/init! argc argv)
   (let [(mut thread) (zeroed Thread)
         (mut cl) (ArrayList::new [(slice u8)] (malloc-allocator))]
-    (for i (range 0 (args/count)) (push! (mut cl) (args/nth i)))
+    (for [i (range 0 (args/count))] (push! (mut cl) (args/nth i)))
     (rt/set-command-line! cl)
     (unless (= (Thread::spawn-configured (mut thread) (fnptr-of run) data (ThreadConfig::new 1073741824 -1)) (: 0 i32))
       (panic "scheme: cannot start a thread"))
@@ -358,8 +358,8 @@
       (while (< (primitive/cast u64 p) (primitive/cast u64 (.top ctx)))
         (call-ptr emit user (load (index p 0)) 0 0 0)
         (set! p (index p 1))))
-    (for v (.roots ctx) (call-ptr emit user v 0 1 0))
-    (for c (.cells ctx) (call-ptr emit user (o/cell-value c) 0 2 0))
+    (for [v (.roots ctx)] (call-ptr emit user v 0 1 0))
+    (for [c (.cells ctx)] (call-ptr emit user (o/cell-value c) 0 2 0))
     (call-ptr emit user (.pending ctx) 0 3 0)
     (call-ptr emit user (.scratch ctx) 0 3 0)))
 

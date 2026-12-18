@@ -1,0 +1,17 @@
+# The compiler, runtime and Scheme libraries shared by embedding profiles.
+[package]
+name = "scheme-core"
+source-roots = ["../src"]
+
+[dependencies]
+native-backend = { path = "../../coil/src/native-backend" }
+
+[readers]
+".scm" = "slang.readers/reader"
+".casing" = "slang.readers/reader"
+
+[modules]
+"scheme.prelude" = "../src/scheme/prelude.scm"
+"scheme.chibi-test" = "../src/scheme/chibi-test.scm"
+"scheme.casing" = "../src/scheme/special.casing"
+"scheme.repl" = "../src/scheme/repl.scm"

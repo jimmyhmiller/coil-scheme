@@ -76,7 +76,7 @@
 (defn c-path [(s u64)] (-> (ArrayList u8))
   (let [text (d/utf8-of s)
         (mut out) (ArrayList::new [u8] (malloc-allocator))]
-    (for c text (push! (mut out) c))
+    (for [c text] (push! (mut out) c))
     (push! (mut out) 0)
     out))
 
@@ -100,12 +100,12 @@
 
 (defn string-input [(ctx (ptr h/Ctx)) (s u64)] (-> u64)
   (let [(mut p) (fresh true false false -1)]
-    (for i (range 0 (o/string-length s)) (push! (mut (.chars p)) (o/string-ref s i)))
+    (for [i (range 0 (o/string-length s))] (push! (mut (.chars p)) (o/string-ref s i)))
     (port! ctx o/FALSE p)))
 
 (defn bytevector-input [(ctx (ptr h/Ctx)) (b u64)] (-> u64)
   (let [(mut p) (fresh true false true -1)]
-    (for i (range 0 (o/bytevector-length b)) (push! (mut (.bytes p)) (o/bytevector-ref b i)))
+    (for [i (range 0 (o/bytevector-length b))] (push! (mut (.bytes p)) (o/bytevector-ref b i)))
     (port! ctx o/FALSE p)))
 
 (defn memory-output [(ctx (ptr h/Ctx)) (binary bool)] (-> u64)
@@ -151,7 +151,7 @@
         (let [rem (- (len (.chars p)) (.pos p))
               data (.data (.chars p))
               pos (.pos p)]
-          (for j (range 0 rem) (store! (index data j) (load (index data (+ pos j)))))
+          (for [j (range 0 rem)] (store! (index data j) (load (index data (+ pos j)))))
           (set! (.len (.chars p)) rem)
           (set! (.pos p) 0))
       :else (do))
@@ -176,7 +176,7 @@
         (clear! (mut (.bytes p)))
         (let [rem (- n i)
               src (.data (.bytes p))]
-          (for j (range 0 rem) (store! (index src j) (load (index src (+ i j)))))
+          (for [j (range 0 rem)] (store! (index src j) (load (index src (+ i j)))))
           (set! (.len (.bytes p)) rem)))))
 
 ;;; Decode unread raw UTF-8 text into `chars` if `read` previously read the file raw.
@@ -231,7 +231,7 @@
                       (return-from :line
                         (d/string-from-buffer! ctx (primitive/index (primitive/cast (ptr u32) (.data chars)) start) count)))))
               (set! (.pos p) at))
-          (for i (range start at) (push! (mut prefix) (get chars i)))
+          (for [i (range start at)] (push! (mut prefix) (get chars i)))
           (when (or (< at end) (not (fill! p)))
             (let [n (len prefix)
                   result (if (and (= n 0) (= at end))
@@ -280,7 +280,7 @@
     :else
       (do (while (fill! p) (do))
           (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
-            (for i (range (.pos p) (len (.chars p))) (d/encode! (mut sb) (cast i64 (get (.chars p) i))))
+            (for [i (range (.pos p) (len (.chars p)))] (d/encode! (mut sb) (cast i64 (get (.chars p) i))))
             (set! (.text p) (finish! (mut sb)))
             (set! (.text-pos p) (.pos p))
             (set! (.text-byte p) 0)
@@ -333,13 +333,13 @@
     (cond
       (< (.fd p) 0) (do (extend! (mut (.chars p)) codes n) (do))
       (has-flags? p PORT-LINE-BUFFERED)
-        (for i (range 0 n) (put-char! p (cast i64 (load (primitive/index codes i)))))
+        (for [i (range 0 n)] (put-char! p (cast i64 (load (primitive/index codes i)))))
       :else
         (let [(mut at) 0]
           (while (< at n)
             ; At most 64 KiB of UTF-8 per chunk.
             (let [end (if (< (- n at) 16384) n (+ at 16384))]
-              (for i (range at end)
+              (for [i (range at end)]
                 (d/encode-bytes! (mut (.bytes p)) (cast i64 (load (primitive/index codes i)))))
               (set! at end)
               (when (> (len (.bytes p)) 65536) (flush! p))))))))

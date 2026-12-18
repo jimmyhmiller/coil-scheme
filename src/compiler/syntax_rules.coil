@@ -72,7 +72,7 @@
            (call-ptr (.is-ellipsis m) (.env (.resolver m)) v (.env m)))))
 
 (defn literal? [(m (ptr Macro)) (v u64)] (-> bool)
-  (block :found (for l (.literals m) (when (= l v) (return-from :found true))) false))
+  (block :found (for [l (.literals m)] (when (= l v) (return-from :found true))) false))
 
 ;;; ---- matching ----
 
@@ -101,7 +101,7 @@
           (unless (or (literal? m p) (ellipsis? m p) (call-ptr (.is-underscore m) (.env (.resolver m)) p (.env m)))
             (push! (mut out) p))
         (o/pair? p) (do (pattern-vars! m (o/car p) (mut out)) (pattern-vars! m (o/cdr p) (mut out)))
-        (o/vector? p) (for i (range 0 (o/vector-length p)) (pattern-vars! m (o/vector-ref p i) (mut out)))
+        (o/vector? p) (for [i (range 0 (o/vector-length p))] (pattern-vars! m (o/vector-ref p i) (mut out)))
         :else (do)))
 
 (defn equal-datum? [(a u64) (b u64)] (-> bool)
@@ -109,7 +109,7 @@
         (and (o/pair? a) (o/pair? b)) (and (equal-datum? (o/car a) (o/car b)) (equal-datum? (o/cdr a) (o/cdr b)))
         (and (o/string? a) (o/string? b))
           (and (= (o/string-length a) (o/string-length b))
-               (block :eq (for i (range 0 (o/string-length a)) (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true))
+               (block :eq (for [i (range 0 (o/string-length a))] (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true))
         (and (o/flonum? a) (o/flonum? b)) (= (o/flonum-bits a) (o/flonum-bits b))
         :else false))
 
@@ -138,19 +138,19 @@
                            (mut f) form
                            (mut matched) (ArrayList::new [i64] (malloc-allocator))]
                        ; Each repetition's matches, by inner variable.
-                       (for _ (range 0 times)
+                       (for [_ (range 0 times)]
                          (when ok
                            (let [(mut s) (ArrayList::new [i64] (malloc-allocator))]
-                             (for _ (range 0 (len (.vars mt))) (push! (mut s) -1))
+                             (for [_ (range 0 (len (.vars mt)))] (push! (mut s) -1))
                              (if (match! mt (o/car p) (o/car f) (mut s))
-                                 (for v inner (push! (mut matched) (get s (var-index mt v))))
+                                 (for [v inner] (push! (mut matched) (get s (var-index mt v))))
                                  (set! ok false))
                              (free! (mut s))
                              (set! f (o/cdr f)))))
                        (and ok
-                            (do (for k (range 0 (len inner))
+                            (do (for [k (range 0 (len inner))]
                                   (let [first (len (.seqs mt))]
-                                    (for t (range 0 times) (push! (mut (.seqs mt)) (get matched (+ (* t (len inner)) k))))
+                                    (for [t (range 0 times)] (push! (mut (.seqs mt)) (get matched (+ (* t (len inner)) k))))
                                     (set-slot! mt (get inner k) (add-match! mt (Match :value 0 :seq true :first first :count times)) (mut slots))))
                                 (match! mt after f (mut slots))))))))
             (and (o/pair? form)
@@ -173,7 +173,7 @@
 
 (defn var-index [(mt (ptr Matcher)) (v u64)] (-> i64)
   (block :found
-    (for i (range 0 (len (.vars mt))) (when (= (get (.vars mt) i) v) (return-from :found i)))
+    (for [i (range 0 (len (.vars mt)))] (when (= (get (.vars mt) i) v) (return-from :found i)))
     (panic "scheme: syntax-rules: a pattern variable was lost")))
 
 (defn set-slot! [(mt (ptr Matcher)) (v u64) (match i64) (slots (mut (ArrayList i64)))] (-> void)
@@ -189,7 +189,7 @@
 
 (defn rename! [(fl (ptr Filler)) (id u64)] (-> u64)
   (block :found
-    (for i (range 0 (len (.renames-from fl)))
+    (for [i (range 0 (len (.renames-from fl)))]
       (when (= (get (.renames-from fl) i) id) (return-from :found (get (.renames-to fl) i))))
     (let [al (h/immortal-object! (.ctx fl) o/KIND-ALIAS 0 o/FLAG-IMMUTABLE)]
       (o/set-alias-name! al id)
@@ -202,11 +202,11 @@
 (defn template-seq-vars! [(fl (ptr Filler)) (t u64) (b (ArrayList i64)) (out (mut (ArrayList i64)))] (-> void)
   (let [mt (.mt fl)]
     (cond (identifier? t)
-            (let [i (block :find (for j (range 0 (len (.vars mt))) (when (= (get (.vars mt) j) t) (return-from :find j))) -1)]
+            (let [i (block :find (for [j (range 0 (len (.vars mt)))] (when (= (get (.vars mt) j) t) (return-from :find j))) -1)]
               (when (and (>= i 0) (>= (get b i) 0) (.seq (get (.all mt) (get b i))))
-                (unless (block :has (for x out (when (= x i) (return-from :has true))) false) (push! (mut out) i))))
+                (unless (block :has (for [x out] (when (= x i) (return-from :has true))) false) (push! (mut out) i))))
           (o/pair? t) (do (template-seq-vars! fl (o/car t) b (mut out)) (template-seq-vars! fl (o/cdr t) b (mut out)))
-          (o/vector? t) (for k (range 0 (o/vector-length t)) (template-seq-vars! fl (o/vector-ref t k) b (mut out)))
+          (o/vector? t) (for [k (range 0 (o/vector-length t))] (template-seq-vars! fl (o/vector-ref t k) b (mut out)))
           :else (do))))
 
 (defn fill [(fl (ptr Filler)) (t u64) (b (ArrayList i64)) (escaped bool)] (-> u64)
@@ -215,7 +215,7 @@
         ctx (.ctx fl)]
     (cond
       (identifier? t)
-        (let [i (block :find (for j (range 0 (len (.vars mt))) (when (= (get (.vars mt) j) t) (return-from :find j))) -1)]
+        (let [i (block :find (for [j (range 0 (len (.vars mt)))] (when (= (get (.vars mt) j) t) (return-from :find j))) -1)]
           (if (and (>= i 0) (>= (get b i) 0))
               (let [x (get (.all mt) (get b i))]
                 (when (.seq x) (fail "a pattern variable is used with too few ellipses" t))
@@ -241,7 +241,7 @@
               n (list-length l)
               out (h/immortal-object! ctx o/KIND-VECTOR n o/FLAG-IMMUTABLE)
               (mut p) l]
-          (for i (range 0 n) (o/vector-set! out i (o/car p)) (set! p (o/cdr p)))
+          (for [i (range 0 n)] (o/vector-set! out i (o/car p)) (set! p (o/cdr p)))
           out)
       :else t)))
 
@@ -254,18 +254,18 @@
     (template-seq-vars! fl t b (mut vars))
     (when (= (len vars) 0) (fail "an ellipsis follows a template with no pattern variable under one" t))
     (let [n (.count (get (.all mt) (get b (get vars 0))))]
-      (for v vars
+      (for [v vars]
         (unless (= (.count (get (.all mt) (get b v))) n)
           (fail "pattern variables under one ellipsis matched different numbers of things" t)))
-      (for k (range 0 n)
+      (for [k (range 0 n)]
         (let [(mut inner) (ArrayList::new [i64] (malloc-allocator))]
-          (for x b (push! (mut inner) x))
-          (for v vars
+          (for [x b] (push! (mut inner) x))
+          (for [v vars]
             (let [seq (get (.all mt) (get b v))]
               (set! (mut inner) v (get (.seqs mt) (+ (.first seq) k)))))
           (if (= depth 1)
               (push! (mut out) (fill fl t inner false))
-              (for item (repeat fl t inner (- depth 1)) (push! (mut out) item)))
+              (for [item (repeat fl t inner (- depth 1))] (push! (mut out) item)))
           (free! (mut inner)))))
     out))
 
@@ -273,14 +273,14 @@
 (defn expand [(ctx (ptr h/Ctx)) (m (ptr Macro)) (form u64) (use-env i64) (r Resolver)] (-> u64)
   (store! (tls-current) (primitive/cast u64 ctx))
   (block :done
-    (for i (range 0 (len (.patterns m)))
+    (for [i (range 0 (len (.patterns m)))]
       (let [p (get (.patterns m) i)
             (mut vars) (ArrayList::new [u64] (malloc-allocator))]
         (pattern-vars! m (o/cdr p) (mut vars))
         (let [(mut mt) (Matcher :m m :use-env use-env :vars vars :matches (ArrayList::new [i64] (malloc-allocator))
                                 :all (ArrayList::new [Match] (malloc-allocator)) :seqs (ArrayList::new [i64] (malloc-allocator)))
               (mut slots) (ArrayList::new [i64] (malloc-allocator))]
-          (for _ (range 0 (len vars)) (push! (mut slots) -1))
+          (for [_ (range 0 (len vars))] (push! (mut slots) -1))
           (when (match! (mut mt) (o/cdr p) (o/cdr form) (mut slots))
             (let [(mut fl) (Filler :ctx ctx :mt (primitive/cast (ptr Matcher) (mut mt)) :renames-from (ArrayList::new [u64] (malloc-allocator))
                                    :renames-to (ArrayList::new [u64] (malloc-allocator)))]

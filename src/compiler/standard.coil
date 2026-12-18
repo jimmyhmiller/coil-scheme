@@ -1,0 +1,150 @@
+;;; Static facts and specialized lowering for Scheme primitives.
+(module scheme.standard)
+(import "scheme.emit" :as e)
+(import "native.cir" :as cir)
+(import "coil.primitive" :as primitive)
+(import "scheme.runtime" :as rt)
+(import "scheme.compile" :as c)
+(import "scheme.ast" :as a)
+(import "scheme.prims" :as prims)
+(import "scheme.objects" :as o)
+(import "native.cir-ops" :as cop)
+(import "scheme.compile" :use [Proc world g expr-type value f64-expr? f64-num-expr?
+                              emit-f64! emit-f64-num!])
+
+(defn known-kind [(t u8)] (-> i64)
+  (cond
+    (= t e/TY-FLONUM) o/KIND-FLONUM
+    (or (= t e/TY-VECTOR) (= t e/TY-MUT-VECTOR) (= t e/TY-NURSERY-VECTOR)) o/KIND-VECTOR
+    (= t e/TY-STRING) o/KIND-STRING
+    (or (= t e/TY-CLOSURE) (= t e/TY-NC-CLOSURE)) o/KIND-CLOSURE
+    (= t e/TY-RECORD) o/KIND-RECORD
+    :else -1))
+
+(defn boolean-prim? [(name (slice u8))] (-> bool)
+  (or (= name "eq?") (= name "eqv?") (= name "equal?") (= name "not")
+      (= name "null?") (= name "pair?") (= name "boolean?") (= name "char?")
+      (= name "symbol?") (= name "string?") (= name "vector?") (= name "bytevector?")
+      (= name "procedure?") (= name "number?") (= name "eof-object?")
+      (= name "%lt") (= name "%le") (= name "%gt") (= name "%ge") (= name "%eq")
+      (= name "zero?") (= name "positive?") (= name "negative?") (= name "odd?") (= name "even?")
+      (= name "%char-eq") (= name "%char-lt") (= name "%char-le") (= name "%char-gt") (= name "%char-ge")
+      (= name "%record?") (= name "%record-is?") (= name "error-object?")
+      (= name "exact?") (= name "inexact?") (= name "exact-integer?") (= name "integer?") (= name "rational?")
+      (= name "nan?") (= name "infinite?") (= name "%real?") (= name "fixnum?") (= name "flonum?")))
+
+(defn result-type [(p (ptr Proc)) (n a/Node) (name (slice u8))] (-> u8)
+  (let [w (world p)]
+    (cond
+      (= name "abs")
+        (if (= (expr-type p (a/kid w n 0)) e/TY-FLONUM) e/TY-FLONUM e/TY-NONE)
+      (= name "%flonum-check") e/TY-FLONUM
+      (or (= name "%fx-add/u") (= name "%fx-sub/u") (= name "%fx-mul/u") (= name "%fx-remainder/u")
+          (= name "%fx-band/u") (= name "%fx-bor/u") (= name "%fx-bxor/u") (= name "%fx-shr-mask/u")
+          (= name "%fixnum-check") (= name "%fixnum/u")) e/TY-FIXNUM
+      :else e/TY-NONE)))
+
+(defn refinement [(name (slice u8))] (-> u8)
+  (cond
+    (= name "fixnum?") e/TY-FIXNUM
+    (= name "flonum?") e/TY-FLONUM
+    (= name "pair?") e/TY-PAIR
+    (= name "vector?") e/TY-VECTOR
+    (= name "string?") e/TY-STRING
+    (= name "char?") e/TY-CHAR
+    (= name "procedure?") e/TY-CLOSURE
+    :else e/TY-NONE))
+
+(defn writes? [(pnm (slice u8))] (-> bool)
+  (or (= pnm "set-car!") (= pnm "set-cdr!") (= pnm "string-set!")
+      (= pnm "bytevector-u8-set!") (= pnm "%record-set!") (= pnm "%record-iset!") (= pnm "%record-slot-set!")
+      (= pnm "%record-slot-set!/u") (= pnm "%vector-set!/u")
+      (= pnm "set-weak-car!") (= pnm "set-weak-cdr!")))
+
+(defn f64-prim? [(p (ptr Proc)) (n a/Node)] (-> bool)
+  (let [w (world p) name (prims/name (.a n))]
+    (cond
+      (and (= (.count n) 2) (= name "%inexact-fn"))
+        (let [op (a/node w (a/kid w n 0))]
+          (and (= (.kind op) a/N-CONST) (o/fixnum? (.value op))
+               (<= (.value op) (o/fixnum 8))
+               (f64-expr? p (a/kid w n 1))))
+      (and (= (.count n) 3) (= name "%select"))
+        (and (f64-expr? p (a/kid w n 1)) (f64-expr? p (a/kid w n 2)))
+      (and (= (.count n) 1) (= name "inexact")) (f64-num-expr? p (a/kid w n 0))
+      (and (= (.count n) 1) (or (= name "abs") (>= (c/rounding-mode name) 0)))
+        (f64-expr? p (a/kid w n 0))
+      (and (= (.count n) 1) (= name "%flonum-check")) true
+      (and (= (.count n) 2) (or (= name "%add") (= name "%sub") (= name "%mul") (= name "%div")))
+        (let [k0 (a/kid w n 0) k1 (a/kid w n 1)]
+          (and (f64-num-expr? p k0) (f64-num-expr? p k1)
+               (or (f64-expr? p k0) (f64-expr? p k1))))
+      :else false)))
+
+(defn emit-f64-prim! [(p (ptr Proc)) (n a/Node)] (-> u32)
+  (let [w (world p) gg (g p) name (prims/name (.a n))]
+    (cond
+      (= name "%inexact-fn")
+        (let [op (o/fixnum-value (.value (a/node w (a/kid w n 0))))
+              arg (emit-f64! p (a/kid w n 1))]
+          (if (= op 8) (e/float-un gg cop/OP-FSQRT arg)
+              (let [target (e/plain-target gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unary-real)))]
+                (e/typed-call! gg (cir/none) target [(e/k gg op) arg] false cop/T-F64))))
+      (>= (c/rounding-mode name) 0)
+        (cir/op1-inst! (.fp gg) cop/OP-FRINT cop/T-F64 (emit-f64! p (a/kid w n 0))
+                       (c/rounding-mode name) 0)
+      (= name "%select")
+        (let [test (e/truthy gg (value p (a/kid w n 0)))
+              yes (emit-f64! p (a/kid w n 1))
+              no (emit-f64! p (a/kid w n 2))]
+          (cir/op3! (.fp gg) cop/OP-SELECT cop/T-F64 test yes no 0 0))
+      (= name "inexact") (emit-f64-num! p (a/kid w n 0))
+      (= name "%flonum-check")
+        (cond
+          (f64-expr? p (a/kid w n 0)) (emit-f64! p (a/kid w n 0))
+          (c/inexact-call? w (a/kid w n 0)) (c/emit-checked-inexact-f64! p (a/node w (a/kid w n 0)))
+          :else
+            (let [v (value p (a/kid w n 0))
+                  obj (e/block! gg)
+                  bad (e/block! gg)
+                  ok (e/block! gg)]
+              (e/branch! gg (e/object? gg v) obj bad)
+              (e/at! gg obj)
+              (e/branch! gg (e/kind-is gg v o/KIND-FLONUM) ok bad)
+              (e/at! gg bad)
+              (cir/mark-cold! (.fp gg) bad)
+              (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-flonum-check)) [v])
+              (e/at! gg ok)
+              (e/unbox-float gg v)))
+      (= name "abs") (e/float-un gg cop/OP-FABS (emit-f64! p (a/kid w n 0)))
+      (= name "sqrt") (e/float-un gg cop/OP-FSQRT (emit-f64! p (a/kid w n 0)))
+      :else
+        (let [op (cond (= name "%add") cop/OP-FADD (= name "%sub") cop/OP-FSUB
+                             (= name "%mul") cop/OP-FMUL :else cop/OP-FDIV)
+                    a (emit-f64-num! p (a/kid w n 0))
+                    b (emit-f64-num! p (a/kid w n 1))]
+                (e/float-bin gg op a b)))))
+
+(defn emit-primitive! [(p (ptr Proc)) (node-id i64) (n a/Node) (test bool) (yes u32) (no u32)] (-> u32)
+  (let [w (world p) gg (g p) name (prims/name (.a n))]
+    (cond
+      (and (> (.level (.c p)) 0) (= (.count n) 2)
+           (or (= name "%lt") (= name "%le") (= name "%gt") (= name "%ge") (= name "%eq"))
+           (let [k0 (a/kid w n 0) k1 (a/kid w n 1)]
+             (and (f64-expr? p k0) (f64-expr? p k1))))
+        (let [a (emit-f64! p (a/kid w n 0))
+              b (emit-f64! p (a/kid w n 1))
+              pred (cond (= name "%lt") cir/F-OLT (= name "%le") cir/F-OLE
+                         (= name "%gt") cir/F-OGT (= name "%ge") cir/F-OGE
+                         :else cir/F-OEQ)
+              cmp (e/float-cmp gg pred a b)]
+          (if test (do (e/branch! gg cmp yes no) 0) (e/bool gg cmp)))
+      ;; A non-allocating primitive can select a
+      ;; boxed operand in place. Reboxing the result here would insert
+      ;; a collection invisible to may-collect?, leaving earlier
+      ;; arguments unrooted. Unboxed consumers still fuse the operation.
+      (and (not test) (> (.level (.c p)) 0) (prims/slow? (.a n)) (f64-expr? p node-id))
+        (c/box-f64! p (emit-f64! p node-id))
+      (c/should-unbox-float? p n) (c/emit-unboxed-float! p node-id test yes no)
+      (and (not test) (> (.level (.c p)) 0) (c/cons-chain? (world p) n)) (c/emit-cons-chain! p node-id)
+      :else (c/prim-expr-plain p n test yes no))))

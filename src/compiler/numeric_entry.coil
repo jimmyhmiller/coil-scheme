@@ -47,7 +47,7 @@
 (defn local-bound? [(s (ptr Candidate)) (v i64)] (-> bool)
   (or (>= (param-index s v) 0)
       (block :found
-        (for lv (.locals s) (when (= lv v) (return-from :found true)))
+        (for [lv (.locals s)] (when (= lv v) (return-from :found true)))
         false)))
 
 (defn pure-value-node? [(s (ptr Candidate)) (i i64)] (-> bool)
@@ -99,7 +99,7 @@
         (let [count (/ (.count n) 2)
               mark (len (.locals s))
               ok (block :ok
-                   (for j (range 0 count)
+                   (for [j (range 0 count)]
                      (let [v (a/kid w n (* j 2))
                            init (a/kid w n (+ (* j 2) 1))]
                        (when (or (.mutated (a/var w v)) (not (eligible? s init false)))
@@ -138,7 +138,7 @@
 
 (defn param-index [(s (ptr Candidate)) (v i64)] (-> i64)
   (block :find
-    (for j (range 0 (.count (.cl s)))
+    (for [j (range 0 (.count (.cl s)))]
       (when (= v (get (.kids (.w s)) (+ (.first (.cl s)) j))) (return-from :find j)))
     -1))
 
@@ -156,7 +156,7 @@
         (let [count (/ (.count n) 2)
               mark (len (.locals s))
               ok (block :ok
-                   (for j (range 0 count)
+                   (for [j (range 0 count)]
                      (let [v (a/kid w n (* j 2))
                            init (a/kid w n (+ (* j 2) 1))]
                        (when (or (.mutated (a/var w v)) (not (eligible? s init false)))
@@ -190,7 +190,7 @@
             (when (= (.kind op) a/N-GLOBAL) (set! (.cell s) (.value op)))
             (set! (.recursive s) true)
             (unless tail (set! (.non-tail s) true))
-            (for j (range 0 (.count n))
+            (for [j (range 0 (.count n))]
               (unless (eligible? s (a/kid w n j) false) (return-from :call false)))
             true))
       :else false)))
@@ -223,7 +223,7 @@
         (mut args) (ArrayList::new [u32] (malloc-allocator))]
     (unless tail (retry-if! s (e/eq g (.depth s) (e/k g 0))))
     (push! (mut args) (if tail (.depth s) (e/sub g (.depth s) (e/k g 1))))
-    (for j (range 0 (.count n)) (push! (mut args) (value s (a/kid w n j) false)))
+    (for [j (range 0 (.count n))] (push! (mut args) (value s (a/kid w n j) false)))
     (let [r (e/typed-call! g (.symbol s) (cir/none) (slice args) tail (.ty s))]
       (free! (mut args))
       (unless tail
@@ -239,7 +239,7 @@
         (let [count (/ (.count test) 2)
               mark (len (.let-vars s))
               lmark (len (.locals c))]
-          (for j (range 0 count)
+          (for [j (range 0 count)]
             (let [v (a/kid w test (* j 2))
                   val (value s (a/kid w test (+ (* j 2) 1)) false)]
               (push! (mut (.let-vars s)) v)
@@ -282,7 +282,7 @@
         (let [count (/ (.count n) 2)
               mark (len (.let-vars s))
               lmark (len (.locals c))]
-          (for j (range 0 count)
+          (for [j (range 0 count)]
             (let [v (a/kid w n (* j 2))
                   val (value s (a/kid w n (+ (* j 2) 1)) false)]
               (push! (mut (.let-vars s)) v)
@@ -357,7 +357,7 @@
             (and (call-free? w (.a n)) (call-free? w (.b n)) (call-free? w (.c n)))
           (= (.kind n) a/N-PRIM)
             (block :args
-              (for j (range 0 (.count n))
+              (for [j (range 0 (.count n))]
                 (unless (call-free? w (a/kid w n j)) (return-from :args false)))
               true)
           :else true)))
@@ -369,7 +369,7 @@
           (= (.kind n) a/N-CALL)
             (let [last (- (.count n) 1)]
               (and (block :args
-                     (for j (range 0 last)
+                     (for [j (range 0 last)]
                        (unless (call-free? w (a/kid w n j)) (return-from :args false)))
                      true)
                    (let [arg (a/kid w n last)]
@@ -389,11 +389,11 @@
               next (e/add g top (e/k g (pending-bytes (.count n))))
               last (- (.count n) 1)]
           (retry-if! s (e/ult g (.limit l) next))
-          (for j (range 0 last)
+          (for [j (range 0 last)]
             (e/st! g top (* 8 j) (value s (a/kid w n j) false)))
           (e/def! g (.top l) next)
           (loop-call! l (a/node w (a/kid w n last))))
-        (do (for j (range 0 (.count n))
+        (do (for [j (range 0 (.count n))]
               (e/def! g (get (.vars l) j) (value s (a/kid w n j) false)))
             (e/br! g (.header l))))))
 
@@ -416,7 +416,7 @@
               (e/at! g resume)
               (let [prev (e/sub g top (e/k g (pending-bytes count)))]
                 (e/def! g (.top l) prev)
-                (for j (range 0 (- count 1))
+                (for [j (range 0 (- count 1))]
                   (e/def! g (get (.vars l) j) (e/ld g prev (* 8 j))))
                 (e/def! g (get (.vars l) (- count 1)) answer)
                 (e/br! g (.header l)))))))
@@ -432,15 +432,15 @@
         header (e/block! g)
         (mut vars) (ArrayList::new [u32] (malloc-allocator))
         (mut params) (ArrayList::new [u32] (malloc-allocator))]
-    (for _ (range 0 (.count (.cl s)))
+    (for [_ (range 0 (.count (.cl s)))]
       (push! (mut params) (cir/arg! fp cop/T-I64 false))
       (push! (mut vars) (e/var! g)))
     (e/def! g top base)
-    (for j (range 0 (len vars)) (e/def! g (get vars j) (get params j)))
+    (for [j (range 0 (len vars))] (e/def! g (get vars j) (get params j)))
     (e/br! g header)
     (e/at! g header)
     (clear! (mut params))
-    (for v (slice vars) (push! (mut params) (e/use g v)))
+    (for [v (slice vars)] (push! (mut params) (e/use g v)))
     (let [(mut entry) (Entry :candidate s :g g :symbol (cir/none) :depth 0 :ty cop/T-I64 :params (slice params)
                              :let-vars (ArrayList::new [i64] (malloc-allocator))
                              :let-vals (ArrayList::new [u32] (malloc-allocator)))
@@ -462,7 +462,7 @@
         ty (if (.floating s) cop/T-F64 cop/T-I64)
         depth (cir/arg! fp cop/T-I64 false)
         (mut params) (ArrayList::new [u32] (malloc-allocator))]
-    (for _ (range 0 (.count (.cl s))) (push! (mut params) (cir/arg! fp ty false)))
+    (for [_ (range 0 (.count (.cl s)))] (push! (mut params) (cir/arg! fp ty false)))
     (let [(mut entry) (Entry :candidate s :g g :symbol symbol :depth depth :ty ty :params (slice params)
                              :let-vars (ArrayList::new [i64] (malloc-allocator))
                              :let-vals (ArrayList::new [u32] (malloc-allocator)))]

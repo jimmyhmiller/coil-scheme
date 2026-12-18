@@ -1,0 +1,3 @@
+(module slang.operations)
+(import "slang.standard" :reexport)
+(const EMITTER "scheme.emit")

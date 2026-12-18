@@ -20,7 +20,7 @@
       (cond
         (or (= k a/N-CONST) (= k a/N-LAMBDA)) true
         (and (= k a/N-PRIM) (prim/word-only? (.a n)))
-          (do (for j (range 0 (.count n))
+          (do (for [j (range 0 (.count n))]
                 (unless (inert? w (a/kid w n j)) (return-from :done false)))
               true)
         :else false))))
@@ -36,13 +36,13 @@
     ;; Register the complete group before traversing an effectful
     ;; initializer. Such a use can select a later letrec binding.
     (unless (and (= (.kind n) a/N-LET) (= (.a n) a/LET-ESCAPE))
-      (for j (range 0 count)
+      (for [j (range 0 count)]
         (let [v (a/var w (a/kid w n (* 2 j))) init (a/kid w n (+ (* 2 j) 1))]
           (when (and (not (.needed v)) (inert? w init))
             (set! (.deferred v) init)
             (set! candidates true)))))
     (when candidates (push! (mut (.trim s)) index))
-    (for j (range 0 count)
+    (for [j (range 0 count)]
       (let [v (a/var w (a/kid w n (* 2 j)))]
         (when (< (.deferred v) 0) (visit! s (a/kid w n (+ (* 2 j) 1))))))
     (visit! s (.b n))))
@@ -61,7 +61,7 @@
                   (visit! s (if (= (.value test) o/FALSE) (.c n) (.b n))))
               (do (visit! s (.a n)) (visit! s (.b n)) (visit! s (.c n)))))
       (= k a/N-DO)
-        (do (for j (range 0 (/ (.count n) 3))
+        (do (for [j (range 0 (/ (.count n) 3))]
               (visit! s (a/kid w n (+ (* j 3) 1)))
               (visit! s (a/kid w n (+ (* j 3) 2))))
             (visit! s (.a n)) (visit! s (.b n)) (visit! s (.c n)))
@@ -69,14 +69,14 @@
         (let [lam (a/lam w (.a n))]
           (unless (.reachable lam)
             (set! (.reachable lam) true)
-            (for c (.clauses lam) (visit! s (.body (a/clause w c))))))
+            (for [c (.clauses lam)] (visit! s (.body (a/clause w c))))))
       (or (= k a/N-LET) (= k a/N-LETREC)) (bindings! s index n)
       (or (= k a/N-CALL) (= k a/N-PRIM) (= k a/N-RECORD))
         (do (when (= k a/N-CALL) (visit! s (.a n)))
-            (for j (range 0 (.count n)) (visit! s (a/kid w n j))))
+            (for [j (range 0 (.count n))] (visit! s (a/kid w n j))))
       (= k a/N-SEQ)
         (let [(mut count) 0]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (let [kid (a/kid w n j)]
               (when (or (= j (- (.count n) 1)) (not (inert? w kid)))
                 (visit! s kid)
@@ -94,7 +94,7 @@
         (let [yes (!= (.value (a/node w (.a n))) o/FALSE)]
           (set! (mut (.nodes w)) index (a/node w (if yes (.b n) (.c n)))))
         (let [(mut count) 0]
-          (for j (range 0 (/ (.count n) 2))
+          (for [j (range 0 (/ (.count n) 2))]
             (let [id (a/kid w n (* j 2)) v (a/var w id)]
               (when (or (< (.deferred v) 0) (.needed v))
                 (when (!= count (* j 2))

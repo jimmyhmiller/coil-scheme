@@ -13,7 +13,7 @@
         src (args/nth 1)
 
         data (rd/read-all ctx src "test")]
-    (for v data
+    (for [v data]
       (println "{}    {}" (w/text-of v w/MODE-WRITE) (w/text-of v w/MODE-DISPLAY)))
 
     0))

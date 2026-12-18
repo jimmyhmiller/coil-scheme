@@ -161,7 +161,7 @@
     n))
 
 (defn nth [(v u64) (i i64)] (-> u64)
-  (let [(mut p) v] (for _ (range 0 i) (set! p (o/cdr p))) (o/car p)))
+  (let [(mut p) v] (for [_ (range 0 i)] (set! p (o/cdr p))) (o/car p)))
 
 (defn identifier? [(v u64)] (-> bool) (or (o/symbol? v) (o/alias? v)))
 
@@ -195,20 +195,20 @@
                 (do (set! (mut copies) q q)
                     (if (o/pair? q)
                         (do (push! (mut todo) (o/car q)) (push! (mut todo) (o/cdr q)))
-                        (for j (range 0 (o/vector-length q))
+                        (for [j (range 0 (o/vector-length q))]
                           (push! (mut todo) (o/vector-ref q j)))))
               :else (do))))
         (when aliases
-          (for q copies
+          (for [q copies]
             (set! (mut copies) q
               (if (o/pair? q) (h/immortal-pair! (ctx x) o/NULL o/NULL)
                   (h/immortal-object! (ctx x) o/KIND-VECTOR (o/vector-length q) o/FLAG-IMMUTABLE))))
-          (for q copies
+          (for [q copies]
             (let [out (stripped cp q)]
               (if (o/pair? q)
                   (do (o/set-car! out (stripped cp (o/car q)))
                       (o/set-cdr! out (stripped cp (o/cdr q))))
-                  (for j (range 0 (o/vector-length q))
+                  (for [j (range 0 (o/vector-length q))]
                     (o/vector-set! out j (stripped cp (o/vector-ref q j))))))))
         (let [out (stripped cp v)]
           (free! (mut todo))
@@ -436,7 +436,7 @@
 ;;; The primitive a call of `cell` with `count` arguments is, or -1.
 (defn arity-prim [(x (ptr Expander)) (cell u64) (count i64)] (-> i64)
   (block :found
-    (for i (range 0 (len ARITY-PRIMS))
+    (for [i (range 0 (len ARITY-PRIMS))]
       (let [row (get ARITY-PRIMS i)]
         (when (and (= (get (.arity-cells x) i) cell) (= (.count row) count))
           (return-from :found (prims/lookup (.prim row))))))
@@ -444,7 +444,7 @@
 
 (defn nary-op [(x (ptr Expander)) (cell u64)] (-> i64)
   (block :found
-    (for i (range 0 (len NARY))
+    (for [i (range 0 (len NARY))]
       (when (= (get (.nary-cells x) i) cell) (return-from :found i)))
     -1))
 
@@ -465,20 +465,20 @@
           (cond (= n 0) identity
                 (= n 1) (prim-node x prim [(get args 0) identity])
                 :else (let [(mut acc) (prim-node x prim [(get args 0) (get args 1)])]
-                        (for i (range 2 n) (set! acc (prim-node x prim [acc (get args i)])))
+                        (for [i (range 2 n)] (set! acc (prim-node x prim [acc (get args i)])))
                         acc)))
       (or (= kind "1") (= kind "3"))
         (if (= n 1)
             (prim-node x prim [(const-node x (o/fixnum (if (= kind "3") 1 0))) (get args 0)])
             (let [(mut acc) (prim-node x prim [(get args 0) (get args 1)])]
-              (for i (range 2 n) (set! acc (prim-node x prim [acc (get args i)])))
+              (for [i (range 2 n)] (set! acc (prim-node x prim [acc (get args i)])))
               acc))
       (= n 2) (prim-node x prim [(get args 0) (get args 1)])
       :else
         ; A chain: each argument once, in order, then the comparisons of neighbours.
         (let [(mut pairs) (ArrayList::new [i64] (malloc-allocator))
               (mut temps) (ArrayList::new [i64] (malloc-allocator))]
-          (for i (range 0 n)
+          (for [i (range 0 n)]
             (let [t (temp! x f "cmp")]
               (push! (mut temps) t)
               (push! (mut pairs) t)
@@ -534,7 +534,7 @@
         (do
           (unless (= (o/vector-length loc) 6) (fail "%source-at needs six location fields" form))
           (let [out (h/immortal-object! (ctx x) o/KIND-VECTOR 6 o/FLAG-IMMUTABLE)]
-            (for i (range 0 6)
+            (for [i (range 0 6)]
               (let [field (o/vector-ref loc i)]
                 (o/vector-set! out i (if (or (= i 0) (= i 3)) (source-name names field form) field))))
             out)))))
@@ -575,7 +575,7 @@
           (fail "%source-map needs names, optional frames and an expression" form))
         (let [w (world x) inner (a/frame! w f -1 (a/frame-lam w f)) names (cadr form)
               frames (if (= n 4) (nth form 2) (: 0 u64))]
-          (for i (range 0 (o/vector-length names))
+          (for [i (range 0 (o/vector-length names))]
             (unless (o/string? (o/vector-ref names i)) (fail "%source-map expects strings" names)))
           (when (= n 4) (check-source-frames! names frames form))
           (set! (.source-names (elem (mut (.frames w)) inner)) names)
@@ -659,7 +659,7 @@
       (let [inner (a/frame! (world x) f -1 (a/frame-lam (world x) f))
             bindings (cadr form)
             env (if (= sp SP-LETREC-SYNTAX) inner f)]
-        (for i (range 0 (length-of form bindings))
+        (for [i (range 0 (length-of form bindings))]
           (let [b (nth bindings i)]
             (a/bind! (world x) inner (car b) (a/Binding :kind a/B-MACRO :a (macro! x (cadr b) env) :value 0))))
         (body-seq x (cddr form) inner))
@@ -676,7 +676,7 @@
           (when (and (not record) (< p 0)) (fail "%prim has an unknown primitive" form))
           (unless (if record (>= n 3) (prims/takes? p (- n 2)))
             (fail "%prim has the wrong number of arguments" form))
-          (for i (range 2 n) (push! (mut args) (expand x (nth form i) f)))
+          (for [i (range 2 n)] (push! (mut args) (expand x (nth form i) f)))
           (if record
               (a/with-kids! (world x) a/N-RECORD 0 0 (slice args))
               (primitive-call x p (slice args)))))
@@ -805,14 +805,14 @@
 (defn frame-body [(x (ptr Expander)) (fb i64) (items (slice Item)) (count i64)] (-> i64)
   (let [w (world x) env (temp! x fb "lexical-frame")
         (mut slot) 0 (mut code) (ArrayList::new [i64] (malloc-allocator))]
-    (for it items
+    (for [it items]
       (when (>= (.var it) 0)
         (let [name (definition-name (.form it)) b (resolve x name fb)]
           (when (and (= (.kind b) a/B-LOCAL) (= (.a b) (.var it)))
             (a/bind! w fb name (a/Binding :kind a/B-FRAME :a env :value (o/fixnum slot)))))
         (set! slot (+ slot 1))))
     (set! slot 0)
-    (for it items
+    (for [it items]
       (if (< (.var it) 0)
           (push! (mut code) (expand x (.form it) fb))
           (let [init (.value (definition x (.form it) fb))]
@@ -847,9 +847,9 @@
             (= sp SP-BEGIN)
               (let [(mut rest) (ArrayList::new [u64] (malloc-allocator))]
                 (let [(mut q) (o/cdr form)] (while (o/pair? q) (push! (mut rest) (o/car q)) (set! q (o/cdr q))))
-                (for j (range (+ i 1) (len queue)) (push! (mut rest) (get queue j)))
+                (for [j (range (+ i 1) (len queue))] (push! (mut rest) (get queue j)))
                 (while (> (len queue) i) (pop! (mut queue)))
-                (for r rest (push! (mut queue) r)))
+                (for [r rest] (push! (mut queue) r)))
             (= sp SP-DEFINE)
               (let [id (definition-name form)
                     v (a/var! w (root-name id) (a/frame-lam w fb))]
@@ -868,7 +868,7 @@
             :else (do (push! (mut items) (Item :var -1 :form form :tree -1)) (set! i (+ i 1)))))))
     (if (and (> defines 0) (>= (len items) WIDE-LET)
              (block :wide
-               (for i (range 0 (len items))
+               (for [i (range 0 (len items))]
                  (when (and (>= i (- WIDE-LET 1)) (>= (.var (get items i)) 0))
                    (return-from :wide true)))
                false))
@@ -881,7 +881,7 @@
 (defn local-body [(x (ptr Expander)) (fb i64) (items (mut (ArrayList Item))) (defines i64) (forms u64)] (-> i64)
   (let [w (world x)]
     ; Expand them all, the definitions' names now bound.
-    (for i (range 0 (len items))
+    (for [i (range 0 (len items))]
       (let [it (get items i)]
         (when (< (.tree it) 0)
           (set! (.tree (elem items i))
@@ -890,14 +890,14 @@
                     (expand x (.form it) fb))))))
     (if (= defines 0)
         (let [(mut xs) (ArrayList::new [i64] (malloc-allocator))]
-          (for it items (push! (mut xs) (.tree it)))
+          (for [it items] (push! (mut xs) (.tree it)))
           (seq-node x (slice xs)))
         (let [(mut last) -1]
-          (for i (range 0 (len items)) (when (>= (.var (get items i)) 0) (set! last i)))
+          (for [i (range 0 (len items))] (when (>= (.var (get items i)) 0) (set! last i)))
           (when (= last (- (len items) 1)) (fail "a body needs an expression after its definitions" forms))
           (let [(mut pairs) (ArrayList::new [i64] (malloc-allocator))
                 (mut tail) (ArrayList::new [i64] (malloc-allocator))]
-            (for i (range 0 (len items))
+            (for [i (range 0 (len items))]
               (let [it (get items i)]
                 (if (<= i last)
                     (do (push! (mut pairs) (if (>= (.var it) 0) (.var it) (temp! x fb "body")))
@@ -997,7 +997,7 @@
         let-id (base-id x "let")
         lambda (base-id x "lambda")
         cwv (base-id x "call-with-values")]
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [b (nth bindings i)]
         (unless (and (o/pair? b) (o/pair? (cdr b)) (= (cddr b) o/NULL))
           (fail "a let-values binding is (formals expression)" form))))
@@ -1015,10 +1015,10 @@
                                           (list-of x [let-id (values-bindings x t formals o/NULL) inner]))]))
               (list-of x [cwv (list-of x [lambda o/NULL (cadr b)]) (list-of x [lambda formals inner])])))
       (block :plain
-        (for i (range 0 n) (unless (plain-formals? (car (nth bindings i))) (return-from :plain false)))
+        (for [i (range 0 n)] (unless (plain-formals? (car (nth bindings i))) (return-from :plain false)))
         true)
         (let [(mut temps) (ArrayList::new [u64] (malloc-allocator))]
-          (for _ (range 0 n) (push! (mut temps) (gensym! x "vals")))
+          (for [_ (range 0 n)] (push! (mut temps) (gensym! x "vals")))
           (let [(mut binds) o/NULL
                 (mut i) (- n 1)]
             (while (>= i 0)
@@ -1037,7 +1037,7 @@
               inner)))
       :else
         (let [(mut temps) (ArrayList::new [u64] (malloc-allocator))]
-          (for i (range 0 n) (push! (mut temps) (temp-formals x (car (nth bindings i)))))
+          (for [i (range 0 n)] (push! (mut temps) (temp-formals x (car (nth bindings i)))))
           (let [(mut binds) o/NULL
                 (mut i) (- n 1)]
             (while (>= i 0)
@@ -1062,7 +1062,7 @@
 
 ;;; Where field `id` is among `fields`, or -1.
 (defn field-index [(fields (ArrayList u64)) (id u64)] (-> i64)
-  (block :found (for i (range 0 (len fields)) (when (= (root-name (get fields i)) (root-name id)) (return-from :found i))) -1))
+  (block :found (for [i (range 0 (len fields))] (when (= (root-name (get fields i)) (root-name id)) (return-from :found i))) -1))
 
 ;;; (define-record-type name (constructor field …) predicate (field accessor [modifier]) …)
 (defn record-type-form [(x (ptr Expander)) (form u64) (f i64)] (-> u64)
@@ -1090,7 +1090,7 @@
         lambda (base-id x "lambda")
         (mut fields) (ArrayList::new [u64] (malloc-allocator))
         (mut out) (ArrayList::new [u64] (malloc-allocator))]
-    (for i (range 0 nfields)
+    (for [i (range 0 nfields)]
       (let [spec (nth specs i)]
         (push! (mut fields) (if (o/pair? spec) (car spec) spec))))
     (push! (mut out) (base-id x "begin"))
@@ -1102,7 +1102,7 @@
               cargs (if (o/pair? ctor) (cdr ctor) (list-of x (slice fields)))
               (mut vals) (ArrayList::new [u64] (malloc-allocator))
               (mut call) (ArrayList::new [u64] (malloc-allocator))]
-          (for _ (range 0 nfields) (push! (mut vals) (quoted x o/UNSPECIFIED)))
+          (for [_ (range 0 nfields)] (push! (mut vals) (quoted x o/UNSPECIFIED)))
           (let [(mut p) cargs]
             (while (o/pair? p)
               (let [i (field-index fields (o/car p))]
@@ -1112,11 +1112,11 @@
           (push! (mut call) (base-id x "%prim"))
           (push! (mut call) (sym! x "%record-new"))
           (push! (mut call) name)
-          (for v vals (push! (mut call) v))
+          (for [v vals] (push! (mut call) v))
           (push! (mut out) (list-of x [define cname (list-of x [lambda cargs (list-of x (slice call))])]))))
       (let [v (gensym! x "x")]
         (push! (mut out) (list-of x [define pred (list-of x [lambda (list-of x [v]) (list-of x [(base-id x "%record?") v name])])])))
-      (for i (range 0 nfields)
+      (for [i (range 0 nfields)]
         (let [spec (nth specs i)]
           (when (and (o/pair? spec) (o/pair? (cdr spec)))
             (let [v (gensym! x "x")]
@@ -1155,7 +1155,7 @@
 ;;; stack usage bounded even for many thousands of effectful expressions.
 (defn collect-bindings [(x (ptr Expander)) (f i64) (names (slice u64))] (-> i64)
   (let [(mut values) (ArrayList::new [i64] (malloc-allocator))]
-    (for b names
+    (for [b names]
       (push! (mut values) (if (= (cdr b) o/NULL) (const-node x o/UNSPECIFIED) (expand x (cadr b) f))))
     (let [result (collect-values x f (slice values))]
       (free! (mut values))
@@ -1202,7 +1202,7 @@
         n (length-of form bindings) (mut rest) bindings (mut prefix) 0
         (mut names) (ArrayList::new [u64] (malloc-allocator))
         (mut pairs) (ArrayList::new [i64] (malloc-allocator))]
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [b (car rest)]
         (set! rest (cdr rest))
         (unless (and (o/pair? b) (identifier? (car b))
@@ -1217,14 +1217,14 @@
           inner (if rec fl f)]
       ; Allocate all variable identities first, including those of later
       ; definitions referred to by a recursive initializer.
-      (for i (range 0 start)
+      (for [i (range 0 start)]
         (let [id (car (get names i)) v (a/var! w (root-name id) (a/frame-lam w f))]
           (a/bind! w fl id (a/Binding :kind a/B-LOCAL :a v :value 0))
           (push! (mut pairs) v)
           (push! (mut pairs) -1)))
-      (for i (range start n)
+      (for [i (range start n)]
         (a/bind! w fl (car (get names i)) (a/Binding :kind a/B-FRAME :a env :value (o/fixnum (- i start)))))
-      (for i (range 0 start)
+      (for [i (range 0 start)]
         (let [b (get names i)]
           (set! (mut pairs) (+ (* 2 i) 1)
                 (if (= (cdr b) o/NULL) (const-node x o/UNSPECIFIED) (expand x (cadr b) inner)))))
@@ -1241,7 +1241,7 @@
                            make (prim-node x "make-vector" [(const-node x (o/fixnum (- n start))) init])]
                        (push! (mut pairs) env)
                        (push! (mut pairs) make)
-                       (for i (range start n)
+                       (for [i (range start n)]
                          (let [b (get names i) rhs (if (= (cdr b) o/NULL) o/UNSPECIFIED (cadr b))]
                            (unless (= rhs fill)
                              (let [value (expand x rhs inner)]
@@ -1262,7 +1262,7 @@
     (o/pair? d) (or (datum-mentions-root? (o/car d) sym) (datum-mentions-root? (o/cdr d) sym))
     (o/vector? d)
       (block :found
-        (for i (range 0 (o/vector-length d))
+        (for [i (range 0 (o/vector-length d))]
           (when (datum-mentions-root? (o/vector-ref d i) sym) (return-from :found true)))
         false)
     :else false))
@@ -1283,7 +1283,7 @@
             (while (>= i 0)
               (set! formals (h/immortal-pair! (ctx x) (car (nth bindings i)) formals))
               (set! i (- i 1))))
-          (for i (range 0 n) (push! (mut inits) (expand x (cadr (nth bindings i)) f)))
+          (for [i (range 0 n)] (push! (mut inits) (expand x (cadr (nth bindings i)) f)))
           (let [fl (a/frame! w f -1 (a/frame-lam w f))
                 v (a/var! w (root-name name) (a/frame-lam w f))]
             (a/bind! w fl name (a/Binding :kind a/B-LOCAL :a v :value 0))
@@ -1372,13 +1372,13 @@
         (mut inits) (ArrayList::new [i64] (malloc-allocator))
         (mut params) (ArrayList::new [i64] (malloc-allocator))
         (mut bindings) (ArrayList::new [i64] (malloc-allocator))]
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [spec (nth specs i)]
         (push! (mut inits) (expand x (cadr spec) f))
         (let [v (a/var! w (root-name (car spec)) (a/frame-lam w f))]
           (a/bind! w fl (car spec) (a/Binding :kind a/B-LOCAL :a v :value 0))
           (push! (mut params) v))))
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [spec (nth specs i) v (get params i)]
         (push! (mut bindings) v)
         (push! (mut bindings) (get inits i))
@@ -1448,7 +1448,7 @@
           (let [text (d/utf8-of name)
                 path (if (and (> (len text) 0) (= (get text 0) #\/)) text (cat2 (.directory x) (cat2 "/" text)))]
             (match (fs/read-file (malloc-allocator) path)
-              (Ok [src] (for datum (rd/read-all-folded (ctx x) src path fold) (push! (mut out) datum)))
+              (Ok [src] (for [datum (rd/read-all-folded (ctx x) src path fold)] (push! (mut out) datum)))
               (Err [_] (fail "cannot read the included file" name)))))
         (set! p (o/cdr p))))
     (list-of x (slice out))))
@@ -1461,14 +1461,14 @@
   (cond
     (identifier? req)
       (let [name (d/symbol-text (root-name req))]
-        (block :found (for f (.features x) (when (= f name) (return-from :found true))) false))
+        (block :found (for [f (.features x)] (when (= f name) (return-from :found true))) false))
     (o/pair? req)
       (let [head (if (identifier? (car req)) (d/symbol-text (root-name (car req))) "")]
         (cond (= head "and") (block :all (let [(mut p) (cdr req)] (while (o/pair? p) (unless (feature? x (o/car p) form) (return-from :all false)) (set! p (o/cdr p)))) true)
               (= head "or") (block :any (let [(mut p) (cdr req)] (while (o/pair? p) (when (feature? x (o/car p) form) (return-from :any true)) (set! p (o/cdr p)))) false)
               (= head "not") (not (feature? x (cadr req) form))
               (= head "library") (let [name (cadr req)] (or (>= (find-library x (library-key x name)) 0) (standard-library? x name)
-                                                           (block :b (for b (.bundled-names x) (when (= b (library-key x name)) (return-from :b true))) false)))
+                                                           (block :b (for [b (.bundled-names x)] (when (= b (library-key x name)) (return-from :b true))) false)))
               :else (fail "a feature requirement this implementation does not know" req)))
     :else (fail "a feature requirement this implementation does not know" req)))
 
@@ -1496,7 +1496,7 @@
 
 (defn find-library [(x (ptr Expander)) (key (slice u8))] (-> i64)
   (block :found
-    (for i (range 0 (len (.library-names x))) (when (= (get (.library-names x) i) key) (return-from :found i)))
+    (for [i (range 0 (len (.library-names x)))] (when (= (get (.library-names x) i) key) (return-from :found i)))
     -1))
 
 (defn standard-library? [(x (ptr Expander)) (name u64)] (-> bool)
@@ -1512,7 +1512,7 @@
       (cond
         (or (= head "only") (= head "except"))
           (let [inner (import-set x (cadr set))]
-            (for ex inner
+            (for [ex inner]
               (let [listed (block :has (let [(mut p) (cddr set)]
                                          (while (o/pair? p) (when (= (root-name (o/car p)) (.name ex)) (return-from :has true)) (set! p (o/cdr p))))
                                        false)]
@@ -1520,11 +1520,11 @@
         (= head "prefix")
           (let [inner (import-set x (cadr set))
                 prefix (d/symbol-text (root-name (nth set 2)))]
-            (for ex inner
+            (for [ex inner]
               (push! (mut out) (Export :name (sym! x (cat2 prefix (d/symbol-text (.name ex)))) :binding (.binding ex)))))
         (= head "rename")
           (let [inner (import-set x (cadr set))]
-            (for ex inner
+            (for [ex inner]
               (let [(mut name) (.name ex) (mut p) (cddr set)]
                 (while (o/pair? p)
                   (when (= (root-name (car (o/car p))) (.name ex)) (set! name (root-name (cadr (o/car p)))))
@@ -1534,16 +1534,16 @@
           (let [key (library-key x set)
                 (mut i) (find-library x key)]
             (when (< i 0)
-              (let [b (block :found (for j (range 0 (len (.bundled-names x))) (when (= (get (.bundled-names x) j) key) (return-from :found j))) -1)]
+              (let [b (block :found (for [j (range 0 (len (.bundled-names x)))] (when (= (get (.bundled-names x) j) key) (return-from :found j))) -1)]
                 (when (>= b 0)
-                  (for datum (rd/read-all (ctx x) (get (.bundled-sources x) b) key)
+                  (for [datum (rd/read-all (ctx x) (get (.bundled-sources x) b) key)]
                     (call-ptr (.run x) (.runner x) datum (.base x)))
                   (set! i (find-library x key)))))
             (cond
-              (>= i 0) (for ex (load (get (.library-exports x) i)) (push! (mut out) ex))
+              (>= i 0) (for [ex (load (get (.library-exports x) i))] (push! (mut out) ex))
               (standard-library? x set)
                 (let [table (.table (a/global-table w (.base x)))]
-                  (for sym table
+                  (for [sym table]
                     (match (get table sym)
                       (Some [b] (push! (mut out) (Export :name sym :binding b)))
                       (None [] (do)))))
@@ -1553,7 +1553,7 @@
 (defn import! [(x (ptr Expander)) (sets u64) (g i64)] (-> void)
   (let [(mut p) sets]
     (while (o/pair? p)
-      (for ex (import-set x (o/car p)) (a/bind-global! (world x) g (.name ex) (.binding ex)))
+      (for [ex (import-set x (o/car p))] (a/bind-global! (world x) g (.name ex) (.binding ex)))
       (set! p (o/cdr p)))))
 
 (defn define-library! [(x (ptr Expander)) (form u64)] (-> void)
@@ -1584,7 +1584,7 @@
             :else (fail "a library declaration this implementation does not know" decl)))
         (set! p (o/cdr p))))
     (let [(mut out) (ArrayList::new [Export] (malloc-allocator))]
-      (for spec exports
+      (for [spec exports]
         (let [renamed (and (o/pair? spec) (identifier? (car spec)) (= (d/symbol-text (root-name (car spec))) "rename"))
               inside (root-name (if renamed (cadr spec) spec))
               outside (root-name (if renamed (nth spec 2) spec))
@@ -1616,8 +1616,8 @@
                                             :bundled-names (ArrayList::new [(slice u8)] al)
                                             :bundled-sources (ArrayList::new [(slice u8)] al)
                                             :directory "."))]
-    (for feature ["r7rs" "exact-closed" "exact-complex" "ieee-float" "full-unicode" "ratios" "posix" "coil-scheme"
-                  (os-name) (arch-name)]
+    (for [feature ["r7rs" "exact-closed" "exact-complex" "ieee-float" "full-unicode" "ratios" "posix" "coil-scheme"
+                  (os-name) (arch-name)]]
       (push! (mut (.features x)) feature))
     x))
 
@@ -1627,20 +1627,20 @@
     (set! (.base x) base)
     ; Frame 0: the base library's top; base-frame names it.
     (a/frame! w -1 base -1)
-    (for i (range 0 (len SPECIAL-NAMES))
+    (for [i (range 0 (len SPECIAL-NAMES))]
       (a/bind-global! w base (sym! x (get SPECIAL-NAMES i)) (a/Binding :kind a/B-SPECIAL :a i :value 0)))
-    (for p (range 0 prims/COUNT)
+    (for [p (range 0 prims/COUNT)]
       (when (prims/public? p)
         (let [name (prims/name p)
               sym (sym! x name)]
           (a/bind-global! w base sym (a/Binding :kind a/B-PRIM :a p :value (new-cell! x sym))))))
-    (for row NARY
+    (for [row NARY]
       (let [sym (sym! x (get row 0))
             cell (new-cell! x sym)]
         (a/bind-global! w base sym (a/Binding :kind a/B-GLOBAL :a base :value cell))
         (push! (mut (.nary-cells x)) cell)))
     ; A name in ARITY-PRIMS twice has one cell.
-    (for i (range 0 (len ARITY-PRIMS))
+    (for [i (range 0 (len ARITY-PRIMS))]
       (let [name (.name (get ARITY-PRIMS i))
             sym (sym! x name)
             cell (match (a/lookup-global w base sym)

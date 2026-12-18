@@ -839,8 +839,8 @@
                    (loop (cdr l) live (+ dead 1) (and ok (odd? (weak-cdr w))))
                    (loop (cdr l) (+ live 1) dead (and ok (even? (weak-cdr w)) (= (car k) (weak-cdr w)))))))))
 (newline)
-; A fixnum check of a sum or difference of fixnums (Chez's fx+ and fx- as the
-; Jolt host writes them): the overflow test alone, an overflow raising.
+; A checked sum or difference of fixnums needs only an overflow test.
+; Overflow must still raise an error.
 (define (fx-sum a b) (%fixnum-check (+ (%fixnum-check a) (%fixnum-check b))))
 (define (fx-diff a b) (%fixnum-check (- (%fixnum-check a) (%fixnum-check b))))
 (define big (- (expt 2 62) 1))

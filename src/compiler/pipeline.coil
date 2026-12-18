@@ -55,7 +55,7 @@
   (let [a (malloc-allocator) q (box! a Pipeline (zeroed Pipeline))]
     (set! (.ta q) ta)
     (set! (.jobs q) (ArrayList::new [(ptr Job)] a))
-    (for i (range 0 CAPACITY)
+    (for [i (range 0 CAPACITY)]
       (let [job (box! a Job (zeroed Job))]
         (set! (.func job) (box! a cir/Func (cir/Func::new)))
         (set! (.out job) (machine/compiled-none))
@@ -112,7 +112,7 @@
   (checked (Mutex::destroy! (field q lock)))
   (asm/unshare! (.ta q))
   (let [a (malloc-allocator)]
-    (for job (.jobs q)
+    (for [job (.jobs q)]
       (cir/func-free! (.func job))
       (alloc/destroy [cir/Func] a (.func job))
       (machine/compiled-free! (field job out))

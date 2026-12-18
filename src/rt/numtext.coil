@@ -10,7 +10,7 @@
   (if (o/fixnum? v)
       (big/from-i64 (o/fixnum-value v))
       (let [(mut m) (big/mag-new)]
-        (for i (range 0 (o/bignum-length v)) (push! (mut m) (o/bignum-ref v i)))
+        (for [i (range 0 (o/bignum-length v))] (push! (mut m) (o/bignum-ref v i)))
         (big/Big :neg (o/flag? v o/FLAG-NEGATIVE) :mag m))))
 
 ;;; An exact number's text in `radix`.

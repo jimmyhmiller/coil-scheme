@@ -26,7 +26,7 @@
 
 (defn directory-of [(path (slice u8))] (-> (slice u8))
   (let [(mut cut) -1]
-    (for i (range 0 (len path)) (when (= (get path i) #\/) (set! cut i)))
+    (for [i (range 0 (len path))] (when (= (get path i) #\/) (set! cut i)))
     (if (< cut 0) "." (subslice path 0 cut))))
 
 (defn run [(argument (ptr i8))] (-> (ptr i8))
@@ -78,7 +78,7 @@
           (mut job) (Job :path path :level level :stats stats :status 0)
           (mut thread) (zeroed Thread)
           (mut cl) (ArrayList::new [(slice u8)] (malloc-allocator))]
-      (for j (range i (args/count)) (push! (mut cl) (args/nth j)))
+      (for [j (range i (args/count))] (push! (mut cl) (args/nth j)))
       (rt/set-command-line! cl)
       (unless (= (Thread::spawn-configured (mut thread) (fnptr-of run) (primitive/cast (ptr i8) (mut job))
                                            (ThreadConfig::new STACK -1))

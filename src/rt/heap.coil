@@ -48,7 +48,7 @@
    (space (ptr u64))         ; 56: the nursery base
    (aux u64)                 ; 64: a raw word runtime code hands to compiled code
    (native-base u64)         ; 72: where on the native stack Scheme was entered
-   (nursery-bytes u64)       ; 80: nursery size in bytes (for inline write barrier)
+   (nursery-bytes u64)       ; 80: nursery size in bytes (for [inline write] barrier)
    (old-space (ptr u64))     ; 88: current old-generation semispace base
    (old-limit (ptr u64))     ; 96: end of current old-generation semispace
    (rem-hp (ptr u64))        ; 104: next free slot in remembered set
@@ -214,7 +214,7 @@
   (free (primitive/cast (ptr i8) (.guards ctx)))
   (free (primitive/cast (ptr i8) (.rt-table ctx)))
   (munmap (primitive/cast (ptr u8) (.stack-base ctx)) (* 8 (.stack-words ctx)))
-  (for p (.chunks ctx) (free (primitive/cast (ptr i8) p)))
+  (for [p (.chunks ctx)] (free (primitive/cast (ptr i8) p)))
   (free! (mut (.chunks ctx)))
   (free! (mut (.cells ctx)))
   (free! (mut (.roots ctx)))
@@ -225,7 +225,7 @@
   (free! (mut (.guard-edge-next ctx)))
   (free! (mut (.fresh-large ctx)))
   (free! (mut (.weak-young ctx)))
-  (for record (.backing ctx) (free (.base record)))
+  (for [record (.backing ctx)] (free (.base record)))
   (free! (mut (.backing ctx)))
   (free! (mut (.weak-old ctx)))
   (alloc/destroy [Ctx] (malloc-allocator) ctx)
@@ -395,12 +395,12 @@
   (when (> n 0)
     (memmove (primitive/cast (ptr i8) to) (primitive/cast (ptr i8) from) (cast u64 (* n 8)))
     (unless (in-nursery-addr? ctx obj)
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (write-barrier! ctx obj (index to i) (load (index to i)))))))
 
 (defn fill-values! [(p (ptr u64)) (h u64)] (-> void)
   (let [start (o/value-start h)]
-    (for i (range start (+ start (o/value-words h))) (store! (index p i) o/UNSPECIFIED))))
+    (for [i (range start (+ start (o/value-words h)))] (store! (index p i) o/UNSPECIFIED))))
 
 ;;; `n` words of the heap, collecting first if there is not room.
 (defn heap-words! [(ctx (ptr Ctx)) (n i64)] (-> (ptr u64))
@@ -446,7 +446,7 @@
         n (o/words-of kind length)
         p (heap-words! ctx n)]
     (store! p h)
-    (for i (range 1 n) (store! (index p i) 0))
+    (for [i (range 1 n)] (store! (index p i) 0))
     (fill-values! p h)
     (o/object-value p)))
 
@@ -493,7 +493,7 @@
                     (let [n (o/object-words h)
                           q (.old-hp ctx)]
                       (if (<= n 16)
-                          (for i (range 0 n) (store! (index q i) (load (index p i))))
+                          (for [i (range 0 n)] (store! (index q i) (load (index p i))))
                           (do (memcpy (primitive/cast (ptr i8) q) (primitive/cast (ptr i8) p) (cast u64 (* n 8))) (do)))
                       (set! (.old-hp ctx) (index q n))
                       (let [moved (o/object-value q)]
@@ -534,7 +534,7 @@
                     (let [n (o/object-words h)
                           q (.old-hp ctx)]
                       (if (<= n 16)
-                          (for i (range 0 n) (store! (index q i) (load (index p i))))
+                          (for [i (range 0 n)] (store! (index q i) (load (index p i))))
                           (do (memcpy (primitive/cast (ptr i8) q) (primitive/cast (ptr i8) p) (cast u64 (* n 8))) (do)))
                       (set! (.old-hp ctx) (index q n))
                       (let [moved (o/object-value q)]
@@ -550,7 +550,7 @@
       (let [w (load (index scan 0))]
         (if (o/header? w)
             (let [start (o/value-start w)]
-              (for i (range start (+ start (o/value-words w)))
+              (for [i (range start (+ start (o/value-words w)))]
                 (let [slot (index scan i)
                       v (load slot)]
                   (when (and (!= (& v 1) 0) (< (primitive/isub v lo) sz))
@@ -570,7 +570,7 @@
       (let [w (load (index scan 0))]
         (if (o/header? w)
             (let [start (o/value-start w)]
-              (for i (range start (+ start (o/value-words w)))
+              (for [i (range start (+ start (o/value-words w)))]
                 (let [slot (index scan i)]
                   (when (!= (& (load slot) 1) 0)
                     (forward-major! ctx nlo nhi olo ohi slot))))
@@ -642,7 +642,7 @@
                     (let [n (o/object-words h)
                           q (young-dest! ctx in-eden n)]
                       (if (<= n 16)
-                          (for i (range 0 n) (store! (index q i) (load (index p i))))
+                          (for [i (range 0 n)] (store! (index q i) (load (index p i))))
                           (do (memcpy (primitive/cast (ptr i8) q) (primitive/cast (ptr i8) p) (cast u64 (* n 8))) (do)))
                       (let [moved (o/object-value q)]
                         (store! p (o/header o/KIND-FORWARD 0 0))
@@ -675,7 +675,7 @@
       (let [w (load (index scan 0))]
         (if (o/header? w)
             (let [start (o/value-start w)]
-              (for i (range start (+ start (o/value-words w)))
+              (for [i (range start (+ start (o/value-words w)))]
                 (let [slot (index scan i)
                       v (load slot)]
                   (when (and (!= (& v 1) 0) (< (primitive/isub v ylo) ysz))
@@ -724,7 +724,7 @@
 (defn backing! [(ctx (ptr Ctx)) (owner u64) (bytes i64)] (-> (ptr i8))
   (owned-storage! ctx owner bytes false))
 
-;;; A borrowed pointer to a JS object for native adapters. Its address is
+;;; A borrowed pointer to a Scheme object for native adapters. Its address is
 ;;; stable, its contents follow the collector and it does not root the
 ;;; object. The consumer must retain the owner while using this handle.
 (defn borrowed-handle! [(ctx (ptr Ctx)) (owner u64)] (-> (ptr u64))
@@ -737,7 +737,7 @@
 ;;; visits newly allocated buffers and owners in the survivor space.
 (defn sweep-backing! [(ctx (ptr Ctx)) (minor bool) (lo1 u64) (sz1 u64) (lo2 u64) (sz2 u64)] (-> void)
   (let [first (if minor (.backing-old ctx) 0) (mut mature) first (mut next) first]
-    (for i (range first (len (.backing ctx)))
+    (for [i (range first (len (.backing ctx)))]
       (let [r (get (.backing ctx) i) dest (now (.owner r) lo1 sz1 lo2 sz2)]
         (if (= dest DEAD)
             (do (free (.base r)) (set! (.backing-words ctx) (- (.backing-words ctx) (.words r))))
@@ -782,14 +782,14 @@
                   (forward-young! ctx p elo esz flo fsz)))
               (set! p (index p 1))))
           (let [roots (primitive/cast (ptr u64) (.data (.roots ctx)))]
-            (for i (range 0 (len (.roots ctx)))
+            (for [i (range 0 (len (.roots ctx)))]
               (forward-young! ctx (index roots i) elo esz flo fsz)))
           ; The remembered slots, kept (in place) where they now point into
           ; the to-survivor space; what the scans below remember comes after.
           (let [base (.rem-base ctx)
                 count (/ (- (primitive/cast i64 (.rem-hp ctx)) (primitive/cast i64 base)) 8)
                 (mut kept) 0]
-            (for i (range 0 count)
+            (for [i (range 0 count)]
               ; Repeated writes can record the same slot many times. Only
               ; its first visit can change it from an eden pointer to a
               ; to-survivor pointer. Subsequent visits must not retain a
@@ -804,11 +804,11 @@
                     (store! (index base kept) (primitive/cast u64 slot))
                     (set! kept (+ kept 1))))))
             (set! (.rem-hp ctx) (index base kept)))
-          (for a (.fresh-large ctx)
+          (for [a (.fresh-large ctx)]
             (let [p (primitive/cast (ptr u64) a)
                   h (load p)
                   start (o/value-start h)]
-              (for i (range start (+ start (o/value-words h)))
+              (for [i (range start (+ start (o/value-words h)))]
                 (let [slot (index p i)]
                   (forward-young! ctx slot elo esz flo fsz)
                   (remember-young! ctx slot tlo tsz)))))
@@ -862,8 +862,8 @@
         (forward-major! ctx nlo nhi olo ohi p)
         (set! p (index p 1))))
     (let [roots (primitive/cast (ptr u64) (.data (.roots ctx)))]
-      (for i (range 0 (len (.roots ctx))) (forward-major! ctx nlo nhi olo ohi (index roots i))))
-    (for c (.cells ctx)
+      (for [i (range 0 (len (.roots ctx)))] (forward-major! ctx nlo nhi olo ohi (index roots i))))
+    (for [c (.cells ctx)]
       (forward-major! ctx nlo nhi olo ohi (primitive/cast (ptr u64) (primitive/iadd c (primitive/cast u64 o/CELL-VALUE)))))
     (forward-major! ctx nlo nhi olo ohi (field ctx pending))
     (forward-major! ctx nlo nhi olo ohi (field ctx scratch))
@@ -974,10 +974,10 @@
         ysz (.nursery-bytes ctx)
         (mut traced) (ArrayList::new [bool] (malloc-allocator))
         (mut more) true]
-    (for i (range 0 n) (push! (mut traced) false))
+    (for [i (range 0 n)] (push! (mut traced) false))
     (while more
       (set! more false)
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (unless (get traced i)
           (let [w (now (get (.weak-young ctx) i) elo esz flo fsz)]
             (when (and (!= w DEAD)
@@ -990,7 +990,7 @@
     ; What is live now stays live: settle each live object's key, and list it
     ; by whether it is still young or holds anything young.
     (let [(mut keep) (ArrayList::new [u64] (malloc-allocator))]
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (let [w (now (get (.weak-young ctx) i) elo esz flo fsz)]
           (when (!= w DEAD)
             (let [kslot (weak-key-slot w)
@@ -1013,16 +1013,16 @@
   (let [nsz (primitive/isub nhi nlo)
         osz (primitive/isub ohi olo)
         (mut all) (ArrayList::new [u64] (malloc-allocator))]
-    (for w (.weak-young ctx) (push! (mut all) w))
-    (for w (.weak-old ctx) (push! (mut all) w))
+    (for [w (.weak-young ctx)] (push! (mut all) w))
+    (for [w (.weak-old ctx)] (push! (mut all) w))
     (let [n (len all)
           (mut traced) (ArrayList::new [bool] (malloc-allocator))
           (mut more) true]
-      (for i (range 0 n) (push! (mut traced) false))
+      (for [i (range 0 n)] (push! (mut traced) false))
       (while more
         (set! more false)
         (let [from (.old-hp ctx)]
-          (for i (range 0 n)
+          (for [i (range 0 n)]
             (unless (get traced i)
               (let [w (now (get all i) nlo nsz olo osz)]
                 (when (and (!= w DEAD)
@@ -1034,7 +1034,7 @@
           (when more (scan-major! ctx nlo nhi olo ohi from))))
       (clear! (mut (.weak-young ctx)))
       (clear! (mut (.weak-old ctx)))
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (let [w (now (get all i) nlo nsz olo osz)]
           (when (!= w DEAD)
             (let [kslot (weak-key-slot w)
@@ -1057,11 +1057,11 @@
         n (len (.weak-old ctx))
         (mut traced) (ArrayList::new [bool] (malloc-allocator))
         (mut more) true]
-    (for i (range 0 n) (push! (mut traced) false))
+    (for [i (range 0 n)] (push! (mut traced) false))
     (while more
       (set! more false)
       (let [from (.old-hp ctx)]
-        (for i (range 0 n)
+        (for [i (range 0 n)]
           (unless (get traced i)
             (let [w (now (get (.weak-old ctx) i) lo sz 0 0)]
               (when (!= w DEAD)
@@ -1071,7 +1071,7 @@
                 (forward-to-old! ctx lo hi (weak-value-slot w))))))
         (when more (scan-minor! ctx lo hi from))))
     (let [(mut keep) (ArrayList::new [u64] (malloc-allocator))]
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (let [w (now (get (.weak-old ctx) i) lo sz 0 0)]
           (when (!= w DEAD) (push! (mut keep) w))))
       (free! (mut (.weak-old ctx)))
@@ -1112,8 +1112,8 @@
         (forward-to-old! ctx lo hi p)
         (set! p (index p 1))))
     (let [roots (primitive/cast (ptr u64) (.data (.roots ctx)))]
-      (for i (range 0 (len (.roots ctx))) (forward-to-old! ctx lo hi (index roots i))))
-    (for c (.cells ctx)
+      (for [i (range 0 (len (.roots ctx)))] (forward-to-old! ctx lo hi (index roots i))))
+    (for [c (.cells ctx)]
       (forward-to-old! ctx lo hi (primitive/cast (ptr u64) (primitive/iadd c (primitive/cast u64 o/CELL-VALUE)))))
     (forward-to-old! ctx lo hi (field ctx pending))
     (forward-to-old! ctx lo hi (field ctx scratch))
@@ -1137,7 +1137,7 @@
   (let [tab (.rt-table ctx)
         n (.rt-count ctx)]
     (block :found
-      (for i (range 0 n)
+      (for [i (range 0 n)]
         (when (= (load (index tab i)) addr) (return-from :found (* i 8))))
       (when (>= n (.rt-cap ctx)) (panic "scheme: runtime routine table full"))
       (store! (index tab n) addr)

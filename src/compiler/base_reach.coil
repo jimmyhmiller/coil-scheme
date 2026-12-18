@@ -34,7 +34,7 @@
       (cond (o/symbol? v) (mark! (mut p) v)
             (and (o/vector? v) (not (contains? (.seen p) v)))
               (do (set! (mut (.seen p)) v true)
-                  (for i (range 0 (o/vector-length v)) (scan! (mut p) (o/vector-ref v i))) 0)
+                  (for [i (range 0 (o/vector-length v))] (scan! (mut p) (o/vector-ref v i))) 0)
             :else 0))) 0)
 
 ;;; Only the compiler's own prelude passes through here. Never hide
@@ -93,17 +93,17 @@
       (set! size (len (.work p)))
       (follow! (mut p))
       (when (marked? (mut p) ctx "quasiquote")
-        (for name ["append" "list->vector"] (mark! (mut p) (d/intern! ctx name))))
+        (for [name ["append" "list->vector"]] (mark! (mut p) (d/intern! ctx name))))
       (when (marked? (mut p) ctx "define-values")
-        (for name ["call-with-values" "list" "car" "cdr"] (mark! (mut p) (d/intern! ctx name))))
+        (for [name ["call-with-values" "list" "car" "cdr"]] (mark! (mut p) (d/intern! ctx name))))
       (when (or (marked? (mut p) ctx "let-values") (marked? (mut p) ctx "let*-values"))
-        (for name ["call-with-values" "%values-is?" "%values-mismatch" "%values-ref" "%values?"]
+        (for [name ["call-with-values" "%values-is?" "%values-mismatch" "%values-ref" "%values?"]]
           (mark! (mut p) (d/intern! ctx name))))
       (when (marked? (mut p) ctx "define-record-type")
-        (for name ["%make-record-type" "%record-ref" "%record-set!" "%record?" "%record-new"]
+        (for [name ["%make-record-type" "%record-ref" "%record-set!" "%record?" "%record-new"]]
           (mark! (mut p) (d/intern! ctx name))))
       (when (marked? (mut p) ctx "%call/cc")
-        (for name ["%winders" "%wind-to"] (mark! (mut p) (d/intern! ctx name))))
+        (for [name ["%winders" "%wind-to"]] (mark! (mut p) (d/intern! ctx name))))
       ;; Boot installs the uncaught-error entry unconditionally. The
       ;; Scheme handler adds dynamic handlers and flushes the current
       ;; output parameter. Both require installing the full handler.
@@ -132,7 +132,7 @@
     (set! (.seen p) (HashMap::new [u64 bool] a))
     (set! (.definitions p) (HashMap::new [u64 u64] a))
     (set! (.work p) (ArrayList::new [u64] a))
-    (for form forms
+    (for [form forms]
       (if (provided form marker)
           (register! (mut p) (provided-name form) form)
           (scan! (mut p) form)))
@@ -142,12 +142,12 @@
       (follow! (mut p))
       (clear! (mut (.definitions p))))
     ;; These constructs obtain identifiers outside this compilation unit.
-    (for name ["import" "define-library" "include" "include-ci" "include-library-declarations"]
+    (for [name ["import" "define-library" "include" "include-ci" "include-library-declarations"]]
       (when (contains? (.marked p) (d/intern! ctx name)) (set! (.all p) true)))
     (when (marked? (mut p) ctx "%parameters")
-      (for name ["current-input-port" "current-output-port" "current-error-port"]
+      (for [name ["current-input-port" "current-output-port" "current-error-port"]]
         (mark! (mut p) (d/intern! ctx name))))
-    (for form base
+    (for [form base]
       (let [tag (if (o/pair? form) (o/car form) o/FALSE)]
         (cond
           (= tag record) (record! (mut p) form)
@@ -161,7 +161,7 @@
                     :else (scan! (mut p) form)))
           :else (scan! (mut p) form))))
     (follow-base! (mut p) ctx)
-    (for name ["%compile" "%environment" "interaction-environment"]
+    (for [name ["%compile" "%environment" "interaction-environment"]]
       (when (contains? (.marked p) (d/intern! ctx name)) (set! (.all p) true)))) 0)
 (defn keep? [(p (mut Plan)) (form u64)] (-> bool)
   (or (.all p) (contains? (.seen p) form)))
@@ -169,7 +169,7 @@
 (defn program [(p (mut Plan)) (ctx (ptr h/Ctx)) (forms (slice u64))] (-> (slice u64))
   (let [marker (d/intern! ctx "%define-if-used") def (d/intern! ctx "define")
         (mut live) (ArrayList::new [u64] (malloc-allocator))]
-    (for form forms
+    (for [form forms]
       (if (provided form marker)
           (when (keep? (mut p) form)
             (provided-name form)

@@ -1,0 +1,3 @@
+;;; Select the standard Scheme implementation of the primitive optimizations.
+(module scheme.intrinsics)
+(import "scheme.standard" :reexport)

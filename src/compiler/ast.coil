@@ -121,12 +121,12 @@
 ;;; A node with children: `xs` become its kids.
 (defn with-kids! [(w (ptr World)) (kind i64) (a i64) (b i64) (xs (slice i64))] (-> i64)
   (let [first (len (.kids w))]
-    (for x xs (push! (mut (.kids w)) x))
+    (for [x xs] (push! (mut (.kids w)) x))
     (add-node! w (Node :location 0 :kind kind :a a :b b :c 0 :value 0 :first first :count (len xs)))))
 
 (defn do! [(w (ptr World)) (test i64) (result i64) (body i64) (bindings (slice i64))] (-> i64)
   (let [first (len (.kids w))]
-    (for x bindings (push! (mut (.kids w)) x))
+    (for [x bindings] (push! (mut (.kids w)) x))
     (add-node! w (Node :location 0 :kind N-DO :a test :b result :c body :value 0 :first first :count (len bindings)))))
 
 (defn var! [(w (ptr World)) (name u64) (lam i64)] (-> i64)
@@ -141,7 +141,7 @@
 
 (defn clause! [(w (ptr World)) (l i64) (params (slice i64)) (rest i64) (body i64)] (-> i64)
   (let [first (len (.kids w))]
-    (for p params (push! (mut (.kids w)) p))
+    (for [p params] (push! (mut (.kids w)) p))
     (push! (mut (.clauses w)) (Clause :first first :count (len params) :rest rest :body body :inline-kind INLINE-UNKNOWN))
     (let [c (- (len (.clauses w)) 1)]
       (push! (mut (.clauses (lam w l))) c)

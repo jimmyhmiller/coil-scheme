@@ -145,7 +145,7 @@
               (scan-mutated-datum! c p set-sym quote-sym (mut visited))))))
     (and (o/vector? d) (not (contains? visited d)))
       (do (set! (mut visited) d true)
-          (for j (range 0 (o/vector-length d))
+          (for [j (range 0 (o/vector-length d))]
             (scan-mutated-datum! c (o/vector-ref d j) set-sym quote-sym (mut visited))))
     :else (do)))
 
@@ -160,7 +160,7 @@
         quote-sym (d/intern! ctx "quote")
         (mut visited) (HashMap::new [u64 bool] (malloc-allocator))
         (mut seen) (HashMap::new [u64 bool] (malloc-allocator))]
-    (for d forms
+    (for [d forms]
       (when (and (o/pair? d) (= (o/car d) def-sym) (o/pair? (o/cdr d)))
         (let [head (o/car (o/cdr d))
               sym (if (o/pair? head) (o/car head) head)]
@@ -184,7 +184,7 @@
     ; conservative mutation pre-scan for validity-word guards.
     (when (and (> (.level c) 0) (not (get im/COMPACT))) (mark-mutated-globals! vm forms))
     (if (= (.level c) 0)
-        (for d forms (run-top! vm d globals))
+        (for [d forms] (run-top! vm d globals))
         (let [def-sym (d/intern! ctx "define")
               lam-sym (d/intern! ctx "lambda")
               clam-sym (d/intern! ctx "case-lambda")
@@ -218,7 +218,7 @@
                             (let [ok (and (= (.kind bn) a/N-DEFINE)
                                           (= (.kind (a/node w (.b bn))) a/N-LAMBDA)
                                           (not (block :dup
-                                                 (for prev cells (when (= prev (.value bn)) (return-from :dup true)))
+                                                 (for [prev cells] (when (= prev (.value bn)) (return-from :dup true)))
                                                  false)))]
                               (if ok
                                   (do (push! (mut cells) (.value bn))
@@ -253,13 +253,13 @@
 (defn primitive-procedures! [(vm (ptr Vm)) (all bool)] (-> void)
   (let [w (.w vm)
         x (.x vm)]
-    (for p (range 0 prims/COUNT)
+    (for [p (range 0 prims/COUNT)]
       (when (or all (contains? (.primitive-values x) p))
         (let [n (prims/arity p)
               l (a/lam! w -1 (d/intern! (.ctx vm) (prims/name p)))
               (mut params) (ArrayList::new [i64] (malloc-allocator))
               (mut refs) (ArrayList::new [i64] (malloc-allocator))]
-          (for i (range 0 n)
+          (for [i (range 0 n)]
             (let [v (a/var! w (d/intern! (.ctx vm) "arg") l)]
               (push! (mut params) v)
               (push! (mut refs) (a/add-node! w (a/simple a/N-LOCAL v 0 0 0)))))
@@ -319,7 +319,7 @@
   (let [w (.w vm)
         g (a/globals! w "program")
         base (a/global-table w (.base (.x vm)))]
-    (for sym (.table base)
+    (for [sym (.table base)]
       (match (get (.table base) sym)
         (Some [b] (a/bind-global! w g sym b))
         (None [] (do))))
@@ -394,7 +394,7 @@
     (set! (.runner x) (primitive/cast (ptr i8) vm))
     (set! (.run x) (fnptr-of run-form))
     (rt/set-features! (let [(mut l) o/NULL]
-                        (for f (.features x) (set! l (h/immortal-pair! ctx (d/intern! ctx f) l)))
+                        (for [f (.features x)] (set! l (h/immortal-pair! ctx (d/intern! ctx f) l)))
                         l))
     (push! (mut (.bundled-names x)) "(chibi test)")
     (push! (mut (.bundled-sources x)) chibi-test/SOURCE)
@@ -409,7 +409,7 @@
     (if (.all plan)
         (run-program! vm (slice pforms) (.base x))
         (let [(mut live) (ArrayList::new [u64] (malloc-allocator))]
-          (for form pforms (when (reach/keep? (mut plan) form) (push! (mut live) form)))
+          (for [form pforms] (when (reach/keep? (mut plan) form) (push! (mut live) form)))
           (run-program! vm (slice live) (.base x))))
     (match (a/lookup-global w (.base x) (d/intern! ctx "string-append"))
       (Some [b] (store! (.sa-slot c) (o/cell-value (.value b))))
@@ -446,16 +446,16 @@
         (do
           ;; Expand only, without native code generation. The expander
           ;; sees first-class references after hygiene and shadowing.
-          (for form pforms
+          (for [form pforms]
             (let [live (reach/keep? (mut plan) form)]
               (push! (mut b) (if live #\1 #\0))
               (when live (expand-top! vm form (.base x)))))
           (let [g (program-env vm)]
-            (for form (reach/program (mut plan) ctx forms) (expand-top! vm form g)))
-          (for p (range 0 prims/COUNT)
+            (for [form (reach/program (mut plan) ctx forms)] (expand-top! vm form g)))
+          (for [p (range 0 prims/COUNT)]
             (push! (mut b) (if (contains? (.primitive-values x) p) #\1 #\0)))
           (when (.bundle (.host x)) (push! (mut b) #\.))
-          (for i (range 0 (host-width vm))
+          (for [i (range 0 (host-width vm))]
             (push! (mut b) (if (or (.all (.host x)) (get (.used (.host x)) i)) #\1 #\0)))
           (println "{}" (as-str b))))) 0)
 
@@ -465,7 +465,7 @@
     (reach/select! (mut plan) ctx forms (slice pforms))
     (when (.all plan) (esc/fail! "component needs an open prelude"))
     (unless (= (+ (len pforms) prims/COUNT) (len mask)) (esc/fail! "wrong bundle prelude size"))
-    (for i (range 0 (len mask))
+    (for [i (range 0 (len mask))]
       (let [bit (get mask i)]
         (unless (or (= bit 48) (= bit 49)) (esc/fail! "invalid bundle prelude bit"))
         (if (< i (len pforms))
@@ -481,7 +481,7 @@
 ;;; omitted from the plan must never leave an uninitialized procedure cell.
 (defn check-primitive-values! [(vm (ptr Vm)) (mask String)] (-> void)
   (let [first (- (len mask) prims/COUNT)]
-    (for p (.primitive-values (.x vm))
+    (for [p (.primitive-values (.x vm))]
       (when (!= (get mask (+ first p)) 49)
         (esc/fail! "bundle prelude is missing a dependency on a primitive procedure")))) 0)
 

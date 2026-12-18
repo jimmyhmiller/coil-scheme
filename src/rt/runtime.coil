@@ -86,17 +86,17 @@
                     (when (assume-equal! st a b) (return-from :done true))
                     (do (set! (.budget st) (- (.budget st) 1))
                         (when (< (.budget st) 0) (return-from :done false))))
-                (for i (range 0 (o/vector-length a))
+                (for [i (range 0 (o/vector-length a))]
                   (unless (equal-in? st (o/vector-ref a i) (o/vector-ref b i)) (return-from :done false)))
                 (return-from :done true))
           (and (o/string? a) (o/string? b))
             (return-from :done
               (and (= (o/string-length a) (o/string-length b))
-                   (block :eq (for i (range 0 (o/string-length a)) (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true)))
+                   (block :eq (for [i (range 0 (o/string-length a))] (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true)))
           (and (o/bytevector? a) (o/bytevector? b))
             (return-from :done
               (and (= (o/bytevector-length a) (o/bytevector-length b))
-                   (block :eq (for i (range 0 (o/bytevector-length a)) (when (!= (o/bytevector-ref a i) (o/bytevector-ref b i)) (return-from :eq false))) true)))
+                   (block :eq (for [i (range 0 (o/bytevector-length a))] (when (!= (o/bytevector-ref a i) (o/bytevector-ref b i)) (return-from :eq false))) true)))
           :else (return-from :done (eqv? a b)))))))
 
 (defn equal-quick? [(a0 u64) (b0 u64) (budget (ptr i64))] (-> bool)
@@ -121,17 +121,17 @@
                 (let [rem (- (load budget) 1)]
                   (store! budget rem)
                   (when (< rem 0) (return-from :done false)))
-                (for i (range 0 (o/vector-length a))
+                (for [i (range 0 (o/vector-length a))]
                   (unless (equal-quick? (o/vector-ref a i) (o/vector-ref b i) budget) (return-from :done false)))
                 (return-from :done true))
           (and (o/string? a) (o/string? b))
             (return-from :done
               (and (= (o/string-length a) (o/string-length b))
-                   (block :eq (for i (range 0 (o/string-length a)) (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true)))
+                   (block :eq (for [i (range 0 (o/string-length a))] (when (!= (o/string-ref a i) (o/string-ref b i)) (return-from :eq false))) true)))
           (and (o/bytevector? a) (o/bytevector? b))
             (return-from :done
               (and (= (o/bytevector-length a) (o/bytevector-length b))
-                   (block :eq (for i (range 0 (o/bytevector-length a)) (when (!= (o/bytevector-ref a i) (o/bytevector-ref b i)) (return-from :eq false))) true)))
+                   (block :eq (for [i (range 0 (o/bytevector-length a))] (when (!= (o/bytevector-ref a i) (o/bytevector-ref b i)) (return-from :eq false))) true)))
           :else (return-from :done (eqv? a b)))))))
 
 (defn equal? [(a u64) (b u64)] (-> bool)
@@ -340,30 +340,6 @@
   (cond (not (o/string? s)) (wrong ctx "string-ref" "not a string" s)
         (not (index-ok? i (o/string-length s))) (wrong ctx "string-ref" "index out of range" i)
         :else (o/char (cast i64 (o/string-ref s (o/fixnum-value i))))))
-;;; The JS string primitive can encounter a concatenation tree even
-;;; when the JS compiler has already proved its operand is a string.
-;;; Descend to a single leaf without allocating or flattening the tree.
-(defn rt-js-string-ref :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (s u64) (i u64)] (-> u64)
-  (if (not (o/host-rope? s)) (rt-string-ref ctx s i)
-      (if (not (index-ok? i (o/header-length (o/header-of s))))
-          (wrong ctx "string-ref" "index out of range" i)
-          (let [(mut current) s (mut at) (o/fixnum-value i)]
-            (while (and (o/host-rope? current) (= (o/host-rope-flat current) 0))
-              (let [left (o/host-rope-left current) n (o/header-length (o/header-of left))]
-                (if (< at n) (set! current left)
-                    (do (set! at (- at n)) (set! current (o/host-rope-right current))))))
-            (cond
-              (o/host-rope? current)
-                (o/char (cast i64 (load (index (primitive/cast (ptr u32) (o/host-rope-flat current)) at))))
-              (o/host-slice? current)
-                (o/char (cast i64 (o/string-ref (o/host-slice-base current)
-                                                  (+ at (o/fixnum-value (o/host-slice-offset current))))))
-              (o/host-external-string? current)
-                (let [base (o/host-external-string-bytes current)]
-                  (if (= (o/host-external-string-width current) 1)
-                      (o/char (cast i64 (load (index (primitive/cast (ptr u8) base) at))))
-                      (o/char (cast i64 (load (index (primitive/cast (ptr u16) base) at))))))
-              :else (o/char (cast i64 (o/string-ref current at))))))))
 
 (defn rt-vector-length :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (v u64)] (-> u64) (wrong ctx "vector-length" "not a vector" v))
 (defn rt-vector-ref :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (v u64) (i u64)] (-> u64)
@@ -465,7 +441,7 @@
             p (h/heap-words! ctx words)
             x (h/protected ctx f)]
         (store! p (o/header o/KIND-VECTOR count 0))
-        (for i (range 1 words) (store! (index p i) x))
+        (for [i (range 1 words)] (store! (index p i) x))
         (h/release! ctx mark)
         (o/object-value p))
       (wrong ctx "make-vector" "not a length" n)))
@@ -498,7 +474,7 @@
           (store! p (o/header o/KIND-VECTOR count 0))
           (when (= count 0) (store! (index p 1) o/UNSPECIFIED))
           (set! rest (h/protected ctx root))
-          (for i (range 0 count)
+          (for [i (range 0 count)]
             (o/vector-set! v i (o/car rest))
             (set! rest (o/cdr rest)))
           (h/release! ctx mark)
@@ -510,7 +486,7 @@
   (cond (not (length-ok? n)) (wrong ctx "make-string" "not a length" n)
         (not (o/char? c)) (wrong ctx "make-string" "not a character" c)
         :else (let [s (h/object! ctx o/KIND-STRING (o/fixnum-value n) 0)]
-                (for i (range 0 (o/fixnum-value n)) (o/string-set! s i (cast u32 (o/char-payload c))))
+                (for [i (range 0 (o/fixnum-value n))] (o/string-set! s i (cast u32 (o/char-payload c))))
                 s)))
 
 ;;; ---- what procedures need ----
@@ -543,7 +519,7 @@
         ; The arguments remain roots if reserving the whole spine collects.
         (set! (.top ctx) (index fp last))
         (let [pairs (h/heap-words! ctx (* 2 count))]
-          (for i (range 0 count)
+          (for [i (range 0 count)]
             (let [pair (index pairs (* 2 i))]
               (store! pair (load (index fp (+ first i))))
               (store! (index pair 1)
@@ -622,9 +598,9 @@
             :else
               (let [total (+ (- count 2) items)]
                 (store! fp f)
-                (for i (range 0 (- count 2)) (store! (index fp (+ 1 i)) (load (index fp (+ 2 i)))))
+                (for [i (range 0 (- count 2))] (store! (index fp (+ 1 i)) (load (index fp (+ 2 i)))))
                 (let [(mut p) l]
-                  (for i (range 0 items)
+                  (for [i (range 0 items)]
                     (store! (index fp (+ 1 (+ (- count 2) i))) (o/car p))
                     (set! p (o/cdr p))))
                 (o/fixnum total)))))))
@@ -650,7 +626,7 @@
               (let [first (o/fixnum-value start) length (- (o/vector-length values) first)]
                 (if (not (fits? ctx fp (+ 1 length))) (rt-stack-overflow ctx fp)
                     (do (store! fp f)
-                        (for i (range 0 length)
+                        (for [i (range 0 length)]
                           (store! (index fp (+ i 1)) (o/vector-ref values (+ first i))))
                         (o/fixnum length)))))))))
 
@@ -801,7 +777,7 @@
             (if (= count 1)
                 (load (index fp 1))
                 (let [mv (h/object! ctx o/KIND-VALUES count 0)]
-                  (for i (range 0 count) (o/values-set! mv i (load (index fp (+ 1 i)))))
+                  (for [i (range 0 count)] (o/values-set! mv i (load (index fp (+ 1 i)))))
                   mv)))
       (let [k (o/closure-ref (load fp) 0)
             stack (o/continuation-stack k)
@@ -866,7 +842,7 @@
               r (h/protect! ctx l)
               mv (h/object! ctx o/KIND-VALUES n 0)
               (mut p) (h/protected ctx r)]
-          (for i (range 0 n) (o/values-set! mv i (o/car p)) (set! p (o/cdr p)))
+          (for [i (range 0 n)] (o/values-set! mv i (o/car p)) (set! p (o/cdr p)))
           (h/release! ctx mark)
           mv))))
 
@@ -925,10 +901,10 @@
     (o/set-record-type-name! t (h/protected ctx rn))
     (o/set-record-type-fields! t (h/protected ctx rf))
     (o/set-record-type-depth! t (o/fixnum depth))
-    (for i (range 0 depth)
+    (for [i (range 0 depth)]
       (o/record-type-set! t i (o/record-type-ref p i)))
     (o/record-type-set! t depth t)
-    (for i (range (+ depth 1) size)
+    (for [i (range (+ depth 1) size)]
       (o/record-type-set! t i o/UNDEFINED))
     (h/release! ctx mark)
     t))
@@ -1130,7 +1106,7 @@
                   (let [cnt (- 68 pos)
                         s (h/raw-object! ctx o/KIND-STRING cnt 0)
                         dst (o/string-data s)]
-                    (for i (range 0 cnt)
+                    (for [i (range 0 cnt)]
                       (store! (index dst i) (load (index buf (+ pos i)))))
                     s))
                 (d/string-from-utf8! ctx false (ar/to-text x r))))
@@ -1239,7 +1215,7 @@
           (let [na (o/string-length a) nb (o/string-length b)
                 folded (!= fold o/FALSE)]
             (block :done
-              (for i (range 0 (if (< na nb) na nb))
+              (for [i (range 0 (if (< na nb) na nb))]
                 (let [x (cast i64 (o/string-ref a i)) y (cast i64 (o/string-ref b i))
                       x2 (if folded (fold-code x) x) y2 (if folded (fold-code y) y)]
                   (when (< x2 y2) (return-from :done (o/fixnum -1)))
@@ -1256,12 +1232,12 @@
   (if (o/string? s)
       (let [(mut out) (ArrayList::new [u32] (malloc-allocator))
             k (o/fixnum-value which)]
-        (for i (range 0 (o/string-length s))
+        (for [i (range 0 (o/string-length s))]
           (let [cp (cast i64 (o/string-ref s i))
                 special (casing/lookup k cp)]
             (if (>= special 0)
                 (let [start (get casing/STARTS special)]
-                  (for j (range 0 (get casing/COUNTS special)) (push! (mut out) (cast u32 (get casing/DATA (+ start j))))))
+                  (for [j (range 0 (get casing/COUNTS special))] (push! (mut out) (cast u32 (get casing/DATA (+ start j))))))
                 (let [c (rune cp)]
                   (push! (mut out) (.value (cond (= k 0) (u/to-upper c) (= k 1) (u/to-lower c) :else (u/case-fold c))))))))
         (let [r (d/string-of-codes! ctx false (slice out))]
@@ -1316,27 +1292,11 @@
   (cond (not (length-ok? n)) (wrong ctx "make-bytevector" "not a length" n)
         (not (and (o/fixnum? fill) (>= (o/fixnum-value fill) 0) (< (o/fixnum-value fill) 256))) (wrong ctx "make-bytevector" "not a byte" fill)
         :else (let [b (h/object! ctx o/KIND-BYTEVECTOR (o/fixnum-value n) 0)]
-                (for i (range 0 (o/fixnum-value n)) (o/bytevector-set! b i (cast u8 (o/fixnum-value fill))))
+                (for [i (range 0 (o/fixnum-value n))] (o/bytevector-set! b i (cast u8 (o/fixnum-value fill))))
                 b)))
 
 (defn rt-bytevector-length :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (b u64)] (-> u64)
   (if (o/bytevector? b) (o/fixnum (o/bytevector-length b)) (wrong ctx "bytevector-length" "not a bytevector" b)))
-
-;;; Same tagged storage as host-view-data in the inline path.
-(defn host-view-data [(store u64)] (-> (ptr u8))
-  (if (o/fixnum? store) (primitive/cast (ptr u8) store) (o/bytevector-data store)))
-
-;;; A boxed typed load can force a collection even though the underlying
-;;; address calculation cannot. Materialize the scalar before allocating.
-(defn rt-host-f64-ref :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (b u64) (i u64)] (-> u64)
-  (let [data (primitive/cast (ptr f64) (host-view-data b))
-        value (load (primitive/index data (o/fixnum-value i)))]
-    (d/flonum! ctx false value)))
-
-(defn rt-host-f32-ref :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (b u64) (i u64)] (-> u64)
-  (let [data (primitive/cast (ptr f32) (host-view-data b))
-        value (load (primitive/index data (o/fixnum-value i)))]
-    (d/flonum! ctx false (cast f64 value))))
 
 (defn rt-bytevector-ref :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (b u64) (i u64)] (-> u64)
   (cond (not (o/bytevector? b)) (wrong ctx "bytevector-u8-ref" "not a bytevector" b)
@@ -1376,7 +1336,7 @@
               src (primitive/index (o/bytevector-data (h/protected ctx rb)) from)
               dst (o/string-data s)]
           (if ascii
-              (for j (range 0 count) (store! (primitive/index dst j) (cast u32 (load (primitive/index src j)))))
+              (for [j (range 0 count)] (store! (primitive/index dst j) (cast u32 (load (primitive/index src j)))))
               (let [(mut si) 0 (mut di) 0]
                 (while (< si n)
                   (let [b0 (cast i64 (load (primitive/index src si)))]
@@ -1402,7 +1362,7 @@
             n (- to from)
             raw (primitive/index (o/string-data s) from)
             (mut total) 0]
-        (for i (range 0 n)
+        (for [i (range 0 n)]
           (let [cp (load (primitive/index raw i))]
             (set! total (+ total (cond (< cp 0x80) 1 (< cp 0x800) 2 (< cp 0x10000) 3 :else 4)))))
         (let [mark (h/root-mark ctx)
@@ -1411,9 +1371,9 @@
               src (primitive/index (o/string-data (h/protected ctx rs)) from)
               dst (o/bytevector-data b)]
           (if (= total n)
-              (for i (range 0 n) (store! (primitive/index dst i) (cast u8 (load (primitive/index src i)))))
+              (for [i (range 0 n)] (store! (primitive/index dst i) (cast u8 (load (primitive/index src i)))))
               (let [(mut di) 0]
-                (for i (range 0 n)
+                (for [i (range 0 n)]
                   (let [cp (cast i64 (load (primitive/index src i)))]
                     (cond
                       (< cp 0x80)
@@ -1456,7 +1416,7 @@
 
 (defn flush-all! [] (-> void)
   (when (!= (load (tls-file-outputs)) 0)
-    (for p (.ports (file-outputs)) (pt/flush! p))))
+    (for [p (.ports (file-outputs))] (pt/flush! p))))
 
 (defn rt-open-file :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (path u64) (mode u64)] (-> u64)
   ; mode: 0 input, 1 output, 2 binary input, 3 binary output
@@ -1494,7 +1454,7 @@
             n (len (.bytes p))
             b (h/object! ctx o/KIND-BYTEVECTOR n 0)
             p2 (pt/info port)]
-        (for i (range 0 n) (o/bytevector-set! b i (get (.bytes p2) i)))
+        (for [i (range 0 n)] (o/bytevector-set! b i (get (.bytes p2) i)))
         b)
       (bad-port ctx "get-output-bytevector" port)))
 
@@ -1519,7 +1479,7 @@
         :else
           (let [p (port-of port)
                 (mut out) (ArrayList::new [u32] (malloc-allocator))]
-            (for _ (range 0 (o/fixnum-value k))
+            (for [_ (range 0 (o/fixnum-value k))]
               (let [c (pt/next-char p false)] (when (>= c 0) (push! (mut out) (cast u32 c)))))
             (if (and (= (len out) 0) (> (o/fixnum-value k) 0))
                 o/EOF
@@ -1542,12 +1502,12 @@
         :else
           (let [p (port-of port)
                 (mut out) (ArrayList::new [u8] (malloc-allocator))]
-            (for _ (range 0 (o/fixnum-value k))
+            (for [_ (range 0 (o/fixnum-value k))]
               (let [b (pt/next-byte p false)] (when (>= b 0) (push! (mut out) (cast u8 b)))))
             (if (and (= (len out) 0) (> (o/fixnum-value k) 0))
                 o/EOF
                 (let [bv (h/object! ctx o/KIND-BYTEVECTOR (len out) 0)]
-                  (for i (range 0 (len out)) (o/bytevector-set! bv i (get out i)))
+                  (for [i (range 0 (len out))] (o/bytevector-set! bv i (get out i)))
                   bv)))))
 
 (defn try-write-char :cc (cc/NativeCc::C) [(_ (ptr h/Ctx)) (c u64) (port u64)] (-> u64)
@@ -1719,7 +1679,7 @@
     (let [(mut i) 0]
       (while (!= (primitive/cast u64 (load (index envp i))) 0)
         (let [entry (str/from-cstr (load (index envp i)))
-              eq (block :find (for j (range 0 (len entry)) (when (= (get entry j) #\=) (return-from :find j))) (len entry))
+              eq (block :find (for [j (range 0 (len entry))] (when (= (get entry j) #\=) (return-from :find j))) (len entry))
               k (h/protect! ctx (d/string-from-utf8! ctx false (subslice entry 0 eq)))
               v (h/protect! ctx (d/string-from-utf8! ctx false (if (< eq (len entry)) (subslice entry (+ eq 1) (len entry)) "")))
               pair (h/cons! ctx (h/protected ctx k) (h/protected ctx v))]
@@ -1886,60 +1846,6 @@
 ;;; has none. As with all allocating primitives, the caller has published
 ;;; its frame and the callee must root values it needs across a collection.
 (def HOST (var-static u64 0))
-
-;;; A polymorphic property read can miss the single shape in the hot
-;;; trace and still finish without calling the embedding runtime. The
-;;; cache stores tagged shape identities and slot indices, never values.
-;;; It is populated by the host only after verifying a data descriptor.
-;;; These helpers neither allocate nor call JavaScript. UNDEFINED means
-;;; retry, while a proven absent property returns JS undefined (UNSPECIFIED).
-(defn cached-slot [(x u64) (i i64)] (-> u64)
-  (let [p (o/host-object-properties x)]
-    (if (= p o/UNSPECIFIED) (o/host-object-ref x i) (o/vector-ref p i))))
-
-(defn cached-parent [(parent u64) (index u64) (site u64)] (-> u64)
-  (let [i (o/fixnum-value index) base (o/host-object-proto parent)]
-    (cond
-      (>= i 0) (cached-slot parent i)
-      (= i -1) (if (= base o/NULL) o/UNSPECIFIED o/UNDEFINED)
-      (and (o/host-object? base) (= (o/host-object-shape base) (o/host-cache-grand-shape site)))
-        (cached-slot base (- -2 i))
-      :else o/UNDEFINED)))
-
-(defn cached-overflow [(x u64) (parent u64) (a u64) (b u64) (table u64)] (-> u64)
-  (block :probe
-    (unless (o/vector? table) (return-from :probe o/UNDEFINED))
-    ;; Same hash as extendRead. Compare both tags after indexing.
-    (let [off (* 4 (o/fixnum-value (& (+ (* a 5) b) 62)))]
-      (unless (and (= a (o/vector-ref table off)) (= b (o/vector-ref table (+ off 1))))
-        (return-from :probe o/UNDEFINED))
-      (let [i (o/fixnum-value (o/vector-ref table (+ off 2)))]
-        (if (>= i 0) (cached-slot x i) (cached-slot parent (- -1 i)))))))
-
-(defn rt-host-cache-read :cc (cc/NativeCc::C) [(ctx (ptr h/Ctx)) (x u64) (site u64)] (-> u64)
-  (block :probe
-    (unless (o/host-object? x)
-      (when (and (or (o/string? x) (o/host-slice? x) (o/host-external-string? x))
-                 (= (o/host-cache-child-shape site) o/DEFAULT))
-        (let [parent (o/host-cache-parent site)]
-          (when (= (o/host-object-shape parent) (o/host-cache-parent-shape site))
-            (return-from :probe (cached-slot parent (o/fixnum-value (o/host-cache-parent-index site)))))))
-      (return-from :probe o/UNDEFINED))
-    (let [a (o/host-object-shape x) parent (o/host-object-proto x)]
-      (when (= a (o/host-cache-shape site))
-        (return-from :probe (cached-slot x (o/fixnum-value (o/host-cache-index site)))))
-      (when (= a (o/host-cache-second-shape site))
-        (return-from :probe (cached-slot x (o/fixnum-value (o/host-cache-second-index site)))))
-      (when (= a (o/host-cache-third-shape site))
-        (return-from :probe (cached-slot x (o/fixnum-value (o/host-cache-third-index site)))))
-      (unless (o/host-object? parent) (return-from :probe o/UNDEFINED))
-      (let [b (o/host-object-shape parent)]
-        (when (or (= a (o/host-cache-child-shape site)) (= (& a (o/host-cache-mask site)) 0))
-          (when (= b (o/host-cache-parent-shape site))
-            (return-from :probe (cached-parent parent (o/host-cache-parent-index site) site)))
-          (when (= b (o/host-cache-alt-shape site))
-            (return-from :probe (cached-parent parent (o/host-cache-alt-index site) site))))
-        (cached-overflow x parent a b (o/host-cache-overflow site))))))
 
 ;;; Optional speculative dispatcher. It must neither collect nor raise.
 ;;; Returning UNDEFINED requests a retry through the ordinary rooted

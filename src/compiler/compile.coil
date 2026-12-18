@@ -8,6 +8,7 @@
 ;;; innermost first, so that a closure's code address is known where the
 ;;; closure is made. scheme.emit says how a procedure's CIR is laid out.
 (module scheme.compile)
+(import "scheme.intrinsics" :as special)
 (import "scheme.live-bindings" :as live)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
@@ -179,7 +180,7 @@
         (while (!= l owner)
           (when (< l 0) (fail "a variable is used outside the procedure it belongs to"))
           (let [lam (a/lam w l)]
-            (unless (block :has (for f (.free lam) (when (= f v) (return-from :has true))) false)
+            (unless (block :has (for [f (.free lam)] (when (= f v) (return-from :has true))) false)
               (push! (mut (.free lam)) v))
             (set! l (.parent lam))))))))
 
@@ -199,19 +200,19 @@
       (or (= k a/N-SET-GLOBAL) (= k a/N-DEFINE)) (analyze! w (.b n) cur)
       (= k a/N-IF) (do (analyze! w (.a n) cur) (analyze! w (.b n) cur) (analyze! w (.c n) cur))
       (= k a/N-DO)
-        (do (for j (range 0 (/ (.count n) 3))
+        (do (for [j (range 0 (/ (.count n) 3))]
               (analyze! w (a/kid w n (+ (* j 3) 1)) cur)
               (analyze! w (a/kid w n (+ (* j 3) 2)) cur))
             (analyze! w (.a n) cur)
             (analyze! w (.b n) cur)
             (analyze! w (.c n) cur))
       (= k a/N-LAMBDA)
-        (for c (.clauses (a/lam w (.a n))) (analyze! w (.body (a/clause w c)) (.a n)))
-      (= k a/N-SEQ) (for j (range 0 (.count n)) (analyze! w (a/kid w n j) cur))
-      (= k a/N-CALL) (do (analyze! w (.a n) cur) (for j (range 0 (.count n)) (analyze! w (a/kid w n j) cur)))
-      (or (= k a/N-PRIM) (= k a/N-RECORD)) (for j (range 0 (.count n)) (analyze! w (a/kid w n j) cur))
+        (for [c (.clauses (a/lam w (.a n)))] (analyze! w (.body (a/clause w c)) (.a n)))
+      (= k a/N-SEQ) (for [j (range 0 (.count n))] (analyze! w (a/kid w n j) cur))
+      (= k a/N-CALL) (do (analyze! w (.a n) cur) (for [j (range 0 (.count n))] (analyze! w (a/kid w n j) cur)))
+      (or (= k a/N-PRIM) (= k a/N-RECORD)) (for [j (range 0 (.count n))] (analyze! w (a/kid w n j) cur))
       (or (= k a/N-LET) (= k a/N-LETREC))
-        (do (for j (range 0 (/ (.count n) 2))
+        (do (for [j (range 0 (/ (.count n) 2))]
               (let [v (a/kid w n (* j 2))
                     init (a/kid w n (+ (* j 2) 1))]
                 ; A letrec variable set by something other than a procedure is assigned after it may be captured.
@@ -301,7 +302,7 @@
 
 (defn inlined? [(p (ptr Proc)) (l i64)] (-> bool)
   (block :find
-    (for x (.inlined-lams p) (when (= x l) (return-from :find true)))
+    (for [x (.inlined-lams p)] (when (= x l) (return-from :find true)))
     false))
 
 (defn own? [(p (ptr Proc)) (v i64)] (-> bool)
@@ -315,7 +316,7 @@
 
 (defn active-loop-var? [(p (ptr Proc)) (v i64)] (-> bool)
   (block :find
-    (for x (.loop-vars p) (when (= x v) (return-from :find true)))
+    (for [x (.loop-vars p)] (when (= x v) (return-from :find true)))
     false))
 
 (defn immortal-var-closure [(p (ptr Proc)) (v i64)] (-> u64)
@@ -338,22 +339,22 @@
       (or (= k a/N-SET-GLOBAL) (= k a/N-DEFINE)) (uses-into! p (.b n) (mut out))
       (= k a/N-IF) (do (uses-into! p (.a n) (mut out)) (uses-into! p (.b n) (mut out)) (uses-into! p (.c n) (mut out)))
       (= k a/N-DO)
-        (do (for j (range 0 (/ (.count n) 3))
+        (do (for [j (range 0 (/ (.count n) 3))]
               (uses-into! p (a/kid w n (+ (* j 3) 1)) (mut out))
               (uses-into! p (a/kid w n (+ (* j 3) 2)) (mut out)))
             (uses-into! p (.a n) (mut out))
             (uses-into! p (.b n) (mut out))
             (uses-into! p (.c n) (mut out)))
       (= k a/N-LAMBDA)
-        (for f (.free (a/lam w (.a n))) (push! (mut out) (var-live-id p f)))
-      (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD)) (for j (range 0 (.count n)) (uses-into! p (a/kid w n j) (mut out)))
+        (for [f (.free (a/lam w (.a n)))] (push! (mut out) (var-live-id p f)))
+      (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD)) (for [j (range 0 (.count n))] (uses-into! p (a/kid w n j) (mut out)))
       (= k a/N-CALL) (do (uses-into! p (.a n) (mut out))
                          ; A call of this procedure through a global compares the global with the closure.
                          (when (and (= (.inline-depth p) 0) (= (.loop-self-val p) 0) (self-global? p (.a n)))
                            (push! (mut out) e/SELF))
-                         (for j (range 0 (.count n)) (uses-into! p (a/kid w n j) (mut out))))
+                         (for [j (range 0 (.count n))] (uses-into! p (a/kid w n j) (mut out))))
       (or (= k a/N-LET) (= k a/N-LETREC))
-        (do (for j (range 0 (/ (.count n) 2)) (uses-into! p (a/kid w n (+ (* j 2) 1)) (mut out)))
+        (do (for [j (range 0 (/ (.count n) 2))] (uses-into! p (a/kid w n (+ (* j 2) 1)) (mut out)))
             (uses-into! p (.b n) (mut out)))
       :else (do))))
 
@@ -363,8 +364,8 @@
     (unless (.resident gg)
       (clear! (mut (.live gg)))
       (set! (.live-all gg) false)
-      (for id (.after-live p) (set! (mut (.live gg)) id true))
-      (for id (.after-ids p) (set! (mut (.live gg)) id true)))))
+      (for [id (.after-live p)] (set! (mut (.live gg)) id true))
+      (for [id (.after-ids p)] (set! (mut (.live gg)) id true)))))
 
 (defn after-push! [(p (ptr Proc)) (i i64)] (-> void)
   (unless (.resident (g p)) (uses-into! p i (mut (.after-live p)))))
@@ -372,7 +373,7 @@
 ;;; loop uses from outside itself. Its parameters, and whatever its body binds,
 ;;; are given new values on every way back to its start before anything reads them.
 (defn after-push-loop! [(p (ptr Proc)) (lam i64)] (-> void)
-  (for f (.free (a/lam (world p) lam)) (push! (mut (.after-live p)) (var-live-id p f))))
+  (for [f (.free (a/lam (world p) lam))] (push! (mut (.after-live p)) (var-live-id p f))))
 (defn after-mark [(p (ptr Proc))] (-> i64) (len (.after-live p)))
 (defn after-pop! [(p (ptr Proc)) (mark i64)] (-> void)
   (while (> (len (.after-live p)) mark) (pop! (mut (.after-live p)))))
@@ -439,10 +440,10 @@
       (or (= k a/N-CONST) (= k a/N-GLOBAL)) false
       (= k a/N-LOCAL) (>= (get-or (.fvars p) (.a n)) 0)
       (or (= k a/N-CALL) (= k a/N-LAMBDA) (= k a/N-LET) (= k a/N-LETREC) (= k a/N-DO) (= k a/N-RECORD)) true
-      (= k a/N-PRIM) (or (prims/slow? (.a n)) (block :any (for j (range 0 (.count n)) (when (may-collect? p (a/kid w n j)) (return-from :any true))) false))
+      (= k a/N-PRIM) (or (prims/slow? (.a n)) (block :any (for [j (range 0 (.count n))] (when (may-collect? p (a/kid w n j)) (return-from :any true))) false))
       (or (= k a/N-SET-LOCAL) (= k a/N-SET-GLOBAL) (= k a/N-DEFINE)) (may-collect? p (.b n))
       (= k a/N-IF) (or (may-collect? p (.a n)) (may-collect? p (.b n)) (may-collect? p (.c n)))
-      (= k a/N-SEQ) (block :any (for j (range 0 (.count n)) (when (may-collect? p (a/kid w n j)) (return-from :any true))) false)
+      (= k a/N-SEQ) (block :any (for [j (range 0 (.count n))] (when (may-collect? p (a/kid w n j)) (return-from :any true))) false)
       :else true)))
 
 (defn immutable-local [(w (ptr a/World)) (i i64)] (-> i64)
@@ -729,7 +730,7 @@
       (= k a/N-LET)
         (let [mark (len (.pair-locals p))
               count (/ (.count n) 2)]
-          (for j (range 0 count)
+          (for [j (range 0 count)]
             (let [v (a/kid w n (* j 2))
                   init (a/kid w n (+ (* j 2) 1))]
               (unless (.mutated (a/var w v))
@@ -745,12 +746,6 @@
                     no (expr-type p (a/kid w n 2))]
                 (if (= yes no) yes e/TY-NONE))
             (= name "cons") e/TY-PAIR
-            (or (= name "%js-object") (= name "%js-function") (= name "%js-receiver")) e/TY-JS-OBJECT
-            (or (= name "%js-array-of") (= name "%js-keys")) e/TY-JS-ARRAY
-            (or (= name "%js-key-count") (= name "%js-int32")) e/TY-FIXNUM
-            (and (= name "%js-length")
-                 (let [t (expr-type p (a/kid w n 1))] (or (= t e/TY-JS-ARRAY) (= t e/TY-STRING))))
-              e/TY-FIXNUM
             (or (= name "vector-length") (= name "string-length")
                 (= name "bytevector-length") (= name "char->integer") (= name "length")) e/TY-FIXNUM
             (or (= name "make-vector") (= name "%make-vector")) e/TY-MUT-VECTOR
@@ -771,20 +766,6 @@
                        (= t0 e/TY-FIXNUM) (= t1 e/TY-FIXNUM))
                     e/TY-FIXNUM
                   :else e/TY-NONE))
-            (= name "abs")
-              (if (= (expr-type p (a/kid w n 0)) e/TY-FLONUM) e/TY-FLONUM e/TY-NONE)
-            (and (= name "%js-sqrt") (= (expr-type p (a/kid w n 1)) e/TY-FLONUM)) e/TY-FLONUM
-            (or (= name "%flonum-check") (= name "%js-f64-ref/u") (= name "%js-f32-ref/u")
-                (= name "%js-fmin/u") (= name "%js-fmax/u")) e/TY-FLONUM
-            (or (= name "%fx-add/u") (= name "%fx-sub/u") (= name "%fx-mul/u") (= name "%fx-remainder/u")
-                (= name "%js-band/u") (= name "%js-bxor/u") (= name "%js-bor/u") (= name "%js-int32-f64/u")
-                (= name "%js-shl/u") (= name "%js-shr/u") (= name "%js-lshr/u") (= name "%js-imul/u")
-                (= name "%fx-band/u") (= name "%fx-bor/u") (= name "%fx-bxor/u")
-                (= name "%fx-shr-mask/u") (= name "%js-signed-offset/u")
-                (= name "%fixnum-check") (= name "%fixnum/u") (= name "%js-unit/u") (= name "%js-f64-start/u") (= name "%js-f32-start/u")
-                (= name "%js-view-size/u") (= name "%js-view-offset/u") (= name "%js-u8-ref/u")
-                (= name "%js-i8-ref/u") (= name "%js-u16-ref/u") (= name "%js-i16-ref/u")
-                (= name "%js-u32-ref/u") (= name "%js-u32-offset/u") (= name "%js-i32-ref/u") (= name "%js-clamp-f64/u")) e/TY-FIXNUM
             (or (= name "fx+/wraparound") (= name "fx-/wraparound") (= name "fx*/wraparound")
                 (= name "fxsll/wraparound") (= name "fxsll") (= name "fxsra") (= name "fxsrl"))
               e/TY-FIXNUM
@@ -822,8 +803,8 @@
                          (> (o/fixnum-value (.value k1)) 1))
                     e/TY-FIXNUM
                     e/TY-NONE))
-            (boolean-prim? name) e/TY-BOOL
-            :else e/TY-NONE))
+            (special/boolean-prim? name) e/TY-BOOL
+            :else (special/result-type p n name)))
       :else e/TY-NONE)))
 
 (defn nonnegative-fixnum-const? [(w (ptr a/World)) (i i64)] (-> bool)
@@ -833,7 +814,7 @@
 (defn remember-pair! [(p (ptr Proc)) (i i64)] (-> void)
   (let [w (world p) n (a/node w i)]
     (when (= (.kind n) a/N-PRIM)
-      (for j (range 0 (.count n)) (remember-pair! p (a/kid w n j)))
+      (for [j (range 0 (.count n))] (remember-pair! p (a/kid w n j)))
       (let [name (prims/name (.a n))]
         (cond
           (prims/pair-argument? (.a n))
@@ -931,27 +912,8 @@
               (cond
                 (and (= (.count n) 1) (= name "not"))
                   (assume-pair-test! p (a/kid w n 0) (not truth))
-                (and truth (= (.count n) 1) (= name "fixnum?"))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-FIXNUM)
-                (and truth (= (.count n) 1) (= name "flonum?"))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-FLONUM)
-                (and truth (= (.count n) 1) (= name "%js-small-index?"))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-INDEX)
-                (and truth (= (.count n) 1) (= name "%js-array?"))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-JS-ARRAY)
-                (and truth (= (.count n) 1)
-                     (or (= name "%js-nonnull-object?") (= name "%js-object?") (= name "%js-function?")))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-JS-OBJECT)
-                (and truth (= (.count n) 1) (= name "pair?"))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-PAIR)
-                (and truth (= (.count n) 1) (= name "vector?"))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-VECTOR)
-                (and truth (= (.count n) 1) (= name "string?"))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-STRING)
-                (and truth (= (.count n) 1) (= name "char?"))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-CHAR)
-                (and truth (= (.count n) 1) (= name "procedure?"))
-                  (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-CLOSURE)
+                (and truth (= (.count n) 1) (!= (special/refinement name) e/TY-NONE))
+                  (add-type-fact! p (immutable-local w (a/kid w n 0)) (special/refinement name))
                 (and truth (= (.count n) 2) (or (= name "%record-is?") (= name "%record?")))
                   (do (add-type-fact! p (immutable-local w (a/kid w n 0)) e/TY-RECORD)
                       (when (= name "%record-is?") (add-record-of-fact! p (a/kid w n 0) (a/kid w n 1))))
@@ -974,13 +936,13 @@
         pairs (len (.pair-locals p))
         (mut out) (ArrayList::new [Held] (malloc-allocator))
         (mut later) (ArrayList::new [bool] (malloc-allocator))]
-    (for _ xs (push! (mut later) false))
+    (for [_ xs] (push! (mut later) false))
     (let [(mut any) false (mut i) (- (len xs) 1)]
       (while (>= i 0)
         (set! (mut later) i any)
         (when (may-collect? p (get xs i)) (set! any true))
         (set! i (- i 1))))
-    (for i (range 0 (len xs))
+    (for [i (range 0 (len xs))]
       (let [mark (after-mark p)
             xi (get xs i)
             xin (a/node w xi)
@@ -989,7 +951,7 @@
                           (let [av (immutable-local w (a/kid w xin 0))]
                             (if (and (>= av 0)
                                      (block :later-use
-                                       (for j (range (+ i 1) (len xs))
+                                       (for [j (range (+ i 1) (len xs))]
                                          (when (not (no-var-ref? w (get xs j) av)) (return-from :later-use true)))
                                        false))
                                 (find-pair-field p av (= (prims/name (.a xin)) "cdr"))
@@ -1000,7 +962,7 @@
               (push! (mut out) (Held :value (e/ref! (g p) (.value xin)) :temp false))
             (!= cached-cv 0) (push! (mut out) (Held :value cached-cv :temp true))
             :else
-            (do (for j (range (+ i 1) (len xs)) (after-push! p (get xs j)))
+            (do (for [j (range (+ i 1) (len xs))] (after-push! p (get xs j)))
                 (let [v (if (and operator (= i 0)) (operator-value p xi) (value p xi))]
                   (after-pop! p mark)
                   (remember-pair! p xi)
@@ -1028,14 +990,14 @@
             nreg (if (< nreq 4) nreq 4)
             (mut bargs) (ArrayList::new [u32] (malloc-allocator))]
         (e/publish-heap! gg)
-        (for j (range 4 nreq)
+        (for [j (range 4 nreq)]
           (e/st! gg (e/frame gg) (* 8 (+ e/ARGS j))
                  (e/use gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))))))
         (push! (mut bargs) (.ctxv gg))
         (push! (mut bargs) (e/frame gg))
         (push! (mut bargs) (e/use gg (.self p)))
         (push! (mut bargs) (e/k gg nreq))
-        (for j (range 0 nreg)
+        (for [j (range 0 nreg)]
           (push! (mut bargs) (e/use gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))))))
         (e/c-call! gg (e/ref! gg (.rec-target p)) (slice bargs) true)
         (free! (mut bargs)))
@@ -1084,8 +1046,8 @@
              (= (% (o/vector-length caller) 6) 0))
         (let [n (o/vector-length caller)
               out (h/immortal-object! (.ctx (.c p)) o/KIND-VECTOR (+ 6 n) o/FLAG-IMMUTABLE)]
-          (for i (range 0 6) (o/vector-set! out i (o/vector-ref here i)))
-          (for i (range 0 n) (o/vector-set! out (+ 6 i) (o/vector-ref caller i)))
+          (for [i (range 0 6)] (o/vector-set! out i (o/vector-ref here i)))
+          (for [i (range 0 n)] (o/vector-set! out (+ 6 i) (o/vector-ref caller i)))
           out)
         here)))
 
@@ -1227,10 +1189,10 @@
       (= k a/N-IF) (if-expr p n tail)
       (= k a/N-SEQ)
         (let [pairs (len (.pair-locals p))]
-          (for j (range 0 (- (.count n) 1))
+          (for [j (range 0 (- (.count n) 1))]
             (let [mark (after-mark p)
                   item (a/kid w n j)]
-              (for m (range (+ j 1) (.count n)) (after-push! p (a/kid w n m)))
+              (for [m (range (+ j 1) (.count n))] (after-push! p (a/kid w n m)))
               (value p item)
               (remember-pair! p item)
               (after-pop! p mark)))
@@ -1250,9 +1212,9 @@
       ;; machinery. A false identity is a visibility boundary. Sloppy
       ;; functions retain their frame even for a final direct call.
       (and (= k a/N-PRIM) (= (.count n) 2)
-           (or (= (prims/name (.a n)) "%js-frame") (= (prims/name (.a n)) "%js-trace-frame")))
+           (or (= (prims/name (.a n)) "%host-frame") (= (prims/name (.a n)) "%host-trace-frame")))
         (let [id (a/kid w n 0) body (a/kid w n 1) mark (e/scope-mark gg)
-              traced (= (prims/name (.a n)) "%js-trace-frame")
+              traced (= (prims/name (.a n)) "%host-trace-frame")
               private (and (= (.kind (a/node w id)) a/N-CONST) (= (.value (a/node w id)) o/FALSE))
               after (after-mark p)]
           (after-push! p body)
@@ -1262,7 +1224,7 @@
             (e/temp! gg who))
           (let [result (expr p body (and private tail (not traced)))]
             (e/scope-pop! gg mark)
-            ;; Leave an observable JavaScript activation before returning.
+            ;; Leave an observable host activation before returning.
             ;; The root boundary is public to native stack walkers, including
             ;; those in a caller that catches an exception. This is also why
             ;; a final helper call may not inherit this frame's return PC.
@@ -1281,11 +1243,11 @@
   (let [w (world p)
         gg (g p)
         (mut kids) (ArrayList::new [i64] (malloc-allocator))]
-    (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
+    (for [j (range 0 (.count n))] (push! (mut kids) (a/kid w n j)))
     (let [mark (e/scope-mark gg)
           held (evaluate-all p (slice kids) false)
           (mut args) (ArrayList::new [u32] (malloc-allocator))]
-      (for h held (push! (mut args) (held-value p h)))
+      (for [h held] (push! (mut args) (held-value p h)))
       (e/scope-pop! gg mark)
       (let [nfields (- (.count n) 1)
             words (o/words-of o/KIND-RECORD nfields)
@@ -1299,7 +1261,7 @@
               rec (e/add gg mem (e/ku gg o/OBJECT-TAG))]
           (e/st! gg mem 0 (e/ku gg (o/header o/KIND-RECORD nfields 0)))
           (e/st! gg mem 8 (get args 0))
-          (for j (range 0 nfields)
+          (for [j (range 0 nfields)]
             (e/st! gg mem (* 8 (+ j 2)) (get args (+ j 1))))
           (e/def! gg res rec)
           (e/br! gg join))
@@ -1309,11 +1271,11 @@
             (e/br! gg (.bailout-block gg))
             (let [smark (e/scope-mark gg)
                   (mut temps) (ArrayList::new [u32] (malloc-allocator))]
-              (for j (range 1 (.count n)) (push! (mut temps) (e/temp! gg (get args j))))
+              (for [j (range 1 (.count n))] (push! (mut temps) (e/temp! gg (get args j))))
               (mark-live! p)
               (let [rec (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-make-record))
                                       [(get args 0) (e/ku gg (o/fixnum nfields))])]
-                (for j (range 0 nfields)
+                (for [j (range 0 nfields)]
                   (e/st-wb! gg rec rec (+ o/RECORD-DATA (* 8 j)) (e/use gg (get temps j))))
                 (e/scope-pop! gg smark)
                 (free! (mut temps))
@@ -1379,7 +1341,7 @@
                            (= name "positive?") (= name "negative?"))]
            (and is-root
                 (block :has-nested
-                  (for j (range 0 (.count n))
+                  (for [j (range 0 (.count n))]
                     (let [ck (float-op-kind w (a/kid w n j))]
                       (when (and (>= ck 1) (<= ck 6)) (return-from :has-nested true))))
                   false))))))
@@ -1393,7 +1355,7 @@
             true
             (let [start (if (or (unary-neg-node? w n) (unary-recip-node? w n)) 1 0)]
               (block :any
-                (for j (range start (.count n))
+                (for [j (range start (.count n))]
                   (when (has-float-subtree? p (a/kid w n j)) (return-from :any true)))
                 false)))
       :else false)))
@@ -1405,7 +1367,7 @@
     (if descend
         (do (when (= k 5) (store! hint true))
             (let [start (if (or (= k 5) (unary-neg-node? w n) (unary-recip-node? w n)) 1 0)]
-              (for j (range start (.count n))
+              (for [j (range start (.count n))]
                 (collect-float-leaves! p (a/kid w n j) (mut leaves) hint false mixed))))
         (match (flonum-const-bits w i)
           (Some [_] (store! hint true))
@@ -1463,7 +1425,7 @@
               start (if has-const0 1 0)
               (mut temps) (ArrayList::new [u32] (malloc-allocator))
               (mut last-v) (: 0 u32)]
-          (for j (range start (.count n))
+          (for [j (range start (.count n))]
             (let [v (emit-generic-float-tree! p (a/kid w n j) leaf-temps idx false mixed false 0 0)]
               (if (< (+ j 1) (.count n))
                   (push! (mut temps) (e/temp! gg v))
@@ -1471,7 +1433,7 @@
           (let [(mut fargs) (ArrayList::new [u32] (malloc-allocator))]
             (when has-const0
               (push! (mut fargs) (e/value! gg (.value (a/node w (a/kid w n 0))))))
-            (for t temps (push! (mut fargs) (e/use gg t)))
+            (for [t temps] (push! (mut fargs) (e/use gg t)))
             (push! (mut fargs) last-v)
             (e/scope-pop! gg smark)
             (mark-live! p)
@@ -1504,7 +1466,7 @@
         ; the rest staying exact, as Scheme's contagion has it.
         (mut hint) (if (> root-k 6)
                        (block :any
-                         (for j (range 0 (.count n))
+                         (for [j (range 0 (.count n))]
                            (when (has-float-subtree? p (a/kid w n j)) (return-from :any true)))
                          false)
                        (has-float-subtree? p root-id))
@@ -1512,7 +1474,7 @@
     (collect-float-leaves! p root-id (mut leaves) (mut hint) true mixed)
     (let [(mut any-non-num) false
           (mut any-fixnum) false]
-      (for lf leaves
+      (for [lf leaves]
         (let [ty (expr-type p lf)]
           (cond (= ty e/TY-FLONUM) (set! hint true)
                 (= ty e/TY-FIXNUM) (set! any-fixnum true)
@@ -1526,14 +1488,14 @@
                 (mut lvals) (ArrayList::new [u32] (malloc-allocator))
                 (mut ltemps) (ArrayList::new [u32] (malloc-allocator))
                 (mut lf64s) (ArrayList::new [u32] (malloc-allocator))]
-            (for h held (push! (mut lvals) (held-value p h)))
+            (for [h held] (push! (mut lvals) (held-value p h)))
             (e/scope-pop! gg mark)
             (let [fallback (e/block! gg)
                   join (if test 0 (e/block! gg))
                   res (if test 0 (e/var! gg))]
               (set! (.case-dead gg) false)
               (push! (mut (.prim-fail gg)) fallback)
-              (for j (range 0 (len lvals))
+              (for [j (range 0 (len lvals))]
                 (unless (.case-dead gg)
                   (let [lv (get lvals j)
                         ty (expr-type p (get leaves j))
@@ -1607,7 +1569,7 @@
               (when hint (cir/mark-cold! (.fp gg) fallback))
               (let [fmark (e/scope-mark gg)
                     (mut fidx) 0]
-                (for lv lvals (push! (mut ltemps) (e/temp! gg lv)))
+                (for [lv lvals] (push! (mut ltemps) (e/temp! gg lv)))
                 (let [fv (emit-generic-float-tree! p root-id (slice ltemps) (mut fidx) true mixed test yes no)]
                   (e/scope-pop! gg fmark)
                   (free! (mut leaves))
@@ -1652,7 +1614,7 @@
                            (tc/variable? w (a/kid w n 0) v))
                       1 0)
               (mut total) hit]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (set! total (+ total (count-pair-field c (a/kid w n j) v is-cdr depth))))
           total)
       (= k a/N-IF)
@@ -1661,7 +1623,7 @@
               (count-pair-field c (.c n) v is-cdr depth)))
       (= k a/N-CALL)
         (let [(mut total) (count-pair-field c (.a n) v is-cdr depth)]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (set! total (+ total (count-pair-field c (a/kid w n j) v is-cdr depth))))
           (when (> depth 0)
             (let [op (a/node w (.a n))]
@@ -1672,7 +1634,7 @@
                     (let [ci (find-inlinable-clause w kl (.count n) false)]
                       (when (and (>= ci 0) (= (inlinable-clause-kind w kl ci false) 0))
                         (let [cl (a/clause w ci)]
-                          (for j (range 0 (.count n))
+                          (for [j (range 0 (.count n))]
                             (when (tc/variable? w (a/kid w n j) v)
                               (let [pv (get (.kids w) (+ (.first cl) j))]
                                 (unless (.mutated (a/var w pv))
@@ -1680,12 +1642,12 @@
           total)
       (or (= k a/N-SEQ) (= k a/N-RECORD))
         (let [(mut total) 0]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (set! total (+ total (count-pair-field c (a/kid w n j) v is-cdr depth))))
           total)
       (= k a/N-LET)
         (let [(mut total) (count-pair-field c (.b n) v is-cdr depth)]
-          (for j (range 0 (/ (.count n) 2))
+          (for [j (range 0 (/ (.count n) 2))]
             (set! total (+ total (count-pair-field c (a/kid w n (+ (* j 2) 1)) v is-cdr depth))))
           total)
       (or (= k a/N-SET-LOCAL) (= k a/N-SET-GLOBAL) (= k a/N-DEFINE))
@@ -1841,8 +1803,7 @@
             (e/use gg res)))))
 
 ;;; Whether n is (%fixnum-check (%add a b)) or (%fixnum-check (%sub a b)) of
-;;; two fixnums, as the Jolt host writes Chez's fx+ and fx- (whose answer is
-;;; a fixnum, or an error on overflow).
+;;; two fixnums. Only the overflow check remains when both types are known.
 (defn fixnum-checked-sum? [(p (ptr Proc)) (n a/Node)] (-> bool)
   (let [w (world p)]
     (and (= (.count n) 1) (= (prims/name (.a n)) "%fixnum-check")
@@ -1876,7 +1837,7 @@
       (e/scope-pop! gg mark)
       (mark-live! p)
       (free! (mut held))
-      (for j (range 0 2)
+      (for [j (range 0 2)]
         (let [ty (expr-type p (get kids j))]
           (when (or (= ty e/TY-FIXNUM) (= ty e/TY-INDEX))
             (set! (mut (.known-types gg)) (if (= j 0) a b) ty))))
@@ -1921,14 +1882,14 @@
     (set! last (- count 1))
     (while (and (> last 0) (not (may-collect? p (a/kid w n last))))
       (set! last (- last 1)))
-    (for i (range 0 count)
+    (for [i (range 0 count)]
       (let [v (value p (a/kid w n i))]
         (if (and (< i last) (not (e/constant? gg v)))
             (do (set! roots (| roots (<< 1 i)))
                 (set! args i (e/temp! gg v)))
             (set! args i v))))
     (when (!= roots 0)
-      (for i (range 0 last)
+      (for [i (range 0 last)]
         (when (!= (& roots (<< 1 i)) 0)
           (set! args i (e/use gg (get args i)))))
       (e/scope-pop! gg mark))
@@ -1937,7 +1898,7 @@
           call-args (subslice values 0 (+ count 1))
           r (if (and (e/constant? gg op) (>= (e/constant gg op) 0) (<= (e/constant gg op) 65535))
                 (let [(mut suffix) 0]
-                  ;; Hidden operands and explicit JS undefined arguments
+                  ;; Hidden operands and explicit unspecified arguments
                   ;; are both real values. Restore them in a shared entry,
                   ;; only after evaluating all operands left to right.
                   (while (> count 1)
@@ -2025,16 +1986,16 @@
             (do (e/branch! gg (e/truthy gg (e/use gg cached-pf)) yes no) 0)
             (e/use gg cached-pf))
         (let [(mut kids) (ArrayList::new [i64] (malloc-allocator))]
-          (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
+          (for [j (range 0 (.count n))] (push! (mut kids) (a/kid w n j)))
           (let [mark (e/scope-mark gg)
                 late (late-cells p n)
                 held (evaluate-with-cells p (slice kids) false late)
                 (mut args) (ArrayList::new [u32] (malloc-allocator))]
-            (for h held (push! (mut args) (held-value p h)))
+            (for [h held] (push! (mut args) (held-value p h)))
             (e/scope-pop! gg mark)
             (mark-live! p)
             (when test (e/test-next! gg yes no))
-            (for j (range 0 (.count n))
+            (for [j (range 0 (.count n))]
               (let [kj (a/kid w n j)
                     ty (if (!= (& late (<< 1 j)) 0) e/TY-NONE (expr-type p kj))]
                 (when (!= ty e/TY-NONE)
@@ -2074,15 +2035,7 @@
               (when (and (or (= pnm "%record-iref") (= pnm "%record-iset!")) (>= (.count n) 3))
                 (add-record-of-fact! p (a/kid w n 0) (a/kid w n 1)))
               (when (and (!= (.bailout-block gg) 0xFFFFFFFF)
-                         (or (= pnm "set-car!") (= pnm "set-cdr!") (= pnm "string-set!")
-                             (= pnm "%js-put-name") (= pnm "%js-delete") (= pnm "%js-put-length") (= pnm "%js-field-write") (= pnm "%js-commit-fields") (= pnm "%js-store-index?") (= pnm "%js-map-set") (= pnm "%js-visit-store")
-                             (= pnm "%js-u8-set!/u") (= pnm "%js-u16-set!/u") (= pnm "%js-u32-set!/u")
-                             (= pnm "%js-output") (= pnm "%js-store-immediate!/u") (= pnm "%js-f64-set!/u") (= pnm "%js-f32-set!/u") (= pnm "%js-commit-output!/u") (= pnm "%js-put") (= pnm "%js-push")
-                             (= pnm "%js-push-one") (= pnm "%js-try-push") (= pnm "%js-attach-info") (= pnm "%js-note-capacity")
-                             (= pnm "%js-reserve-capacity")
-                             (= pnm "bytevector-u8-set!") (= pnm "%record-set!") (= pnm "%record-iset!") (= pnm "%record-slot-set!")
-                             (= pnm "%record-slot-set!/u") (= pnm "%vector-set!/u")
-                             (= pnm "set-weak-car!") (= pnm "set-weak-cdr!")
+                         (or (special/writes? pnm)
                              (and (= pnm "vector-set!") (> (.count n) 0)
                                   (!= (expr-type p (a/kid w n 0)) e/TY-NURSERY-VECTOR))))
                 (set! (.has-mutated gg) true))
@@ -2116,7 +2069,7 @@
           mark (e/scope-mark gg)
           held (evaluate-all p (slice kids) false)
           (mut vals) (ArrayList::new [u32] (malloc-allocator))]
-      (for h held (push! (mut vals) (held-value p h)))
+      (for [h held] (push! (mut vals) (held-value p h)))
       (e/scope-pop! gg mark)
       (mark-live! p)
       (let [slow (e/block! gg)
@@ -2139,7 +2092,7 @@
             (e/br! gg (.bailout-block gg))
             (let [smark (e/scope-mark gg)
                   (mut temps) (ArrayList::new [u32] (malloc-allocator))]
-              (for j (range 0 k) (push! (mut temps) (e/temp! gg (get vals j))))
+              (for [j (range 0 k)] (push! (mut temps) (e/temp! gg (get vals j))))
               (let [stail (e/temp! gg (get vals k))
                     (mut j) (- k 1)]
                 (while (>= j 0)
@@ -2172,19 +2125,6 @@
     (and (!= k a/N-CONST)
          (or (!= k a/N-LOCAL) (>= (get-or (.fvars p) (.a n)) 0)))))
 
-;;; A raw array address is never live across a collecting expression.
-;;; Both addressing operands must be stable, non-allocating reads.
-(defn f64-address-operands? [(p (ptr Proc)) (n a/Node)] (-> bool)
-  (let [w (world p)]
-    (block :ok
-      (for j (range 0 2)
-        (let [x (a/node w (a/kid w n j))]
-          (unless (or (= (.kind x) a/N-CONST)
-                      (and (= (.kind x) a/N-LOCAL) (not (.mutated (a/var w (.a x))))
-                           (< (get-or (.fvars p) (.a x)) 0)))
-            (return-from :ok false))))
-      true)))
-
 ;;; CIR FRINT uses 0 for nearest, ties to even, 1 for positive
 ;;; infinity, 2 for negative infinity and 3 for toward zero.
 (defn rounding-mode [(name (slice u8))] (-> i64)
@@ -2211,7 +2151,7 @@
         (let [mark (len (.pair-locals p))
               count (/ (.count n) 2)
               ok (block :ok
-                   (for j (range 0 count)
+                   (for [j (range 0 count)]
                      (let [v (a/kid w n (* j 2))
                            init (a/kid w n (+ (* j 2) 1))
                            x (a/node w init)]
@@ -2228,34 +2168,7 @@
                    (f64-expr? p (.b n)))]
           (forget-pairs! p mark)
           ok)
-      (= k a/N-PRIM)
-        (let [name (prims/name (.a n))]
-          (cond
-            (and (= (.count n) 2) (= name "%inexact-fn"))
-              (let [op (a/node w (a/kid w n 0))]
-                (and (= (.kind op) a/N-CONST) (o/fixnum? (.value op))
-                     (<= (.value op) (o/fixnum 8))
-                     (f64-expr? p (a/kid w n 1))))
-            (and (= (.count n) 3) (= name "%select"))
-              (and (f64-expr? p (a/kid w n 1)) (f64-expr? p (a/kid w n 2)))
-            (and (= (.count n) 1) (= name "inexact")) (f64-num-expr? p (a/kid w n 0))
-            (and (= (.count n) 2) (or (= name "%js-f64-ref/u") (= name "%js-f32-ref/u"))) (f64-address-operands? p n)
-            (and (= (.count n) 2) (or (= name "%js-fmin/u") (= name "%js-fmax/u")))
-              (and (f64-expr? p (a/kid w n 0)) (f64-expr? p (a/kid w n 1)))
-            (= name "%js-sqrt")
-              (block :ok
-                (for j (range 0 (.count n))
-                  (when (and (!= j 1) (!= (.kind (a/node w (a/kid w n j))) a/N-CONST))
-                    (return-from :ok false)))
-                (f64-expr? p (a/kid w n 1)))
-            (and (= (.count n) 1) (or (= name "abs") (>= (rounding-mode name) 0)))
-              (f64-expr? p (a/kid w n 0))
-            (and (= (.count n) 1) (= name "%flonum-check")) true
-            (and (= (.count n) 2) (or (= name "%add") (= name "%sub") (= name "%mul") (= name "%div")))
-              (let [k0 (a/kid w n 0) k1 (a/kid w n 1)]
-                (and (f64-num-expr? p k0) (f64-num-expr? p k1)
-                     (or (f64-expr? p k0) (f64-expr? p k1))))
-            :else false))
+      (= k a/N-PRIM) (special/f64-prim? p n)
       :else false)))
 
 ;;; Whether node `i` is `(inexact x)`.
@@ -2347,11 +2260,11 @@
               count (/ (.count n) 2)
               (mut saved-v) (ArrayList::new [i64] (malloc-allocator))
               (mut saved-fv) (ArrayList::new [i64] (malloc-allocator))]
-          (for j (range 0 count)
+          (for [j (range 0 count)]
             (let [v (a/kid w n (* j 2))
                   init (a/kid w n (+ (* j 2) 1))]
               (let [mark (after-mark p)]
-                (for m (range (+ j 1) count) (after-push! p (a/kid w n (+ (* m 2) 1))))
+                (for [m (range (+ j 1) count)] (after-push! p (a/kid w n (+ (* m 2) 1))))
                 (after-push! p (.b n))
                 (if (f64-expr? p init)
                   (let [val (emit-f64! p init)
@@ -2367,7 +2280,7 @@
                     (add-type-fact! p v e/TY-FIXNUM)))
                 (after-pop! p mark))))
           (let [r (emit-f64! p (.b n))]
-            (for j (range 0 (len saved-v))
+            (for [j (range 0 (len saved-v))]
               (let [v (get saved-v j) prev (get saved-fv j)]
                 (if (>= prev 0) (set! (mut (.fvars p)) v prev) (remove! (mut (.fvars p)) v))))
             (free! (mut saved-v))
@@ -2375,60 +2288,12 @@
             (e/scope-pop! gg smark)
             (forget-pairs! p tmark)
             r))
-      (= k a/N-PRIM)
-        (let [name (prims/name (.a n))]
-          (cond
-            (= name "%inexact-fn")
-              (let [op (o/fixnum-value (.value (a/node w (a/kid w n 0))))
-                    arg (emit-f64! p (a/kid w n 1))]
-                (if (= op 8) (e/float-un gg cop/OP-FSQRT arg)
-                    (let [target (e/plain-target gg (primitive/cast (ptr i8) (fnptr-of rt/rt-unary-real)))]
-                      (e/typed-call! gg (cir/none) target [(e/k gg op) arg] false cop/T-F64))))
-            (>= (rounding-mode name) 0)
-              (cir/op1-inst! (.fp gg) cop/OP-FRINT cop/T-F64 (emit-f64! p (a/kid w n 0))
-                             (rounding-mode name) 0)
-            (= name "%select")
-              (let [test (e/truthy gg (value p (a/kid w n 0)))
-                    yes (emit-f64! p (a/kid w n 1))
-                    no (emit-f64! p (a/kid w n 2))]
-                (cir/op3! (.fp gg) cop/OP-SELECT cop/T-F64 test yes no 0 0))
-            (= name "inexact") (emit-f64-num! p (a/kid w n 0))
-            (= name "%flonum-check")
-              (cond
-                (f64-expr? p (a/kid w n 0)) (emit-f64! p (a/kid w n 0))
-                (inexact-call? w (a/kid w n 0)) (emit-checked-inexact-f64! p (a/node w (a/kid w n 0)))
-                :else
-                  (let [v (value p (a/kid w n 0))
-                        obj (e/block! gg)
-                        bad (e/block! gg)
-                        ok (e/block! gg)]
-                    (e/branch! gg (e/object? gg v) obj bad)
-                    (e/at! gg obj)
-                    (e/branch! gg (e/kind-is gg v o/KIND-FLONUM) ok bad)
-                    (e/at! gg bad)
-                    (cir/mark-cold! (.fp gg) bad)
-                    (e/error-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-flonum-check)) [v])
-                    (e/at! gg ok)
-                    (e/unbox-float gg v)))
-            (= name "abs") (e/float-un gg cop/OP-FABS (emit-f64! p (a/kid w n 0)))
-            (= name "%js-f32-ref/u")
-              (e/host-f32-ref gg (value p (a/kid w n 0)) (value p (a/kid w n 1)))
-            (= name "%js-f64-ref/u")
-              (e/host-f64-ref gg (value p (a/kid w n 0)) (value p (a/kid w n 1)))
-            (= name "%js-sqrt") (e/float-un gg cop/OP-FSQRT (emit-f64! p (a/kid w n 1)))
-            (= name "sqrt") (e/float-un gg cop/OP-FSQRT (emit-f64! p (a/kid w n 0)))
-            :else
-              (let [op (cond (= name "%add") cop/OP-FADD (= name "%sub") cop/OP-FSUB
-                             (= name "%js-fmin/u") cop/OP-FMIN (= name "%js-fmax/u") cop/OP-FMAX
-                             (= name "%mul") cop/OP-FMUL :else cop/OP-FDIV)
-                    a (emit-f64-num! p (a/kid w n 0))
-                    b (emit-f64-num! p (a/kid w n 1))]
-                (e/float-bin gg op a b))))
+      (= k a/N-PRIM) (special/emit-f64-prim! p n)
       :else (e/unbox-float gg (value p i)))))
 
 ;;; A primitive's value; or, `test`, a branch to `yes` if it is true and `no` if not.
 (defn prim-expr [(p (ptr Proc)) (node-id i64) (n a/Node) (test bool) (yes u32) (no u32)] (-> u32)
-  (let [w (world p) gg (g p) name (prims/name (.a n))]
+  (let [gg (g p)]
     (cond
       (and (not test) (contains? (.loop-licm p) node-id))
         (let [cv (match (get (.loop-licm p) node-id) (Some [x] x) (None [] 0))
@@ -2443,39 +2308,7 @@
             (e/br! gg hit))
           (e/at! gg hit)
           (e/use gg cv))
-      (and (> (.level (.c p)) 0) (= (.count n) 2)
-           (or (= name "%lt") (= name "%le") (= name "%gt") (= name "%ge") (= name "%eq"))
-           (let [k0 (a/kid w n 0) k1 (a/kid w n 1)]
-             (and (f64-expr? p k0) (f64-expr? p k1))))
-        (let [a (emit-f64! p (a/kid w n 0))
-              b (emit-f64! p (a/kid w n 1))
-              pred (cond (= name "%lt") cir/F-OLT (= name "%le") cir/F-OLE
-                         (= name "%gt") cir/F-OGT (= name "%ge") cir/F-OGE
-                         :else cir/F-OEQ)
-              cmp (e/float-cmp gg pred a b)]
-          (if test (do (e/branch! gg cmp yes no) 0) (e/bool gg cmp)))
-      (and (not test) (> (.level (.c p)) 0) (= name "%js-int32-f64/u") (= (.count n) 1)
-           (f64-expr? p (a/kid w n 0)))
-        (e/js-int32-float gg (emit-f64! p (a/kid w n 0)))
-      (and (not test) (> (.level (.c p)) 0) (= name "%js-clamp-f64/u") (= (.count n) 1)
-           (f64-expr? p (a/kid w n 0)))
-        (e/clamp-u8 gg (emit-f64! p (a/kid w n 0)))
-      (and (not test) (> (.level (.c p)) 0) (or (= name "%js-f64-set!/u") (= name "%js-f32-set!/u"))
-           (= (.count n) 3) (f64-address-operands? p n) (f64-expr? p (a/kid w n 2)))
-        (let [x (emit-f64! p (a/kid w n 2))]
-          (set! (.has-mutated gg) true)
-          (if (= name "%js-f32-set!/u")
-              (e/host-f32-store! gg (value p (a/kid w n 0)) (value p (a/kid w n 1)) x)
-              (e/host-f64-store! gg (value p (a/kid w n 0)) (value p (a/kid w n 1)) x)))
-      ;; A non-allocating primitive such as %js-fmin/u can select a
-      ;; boxed operand in place. Reboxing the result here would insert
-      ;; a collection invisible to may-collect?, leaving earlier
-      ;; arguments unrooted. Unboxed consumers still fuse the operation.
-      (and (not test) (> (.level (.c p)) 0) (prims/slow? (.a n)) (f64-expr? p node-id))
-        (box-f64! p (emit-f64! p node-id))
-      (should-unbox-float? p n) (emit-unboxed-float! p node-id test yes no)
-      (and (not test) (> (.level (.c p)) 0) (cons-chain? (world p) n)) (emit-cons-chain! p node-id)
-      :else (prim-expr-plain p n test yes no))))
+      :else (special/emit-primitive! p node-id n test yes no))))
 
 ;;; Whether `n` is an expanded `(or e1 e2)`: `(let ((t e1)) (if t t e2))`.
 (defn or-let? [(w (ptr a/World)) (n a/Node)] (-> bool)
@@ -2535,10 +2368,10 @@
           (forget-pairs! p pairs))
       (= k a/N-SEQ)
         (let [pairs (len (.pair-locals p))]
-          (for j (range 0 (- (.count n) 1))
+          (for [j (range 0 (- (.count n) 1))]
             (let [mark (after-mark p)
                   item (a/kid w n j)]
-              (for m (range (+ j 1) (.count n)) (after-push! p (a/kid w n m)))
+              (for [m (range (+ j 1) (.count n))] (after-push! p (a/kid w n m)))
               (value p item)
               (remember-pair! p item)
               (after-pop! p mark)))
@@ -2553,7 +2386,7 @@
     (assume-pair-test! p test truth)
     (when (and (.pair-pure p) (< (.slots (g p)) 128) (> (len (.pair-locals p)) mark))
       (let [w (world p) gg (g p)]
-        (for idx (range mark (len (.pair-locals p)))
+        (for [idx (range mark (len (.pair-locals p)))]
           (let [tf (get (.pair-locals p) idx)
                 v (.v tf)]
             (when (and (>= v 0) (= (.ty tf) e/TY-PAIR)
@@ -2655,13 +2488,13 @@
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-CALL))
         (or (and (= k a/N-PRIM) (prims/inline-allocation? (.a n)))
             (block :found
-              (for j (range 0 (.count n))
+              (for [j (range 0 (.count n))]
                 (when (inline-allocation? w (a/kid w n j)) (return-from :found true)))
               false))
       (or (= k a/N-LET) (= k a/N-LETREC))
         (or (inline-allocation? w (.b n))
             (block :found
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (inline-allocation? w (a/kid w n (+ (* j 2) 1))) (return-from :found true)))
               false))
       (= k a/N-LAMBDA) true
@@ -2680,26 +2513,26 @@
         (or (definite-allocation? w (.a n)) (definite-allocation? w (.b n)) (definite-allocation? w (.c n)))
       (or (= k a/N-SEQ) (= k a/N-CALL))
         (block :found
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (definite-allocation? w (a/kid w n j)) (return-from :found true)))
           false)
       (= k a/N-PRIM)
         (let [nm (prims/name (.a n))]
           (or (= nm "cons") (= nm "make-vector") (= nm "%make-vector") (= nm "%values2")
               (block :found
-                (for j (range 0 (.count n))
+                (for [j (range 0 (.count n))]
                   (when (definite-allocation? w (a/kid w n j)) (return-from :found true)))
                 false)))
       (or (= k a/N-LET) (= k a/N-LETREC))
         (or (definite-allocation? w (.b n))
             (block :found
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (definite-allocation? w (a/kid w n (+ (* j 2) 1))) (return-from :found true)))
               false))
       (= k a/N-DO)
         (or (definite-allocation? w (.a n)) (definite-allocation? w (.b n)) (definite-allocation? w (.c n))
             (block :found
-              (for j (range 0 (/ (.count n) 3))
+              (for [j (range 0 (/ (.count n) 3))]
                 (when (or (definite-allocation? w (a/kid w n (+ (* j 3) 1)))
                           (definite-allocation? w (a/kid w n (+ (* j 3) 2))))
                   (return-from :found true)))
@@ -2751,25 +2584,25 @@
                      (= (var-known-type p v) e/TY-NONE)
                      (< (len out) 4))
             (let [(mut seen) false]
-              (for x out (when (= x v) (set! seen true)))
+              (for [x out] (when (= x v) (set! seen true)))
               (unless seen (push! (mut out) v)))))
       (= k a/N-IF)
         (do (collect-loop-untyped-locals! p (.a n) loop-v (mut out))
             (collect-loop-untyped-locals! p (.b n) loop-v (mut out))
             (collect-loop-untyped-locals! p (.c n) loop-v (mut out)))
       (= k a/N-SEQ)
-        (for j (range 0 (.count n))
+        (for [j (range 0 (.count n))]
           (collect-loop-untyped-locals! p (a/kid w n j) loop-v (mut out)))
       (= k a/N-PRIM)
-        (for j (range 0 (.count n))
+        (for [j (range 0 (.count n))]
           (collect-loop-untyped-locals! p (a/kid w n j) loop-v (mut out)))
       (= k a/N-LET)
-        (do (for j (range 0 (/ (.count n) 2))
+        (do (for [j (range 0 (/ (.count n) 2))]
               (collect-loop-untyped-locals! p (a/kid w n (+ (* j 2) 1)) loop-v (mut out)))
             (collect-loop-untyped-locals! p (.b n) loop-v (mut out)))
       (= k a/N-CALL)
         (when (tc/variable? w (.a n) loop-v)
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (collect-loop-untyped-locals! p (a/kid w n j) loop-v (mut out))))
       :else (do))))
 
@@ -2797,7 +2630,7 @@
       (= k a/N-LET)
         (let [mark (len (.pair-locals p))
               count (/ (.count n) 2)]
-          (for j (range 0 count)
+          (for [j (range 0 count)]
             (let [v (a/kid w n (* j 2))
                   init (a/kid w n (+ (* j 2) 1))]
               (unless (.mutated (a/var w v))
@@ -2835,11 +2668,11 @@
       (= k a/N-IF) (and (read-only-expr? w (.a n)) (read-only-expr? w (.b n)) (read-only-expr? w (.c n)))
       (= k a/N-SEQ)
         (block :ok
-          (for j (range 0 (.count n)) (unless (read-only-expr? w (a/kid w n j)) (return-from :ok false)))
+          (for [j (range 0 (.count n))] (unless (read-only-expr? w (a/kid w n j)) (return-from :ok false)))
           true)
       (= k a/N-LET)
         (and (block :ok
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (read-only-expr? w (a/kid w n (+ (* j 2) 1))) (return-from :ok false)))
                true)
              (read-only-expr? w (.b n)))
@@ -2850,7 +2683,7 @@
                (!= nm "%record-slot-set!/u") (!= nm "%vector-set!/u")
                (!= nm "set-weak-car!") (!= nm "set-weak-cdr!")
                (block :ok
-                 (for j (range 0 (.count n)) (unless (read-only-expr? w (a/kid w n j)) (return-from :ok false)))
+                 (for [j (range 0 (.count n))] (unless (read-only-expr? w (a/kid w n j)) (return-from :ok false)))
                  true)))
       :else false)))
 
@@ -2863,7 +2696,7 @@
         (let [v (.a n)]
           (and (not (.mutated (a/var w v)))
                (block :ok
-                 (for lv loop-vars (when (= lv v) (return-from :ok false)))
+                 (for [lv loop-vars] (when (= lv v) (return-from :ok false)))
                  true)))
       :else false)))
 
@@ -2875,9 +2708,9 @@
             (collect-licm-vrefs! w (.b n) loop-vars (mut out))
             (collect-licm-vrefs! w (.c n) loop-vars (mut out)))
       (= k a/N-SEQ)
-        (for j (range 0 (.count n)) (collect-licm-vrefs! w (a/kid w n j) loop-vars (mut out)))
+        (for [j (range 0 (.count n))] (collect-licm-vrefs! w (a/kid w n j) loop-vars (mut out)))
       (= k a/N-LET)
-        (do (for j (range 0 (/ (.count n) 2))
+        (do (for [j (range 0 (/ (.count n) 2))]
               (collect-licm-vrefs! w (a/kid w n (+ (* j 2) 1)) loop-vars (mut out)))
             (collect-licm-vrefs! w (.b n) loop-vars (mut out)))
       (= k a/N-PRIM)
@@ -2885,7 +2718,7 @@
                  (licm-invariant-operand? w (a/kid w n 0) loop-vars false)
                  (licm-invariant-operand? w (a/kid w n 1) loop-vars true))
             (push! (mut out) i)
-            (for j (range 0 (.count n)) (collect-licm-vrefs! w (a/kid w n j) loop-vars (mut out))))
+            (for [j (range 0 (.count n))] (collect-licm-vrefs! w (a/kid w n j) loop-vars (mut out))))
       :else (do))))
 
 (defn likely-allocates? [(w (ptr a/World)) (i i64)] (-> bool)
@@ -2895,7 +2728,7 @@
         (or (likely-allocates? w (.a n)) (likely-allocates? w (.b n)) (likely-allocates? w (.c n)))
       (or (= k a/N-SEQ) (= k a/N-CALL))
         (block :found
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (likely-allocates? w (a/kid w n j)) (return-from :found true)))
           false)
       (= k a/N-PRIM)
@@ -2907,13 +2740,13 @@
                              (prims/inline-allocation? (.a n)))]
           (or self-alloc
               (block :found
-                (for j (range 0 (.count n))
+                (for [j (range 0 (.count n))]
                   (when (likely-allocates? w (a/kid w n j)) (return-from :found true)))
                 false)))
       (or (= k a/N-LET) (= k a/N-LETREC))
         (or (likely-allocates? w (.b n))
             (block :found
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (likely-allocates? w (a/kid w n (+ (* j 2) 1))) (return-from :found true)))
               false))
       (= k a/N-LAMBDA) true
@@ -2939,16 +2772,16 @@
     (after-push! p (.a n))
     (after-push! p (.b n))
     (after-push! p (.c n))
-    (for j (range 0 count)
+    (for [j (range 0 count)]
       (let [first (* 3 j) step (a/kid w n (+ first 2))]
         (push! (mut inits) (a/kid w n (+ first 1)))
         (push! (mut steps) step)
         (after-push! p step)))
     (let [(mut held) (evaluate-all p (slice inits) false)]
-      (for h held (push! (mut values) (held-value p h)))
+      (for [h held] (push! (mut values) (held-value p h)))
       (free! (mut held)))
     (e/scope-pop! gg mark)
-    (for j (range 0 count)
+    (for [j (range 0 count)]
       (let [v (a/kid w n (* 3 j))
             init (get inits j)
             step (get steps j)
@@ -2972,38 +2805,38 @@
     (let [lmark (len (.loop-vars p))
           pure-loop (and (no-global-mutation? w (.a n)) (no-global-mutation? w (.c n))
                          (block :ok
-                           (for step steps
+                           (for [step steps]
                              (unless (no-global-mutation? w step) (return-from :ok false)))
                            true))]
       (unless pure-loop (invalidate-global-facts! p) (set! (.epoch-known p) false))
-      (for j (range 0 count) (push! (mut (.loop-vars p)) (a/kid w n (* 3 j))))
+      (for [j (range 0 count)] (push! (mut (.loop-vars p)) (a/kid w n (* 3 j))))
       (let [ro-loop (and (> (.level (.c p)) 0)
                          (read-only-expr? w (.a n)) (read-only-expr? w (.c n))
                          (block :ok
-                           (for step steps
+                           (for [step steps]
                              (unless (read-only-expr? w step) (return-from :ok false)))
                            true))
             (mut licm-nodes) (ArrayList::new [i64] (malloc-allocator))
             (mut licm-added) (ArrayList::new [i64] (malloc-allocator))
             has-nt (or (body-has-non-tail-call? w (.a n) false) (body-has-non-tail-call? w (.c n) false)
                        (block :nt
-                         (for step steps
+                         (for [step steps]
                            (when (body-has-non-tail-call? w step false) (return-from :nt true)))
                          false))
             cache (and (not has-nt) (not (.cached-heap gg))
                        (or (likely-allocates? w (.a n)) (likely-allocates? w (.c n))
                            (block :found
-                             (for step steps
+                             (for [step steps]
                                (when (likely-allocates? w step) (return-from :found true)))
                              false)))]
         (when ro-loop
           (let [(mut dvars) (ArrayList::new [i64] (malloc-allocator))]
-            (for j (range 0 count) (push! (mut dvars) (a/kid w n (* 3 j))))
+            (for [j (range 0 count)] (push! (mut dvars) (a/kid w n (* 3 j))))
             (collect-licm-vrefs! w (.a n) (slice dvars) (mut licm-nodes))
             (collect-licm-vrefs! w (.c n) (slice dvars) (mut licm-nodes))
-            (for step steps (collect-licm-vrefs! w step (slice dvars) (mut licm-nodes)))
+            (for [step steps] (collect-licm-vrefs! w step (slice dvars) (mut licm-nodes)))
             (free! (mut dvars)))
-          (for nid licm-nodes
+          (for [nid licm-nodes]
             (unless (contains? (.loop-licm p) nid)
               (let [cv (e/temp! gg (e/ku gg o/UNDEFINED))]
                 (set! (mut (.loop-licm p)) nid cv)
@@ -3012,7 +2845,7 @@
         (when cache (e/cache-heap! gg))
         (e/br! gg head)
         (e/at! gg head)
-        (for j (range 0 count)
+        (for [j (range 0 count)]
           (let [v (a/kid w n (* 3 j))]
             (when (boxed? w v) (bind! p v (make-box p (e/use gg (get state j)))))))
         (test! p (.a n) done body)
@@ -3024,19 +2857,19 @@
           (let [step-mark (e/scope-mark gg)
                 (mut held) (evaluate-all p (slice steps) false)]
             (clear! (mut values))
-            (for h held (push! (mut values) (held-value p h)))
+            (for [h held] (push! (mut values) (held-value p h)))
             (e/scope-pop! gg step-mark)
-            (for j (range 0 count) (e/def! gg (get state j) (get values j)))
+            (for [j (range 0 count)] (e/def! gg (get state j) (get values j)))
             (free! (mut held)))
           (forget-pairs! p bmark))
         (e/check-interrupt! gg)
         (e/br! gg head)
         (e/at! gg done)
-        (for idx (range 0 (len (.pair-locals p)))
+        (for [idx (range 0 (len (.pair-locals p)))]
           (let [f (get (.pair-locals p) idx)]
             (when (= (.ty f) e/TY-NURSERY-VECTOR)
               (set! (mut (.pair-locals p)) idx (TypeFact :prev (.prev f) :typed (.typed f) :v (.v f) :cell (.cell f) :ty e/TY-MUT-VECTOR :min-len (.min-len f) :lo (.lo f) :hi (.hi f))))))
-        (for nid licm-added (remove! (mut (.loop-licm p)) nid))
+        (for [nid licm-added] (remove! (mut (.loop-licm p)) nid))
         (free! (mut licm-added))
         (unless pure-loop (invalidate-global-facts! p) (set! (.epoch-known p) false))
         (when cache
@@ -3053,29 +2886,9 @@
       (e/scope-pop! gg mark)
       r)))
 
-(defn boolean-prim? [(name (slice u8))] (-> bool)
-  (or (= name "eq?") (= name "eqv?") (= name "equal?") (= name "not")
-      (= name "%js-type-object?") (= name "%js-nonnull-object?") (= name "%js-object?")
-      (= name "%js-number-eq?") (= name "%js-int-set?")
-      (= name "%js-small-index?") (= name "%js-index-in-range?") (= name "%js-has-enumerated")
-      (= name "%js-symbol?") (= name "%js-array?") (= name "%js-function?")
-      (= name "%js-default-instance?") (= name "%js-inherits") (= name "%js-scheme-function?")
-      (= name "%js-in") (= name "%js-bigint?") (= name "%js-ge-nan") (= name "%js-le-nan")
-      (= name "%js-reflexive?") (= name "%js-equal") (= name "%js-strict-equal") (= name "%js-has-own") (= name "%js-truthy")
-      (= name "%js-lt") (= name "%js-gt") (= name "%js-le") (= name "%js-ge")
-      (= name "null?") (= name "pair?") (= name "boolean?") (= name "char?")
-      (= name "symbol?") (= name "string?") (= name "vector?") (= name "bytevector?")
-      (= name "procedure?") (= name "number?") (= name "eof-object?")
-      (= name "%lt") (= name "%le") (= name "%gt") (= name "%ge") (= name "%eq")
-      (= name "zero?") (= name "positive?") (= name "negative?") (= name "odd?") (= name "even?")
-      (= name "%char-eq") (= name "%char-lt") (= name "%char-le") (= name "%char-gt") (= name "%char-ge")
-      (= name "%record?") (= name "%record-is?") (= name "error-object?")
-      (= name "exact?") (= name "inexact?") (= name "exact-integer?") (= name "integer?") (= name "rational?")
-      (= name "nan?") (= name "infinite?") (= name "%real?") (= name "fixnum?") (= name "flonum?")))
-
 (defn boolean-expr? [(w (ptr a/World)) (i i64)] (-> bool)
   (let [n (a/node w i)]
-    (and (= (.kind n) a/N-PRIM) (boolean-prim? (prims/name (.a n))))))
+    (and (= (.kind n) a/N-PRIM) (special/boolean-prim? (prims/name (.a n))))))
 
 (defn no-gc-in-fast-tail-expr? [(p (ptr Proc)) (i i64) (depth i64)] (-> bool)
   (let [c (.c p) w (.w c) n (a/node w i) k (.kind n)]
@@ -3087,12 +2900,12 @@
                         (no-gc-in-fast-tail-expr? p (.c n) depth))
       (= k a/N-SEQ)
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (no-gc-in-fast-tail-expr? p (a/kid w n j) depth) (return-from :ok false)))
           true)
       (= k a/N-LET)
         (and (block :ok
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (let [v (a/kid w n (* j 2))]
                    (when (boxed? w v) (return-from :ok false)))
                  (unless (no-gc-in-fast-tail-expr? p (a/kid w n (+ (* j 2) 1)) depth) (return-from :ok false)))
@@ -3114,7 +2927,7 @@
                    (= name "%char-eq") (= name "%char-lt") (= name "%char-le")
                    (= name "%char-gt") (= name "%char-ge"))
                (block :ok
-                 (for j (range 0 (.count n))
+                 (for [j (range 0 (.count n))]
                    (unless (no-gc-in-fast-tail-expr? p (a/kid w n j) depth) (return-from :ok false)))
                  true)))
       (= k a/N-CALL)
@@ -3130,7 +2943,7 @@
                                       (no-gc-in-fast-tail-expr? p (.body (a/clause w ci)) (- depth 1)))))
                              (None [] false))))))
              (block :ok
-               (for j (range 0 (.count n))
+               (for [j (range 0 (.count n))]
                  (unless (no-gc-in-fast-tail-expr? p (a/kid w n j) depth) (return-from :ok false)))
                true))
       :else false)))
@@ -3142,7 +2955,7 @@
         (and (no-gc-in-fast-tail-expr? p (.a n) 2)
              (no-gc-in-fast-tail-expr? p (.c n) 2)
              (block :ok
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (let [v (a/kid w n (* 3 j))]
                    (when (boxed? w v) (return-from :ok false))
                    (unless (and (no-gc-in-fast-tail-expr? p (a/kid w n (+ (* 3 j) 1)) 2)
@@ -3303,7 +3116,7 @@
                                  (inline-allocation? w (.b n)))))
           cache-inits (and (not cache-body) (not (.cached-heap gg)) (>= count 2)
                            (let [(mut nalloc) 0 (mut any-nt) false]
-                             (for j (range 0 count)
+                             (for [j (range 0 count)]
                                (let [init (a/kid w n (+ (* j 2) 1))]
                                  (when (body-has-non-tail-call? w init false) (set! any-nt true))
                                  (when (inline-allocation? w init) (set! nalloc (+ nalloc 1)))))
@@ -3311,12 +3124,12 @@
       (when (or cache-body cache-inits) (e/cache-heap! gg))
       (let [(mut unboxed-v) (ArrayList::new [i64] (malloc-allocator))
             (mut unboxed-prev) (ArrayList::new [i64] (malloc-allocator))]
-        (for j (range 0 count)
+        (for [j (range 0 count)]
           (let [v (a/kid w n (* j 2))
                 init (a/kid w n (+ (* j 2) 1))
                 amark (after-mark p)]
             (unless (.resident gg)
-              (for m (range (+ j 1) count) (after-push! p (a/kid w n (+ (* m 2) 1))))
+              (for [m (range (+ j 1) count)] (after-push! p (a/kid w n (+ (* m 2) 1))))
               (after-push! p (.b n)))
             ; Every assignment must check its value, including assignments on
             ; cold paths. A single unannotated write keeps the normal slot.
@@ -3358,7 +3171,7 @@
           (e/publish-heap! gg)
           (set! (.cached-heap gg) false))
         (let [r (if test (do (test! p (.b n) yes no) 0) (expr p (.b n) tail))]
-          (for j (range 0 (len unboxed-v))
+          (for [j (range 0 (len unboxed-v))]
             (let [v (get unboxed-v j) prev (get unboxed-prev j)]
               (if (>= prev 0) (set! (mut (.fvars p)) v prev) (remove! (mut (.fvars p)) v))))
           (free! (mut unboxed-v))
@@ -3395,28 +3208,28 @@
       (= k a/N-DO)
         (and (no-var-ref? w (.a n) v) (no-var-ref? w (.b n) v) (no-var-ref? w (.c n) v)
              (block :kids
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (unless (and (no-var-ref? w (a/kid w n (+ (* j 3) 1)) v)
                               (no-var-ref? w (a/kid w n (+ (* j 3) 2)) v))
                    (return-from :kids false)))
                true))
       (= k a/N-LAMBDA)
         (block :free
-          (for f (.free (a/lam w (.a n))) (when (= f v) (return-from :free false)))
+          (for [f (.free (a/lam w (.a n)))] (when (= f v) (return-from :free false)))
           true)
       (= k a/N-CALL)
         (and (no-var-ref? w (.a n) v)
              (block :args
-               (for j (range 0 (.count n)) (unless (no-var-ref? w (a/kid w n j) v) (return-from :args false)))
+               (for [j (range 0 (.count n))] (unless (no-var-ref? w (a/kid w n j) v) (return-from :args false)))
                true))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
         (block :args
-          (for j (range 0 (.count n)) (unless (no-var-ref? w (a/kid w n j) v) (return-from :args false)))
+          (for [j (range 0 (.count n))] (unless (no-var-ref? w (a/kid w n j) v) (return-from :args false)))
           true)
       (or (= k a/N-LET) (= k a/N-LETREC))
         (and (no-var-ref? w (.b n) v)
              (block :inits
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (no-var-ref? w (a/kid w n (+ (* j 2) 1)) v) (return-from :inits false)))
                true))
       :else true)))
@@ -3432,25 +3245,25 @@
                         (tail-only-use? w (.c n) v arity tail))
       (= k a/N-SEQ)
         (block :seq
-          (for j (range 0 (- (.count n) 1))
+          (for [j (range 0 (- (.count n) 1))]
             (unless (no-var-ref? w (a/kid w n j) v) (return-from :seq false)))
           (tail-only-use? w (a/kid w n (- (.count n) 1)) v arity tail))
       (= k a/N-LET)
         (and (block :inits
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (no-var-ref? w (a/kid w n (+ (* j 2) 1)) v) (return-from :inits false)))
                true)
              (tail-only-use? w (.b n) v arity tail))
       (= k a/N-LETREC)
         (and (block :inits
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (no-var-ref? w (a/kid w n (+ (* j 2) 1)) v) (return-from :inits false)))
                true)
              (no-var-ref? w (.b n) v))
       (= k a/N-DO)
         (and (no-var-ref? w (.a n) v) (no-var-ref? w (.c n) v) (no-var-ref? w (.b n) v)
              (block :steps
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (unless (and (no-var-ref? w (a/kid w n (+ (* j 3) 1)) v)
                               (no-var-ref? w (a/kid w n (+ (* j 3) 2)) v))
                    (return-from :steps false)))
@@ -3460,11 +3273,11 @@
           (if (and (= (.kind op) a/N-LOCAL) (= (.a op) v))
               (and tail (= (.count n) arity)
                    (block :args
-                     (for j (range 0 (.count n)) (unless (no-var-ref? w (a/kid w n j) v) (return-from :args false)))
+                     (for [j (range 0 (.count n))] (unless (no-var-ref? w (a/kid w n j) v) (return-from :args false)))
                      true))
               (and (no-var-ref? w (.a n) v)
                    (block :args
-                     (for j (range 0 (.count n)) (unless (no-var-ref? w (a/kid w n j) v) (return-from :args false)))
+                     (for [j (range 0 (.count n))] (unless (no-var-ref? w (a/kid w n j) v) (return-from :args false)))
                      true))))
       :else (no-var-ref? w i v))))
 
@@ -3488,7 +3301,7 @@
                               (= (.count body) (.count cl))
                               (tc/variable? w (.a body) v)
                               (block :inits
-                                (for j (range 0 (.count body))
+                                (for [j (range 0 (.count body))]
                                   (when (or (not (no-var-ref? w (a/kid w body j) v))
                                             (tail-param? p (a/kid w body j)))
                                     (return-from :inits false)))
@@ -3522,9 +3335,9 @@
           (forget-pairs! p pmark))
       (= k a/N-SEQ)
         (let [pairs (len (.pair-locals p))]
-          (for j (range 0 (- (.count n) 1))
+          (for [j (range 0 (- (.count n) 1))]
             (let [mark (after-mark p) item (a/kid w n j)]
-              (for m (range (+ j 1) (.count n)) (after-push! p (a/kid w n m)))
+              (for [m (range (+ j 1) (.count n))] (after-push! p (a/kid w n m)))
               (value p item)
               (remember-pair! p item)
               (after-pop! p mark)))
@@ -3557,11 +3370,11 @@
                   count (/ (.count n) 2)
                   (mut unboxed-v) (ArrayList::new [i64] (malloc-allocator))
                   (mut unboxed-prev) (ArrayList::new [i64] (malloc-allocator))]
-              (for j (range 0 count)
+              (for [j (range 0 count)]
                 (let [v (a/kid w n (* j 2))
                       init (a/kid w n (+ (* j 2) 1))
                       amark (after-mark p)]
-                  (for m (range (+ j 1) count) (after-push! p (a/kid w n (+ (* m 2) 1))))
+                  (for [m (range (+ j 1) count)] (after-push! p (a/kid w n (+ (* m 2) 1))))
                   (after-push! p (.b n))
                   ; A flonum binding is held unboxed, as let-expr holds one.
                   (if (and (> (.level (.c p)) 0) (not (.mutated (a/var w v))) (not (.captured (a/var w v)))
@@ -3591,7 +3404,7 @@
                             (when (= ty e/TY-FIXNUM) (add-bounds-fact! p v (expr-bounds p init)))))))
                   (after-pop! p amark)))
               (inline-loop-body! p (.b n) join res)
-              (for j (range 0 (len unboxed-v))
+              (for [j (range 0 (len unboxed-v))]
                 (let [v (get unboxed-v j) prev (get unboxed-prev j)]
                   (if (>= prev 0) (set! (mut (.fvars p)) v prev) (remove! (mut (.fvars p)) v))))
               (free! (mut unboxed-v))
@@ -3605,10 +3418,10 @@
               (mut kids) (ArrayList::new [i64] (malloc-allocator))
               (mut args) (ArrayList::new [u32] (malloc-allocator))]
           (push! (mut kids) (.a n))
-          (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
+          (for [j (range 0 (.count n))] (push! (mut kids) (a/kid w n j)))
           (let [held (evaluate-all p (slice kids) true)
                 f (held-value p (get held 0))]
-            (for j (range 0 (.count n)) (push! (mut args) (held-value p (get held (+ j 1)))))
+            (for [j (range 0 (.count n))] (push! (mut args) (held-value p (get held (+ j 1)))))
             (e/scope-pop! gg mark)
             (let [op (a/node w (.a n))
                   again (e/block! gg)
@@ -3639,20 +3452,20 @@
                 (let [v (immutable-local w (a/kid w n 0))]
                   (when (>= v 0)
                     (let [(mut dup) false]
-                      (for prev out (when (= prev v) (set! dup true)))
+                      (for [prev out] (when (= prev v) (set! dup true)))
                       (unless dup (push! (mut out) v))))))
-              (for j (range 0 (.count n)) (collect-loop-vecs! w (a/kid w n j) (mut out))))
+              (for [j (range 0 (.count n))] (collect-loop-vecs! w (a/kid w n j) (mut out))))
         (= k a/N-IF)
           (do (collect-loop-vecs! w (.a n) (mut out))
               (collect-loop-vecs! w (.b n) (mut out))
               (collect-loop-vecs! w (.c n) (mut out)))
         (or (= k a/N-SEQ) (= k a/N-RECORD))
-          (for j (range 0 (.count n)) (collect-loop-vecs! w (a/kid w n j) (mut out)))
+          (for [j (range 0 (.count n))] (collect-loop-vecs! w (a/kid w n j) (mut out)))
         (= k a/N-CALL)
           (do (collect-loop-vecs! w (.a n) (mut out))
-              (for j (range 0 (.count n)) (collect-loop-vecs! w (a/kid w n j) (mut out))))
+              (for [j (range 0 (.count n))] (collect-loop-vecs! w (a/kid w n j) (mut out))))
         (= k a/N-LET)
-          (do (for j (range 0 (/ (.count n) 2))
+          (do (for [j (range 0 (/ (.count n) 2))]
                 (collect-loop-vecs! w (a/kid w n (+ (* j 2) 1)) (mut out)))
               (collect-loop-vecs! w (.b n) (mut out)))
         :else (do)))))
@@ -3664,10 +3477,10 @@
     (while changed
       (set! changed false)
       (let [fmark (len (.pair-locals p))]
-        (for j (range 0 (.count cl))
+        (for [j (range 0 (.count cl))]
           (when (get fl-cands j)
             (add-type-fact! p (get (.kids w) (+ (.first cl) j)) e/TY-FLONUM)))
-        (for j (range 0 (.count cl))
+        (for [j (range 0 (.count cl))]
           (when (and (get fl-cands j)
                      (not (loop-param-flonum-steps? p (.body cl) loop-v j)))
             (set! (mut fl-cands) j false)
@@ -3676,7 +3489,7 @@
 
 (defn count-true [(xs (ArrayList bool))] (-> i64)
   (let [(mut n) 0]
-    (for x xs (when x (set! n (+ n 1))))
+    (for [x xs] (when x (set! n (+ n 1))))
     n))
 
 ;;; `fl-cands` recomputed from the initial values, assuming each of
@@ -3686,11 +3499,11 @@
                               (guard-vars (slice i64)) (skip i64) (fl-cands (mut (ArrayList bool)))] (-> i64)
   (let [w (world p)
         gmark (len (.pair-locals p))]
-    (for j (range 0 (.count cl))
+    (for [j (range 0 (.count cl))]
       (let [pv (get (.kids w) (+ (.first cl) j))]
         (set! (mut fl-cands) j (and (not (.mutated (a/var w pv)))
                                     (= (expr-type p (get inits j)) e/TY-FLONUM)))))
-    (for k (range 0 (len guard-vars))
+    (for [k (range 0 (len guard-vars))]
       (unless (= k skip) (add-type-fact! p (get guard-vars k) e/TY-FLONUM)))
     (flonum-loop-fixpoint! p cl loop-v (mut fl-cands))
     (forget-pairs! p gmark)
@@ -3707,11 +3520,11 @@
         amark (after-mark p)
         (mut kids) (ArrayList::new [i64] (malloc-allocator))
         (mut inits) (ArrayList::new [u32] (malloc-allocator))]
-    (for j (range 0 (.count call)) (push! (mut kids) (a/kid w call j)))
+    (for [j (range 0 (.count call))] (push! (mut kids) (a/kid w call j)))
     (push! (mut (.inlined-lams p)) init-lam)
     (after-push! p (.body cl))
     (let [held (evaluate-all p (slice kids) false)]
-      (for h held (push! (mut inits) (held-value p h))))
+      (for [h held] (push! (mut inits) (held-value p h))))
     (e/scope-pop! gg mark)
     (after-pop! p amark)
     (after-push-loop! p init-lam)
@@ -3722,7 +3535,7 @@
             (mut fl-loop-v) (ArrayList::new [i64] (malloc-allocator))
             (mut fl-loop-prev) (ArrayList::new [i64] (malloc-allocator))
             (mut any-fl) false]
-        (for j (range 0 (.count cl))
+        (for [j (range 0 (.count cl))]
           (let [pv (get (.kids w) (+ (.first cl) j))
                 init-node (get kids j)
                 is-fl (and (> (.level (.c p)) 0) (not (.mutated (a/var w pv)))
@@ -3754,7 +3567,7 @@
                     (let [(mut j) (- (len guard-vars) 1)]
                       (while (>= j 0)
                         (when (= (speculate-flonum-loop! p cl (slice kids) loop-v (slice guard-vars) j (mut fl-cands)) best)
-                          (for k (range j (- (len guard-vars) 1))
+                          (for [k (range j (- (len guard-vars) 1))]
                             (set! (mut guard-vars) k (get guard-vars (+ k 1))))
                           (pop! (mut guard-vars)))
                         (set! j (- j 1))))
@@ -3770,7 +3583,7 @@
                     spec-join (if tail 0 (e/block! gg))
                     spec-res (if tail 0 (e/var! gg))
                     ek-before (.epoch-known p)]
-                (for gv guard-vars
+                (for [gv guard-vars]
                   (let [val (raw-var p gv)
                         nxt (e/block! gg)
                         chk-k (e/block! gg)]
@@ -3784,14 +3597,14 @@
                 (let [smark (e/scope-mark gg)
                       gtmark (len (.pair-locals p))
                       (mut g-prev) (ArrayList::new [i64] (malloc-allocator))]
-                  (for gv guard-vars
+                  (for [gv guard-vars]
                     (let [fv (cir/new-var! (.fp gg) cop/T-F64)
                           prev (get-or (.fshadow p) gv)]
                       (e/def! gg fv (e/unbox-float gg (raw-var p gv)))
                       (push! (mut g-prev) prev)
                       (set! (mut (.fshadow p)) gv (cast i64 fv))
                       (add-type-fact! p gv e/TY-FLONUM)))
-                  (for j (range 0 (.count cl))
+                  (for [j (range 0 (.count cl))]
                     (let [pv (get (.kids w) (+ (.first cl) j))]
                       (if (and (get fl-cands j) (not (.captured (a/var w pv))))
                           (let [fv (cir/new-var! (.fp gg) cop/T-F64)
@@ -3830,12 +3643,12 @@
                       (e/at! gg join)
                       (e/def! gg spec-res (e/use gg res))
                       (e/br! gg spec-join)))
-                  (for j (range 0 (len fl-loop-v))
+                  (for [j (range 0 (len fl-loop-v))]
                     (let [v (get fl-loop-v j) prev (get fl-loop-prev j)]
                       (if (>= prev 0) (set! (mut (.fvars p)) v prev) (remove! (mut (.fvars p)) v))))
                   (clear! (mut fl-loop-v))
                   (clear! (mut fl-loop-prev))
-                  (for j (range 0 (len guard-vars))
+                  (for [j (range 0 (len guard-vars))]
                     (let [gv (get guard-vars j) prev (get g-prev j)]
                       (if (>= prev 0) (set! (mut (.fshadow p)) gv prev) (remove! (mut (.fshadow p)) gv))))
                   (free! (mut g-prev))
@@ -3847,7 +3660,7 @@
                 (e/at! gg slow-blk)
                 (cir/mark-cold! (.fp gg) slow-blk)
                 (let [smark (e/scope-mark gg)]
-                  (for j (range 0 (.count cl))
+                  (for [j (range 0 (.count cl))]
                     (bind! p (get (.kids w) (+ (.first cl) j)) (get inits j)))
                   (let [old-clause (.clause p) old-header (.header p) old-loop-lam (.loop-lam p)
                         old-loop-self (.loop-self-val p) old-loop-self-var (.loop-self-is-var p)
@@ -3891,7 +3704,7 @@
                 (free! (mut inits))
                 (if tail 0 (do (e/at! gg spec-join) (e/use gg spec-res))))
               (do (free! (mut guard-vars))
-                  (for j (range 0 (.count cl))
+                  (for [j (range 0 (.count cl))]
                     (let [pv (get (.kids w) (+ (.first cl) j))]
                       (if (and (get fl-cands j) (not (.captured (a/var w pv))))
                           (let [fv (cir/new-var! (.fp gg) cop/T-F64)
@@ -3927,7 +3740,7 @@
           (when (!= (.bailout-block gg) 0xFFFFFFFF)
             (let [(mut lvecs) (ArrayList::new [i64] (malloc-allocator))]
               (collect-loop-vecs! w (.body cl) (mut lvecs))
-              (for lv lvecs
+              (for [lv lvecs]
                 (when (and (not (active-loop-var? p lv))
                            (or (>= (get-or (.vars p) lv) 0) (>= (get-or (.free p) lv) 0)))
                   (let [ty (var-known-type p lv)]
@@ -3954,7 +3767,7 @@
           (if tail
               (tail! p (.body cl))
               (inline-loop-body! p (.body cl) join res))
-          (for lv added-vlen (remove! (mut (.loop-vec-len p)) lv))
+          (for [lv added-vlen] (remove! (mut (.loop-vec-len p)) lv))
           (free! (mut added-vlen)))
         (set! (.clause p) old-clause)
         (set! (.header p) old-header)
@@ -3962,7 +3775,7 @@
         (set! (.loop-self-val p) old-loop-self)
         (set! (.loop-self-is-var p) old-loop-self-var)
         (set! (.unchecked-self-loop p) old-unchecked)
-        (for j (range 0 (len fl-loop-v))
+        (for [j (range 0 (len fl-loop-v))]
           (let [v (get fl-loop-v j) prev (get fl-loop-prev j)]
             (if (>= prev 0) (set! (mut (.fvars p)) v prev) (remove! (mut (.fvars p)) v))))
         (free! (mut fl-loop-v))
@@ -3993,29 +3806,29 @@
             amark (after-mark p)
             (mut lambdas) (ArrayList::new [i64] (malloc-allocator))]
         ; Everything the letrec does may still need everything it refers to.
-        (for j (range 0 count) (after-push! p (a/kid w n (+ (* j 2) 1))))
+        (for [j (range 0 count)] (after-push! p (a/kid w n (+ (* j 2) 1))))
         (after-push! p (.b n))
-        (for j (range 0 count)
+        (for [j (range 0 count)]
           (let [v (a/kid w n (* j 2))]
             (when (= (immortal-var-closure p v) 0)
               (bind! p v (if (boxed? w v) (make-box p (e/ku gg o/UNDEFINED)) (e/ku gg o/UNDEFINED))))))
-        (for j (range 0 count)
+        (for [j (range 0 count)]
           (let [v (a/kid w n (* j 2))
                 init (a/node w (a/kid w n (+ (* j 2) 1)))]
             (when (and (= (immortal-var-closure p v) 0) (= (.kind init) a/N-LAMBDA) (not (boxed? w v)))
               (push! (mut lambdas) v)
               (e/def! gg (cast u32 (get-or (.vars p) v)) (closure p (.a init) v lambdas)))))
-        (for j (range 0 count)
+        (for [j (range 0 count)]
           (let [v (a/kid w n (* j 2))
                 init (a/node w (a/kid w n (+ (* j 2) 1)))]
             (when (and (= (immortal-var-closure p v) 0) (= (.kind init) a/N-LAMBDA) (not (boxed? w v)))
               (let [lam (a/lam w (.a init))
                     cl (e/use gg (cast u32 (get-or (.vars p) v)))]
-                (for f (range 0 (len (.free lam)))
+                (for [f (range 0 (len (.free lam)))]
                   (let [fv (get (.free lam) f)]
-                    (when (block :is (for l lambdas (when (= l fv) (return-from :is true))) false)
+                    (when (block :is (for [l lambdas] (when (= l fv) (return-from :is true))) false)
                       (e/st-wb! gg cl cl (+ o/CLOSURE-DATA (* 8 f)) (raw-var p fv)))))))))
-        (for j (range 0 count)
+        (for [j (range 0 count)]
           (let [v (a/kid w n (* j 2))
                 init (a/kid w n (+ (* j 2) 1))]
             (unless (or (!= (immortal-var-closure p v) 0) (and (= (.kind (a/node w init)) a/N-LAMBDA) (not (boxed? w v))))
@@ -4057,7 +3870,7 @@
         (do (let [ofi (fv-slot s w (.a n))]
               (when (>= ofi 0) (fv-note! s ofi e/TY-CLOSURE)))
             (fv-scan-node! s w (.a n) depth)
-            (for j (range 0 (.count n))
+            (for [j (range 0 (.count n))]
               (fv-scan-node! s w (a/kid w n j) depth))
             ; Follow up to 2 levels into inlinable callees (including case-lambda like make-vector/vector-ref/+).
             (when (< depth 2)
@@ -4076,11 +3889,11 @@
                              :else -1)]
                 (when (>= callee 0)
                   (let [clam (a/lam w callee)]
-                    (for ci (.clauses clam)
+                    (for [ci (.clauses clam)]
                       (let [ccl (a/clause w ci)]
                         (when (and (< (.rest ccl) 0) (= (.count ccl) (.count n)))
                           (let [(mut added) (ArrayList::new [i64] (malloc-allocator))]
-                            (for j (range 0 (.count n))
+                            (for [j (range 0 (.count n))]
                               (let [afi (fv-slot s w (a/kid w n j))]
                                 (when (>= afi 0)
                                   (let [pv (get (.kids w) (+ (.first ccl) j))]
@@ -4089,11 +3902,11 @@
                                       (push! (mut added) pv))))))
                             (when (or (> (len added) 0) (= (.kind op) a/N-LOCAL))
                               (fv-scan-node! s w (.body ccl) (+ depth 1))
-                              (for pv added (remove! (mut (.var-to-fi s)) pv)))
+                              (for [pv added] (remove! (mut (.var-to-fi s)) pv)))
                             (free! (mut added)))))))))))
       (= k a/N-PRIM)
         (let [name (prims/name (.a n))]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (fv-scan-node! s w (a/kid w n j) depth))
           (cond
             (and (>= (.count n) 1)
@@ -4130,11 +3943,11 @@
             (fv-scan-node! s w (.b n) depth)
             (fv-scan-node! s w (.c n) depth))
       (or (= k a/N-SEQ) (= k a/N-RECORD))
-        (for j (range 0 (.count n)) (fv-scan-node! s w (a/kid w n j) depth))
+        (for [j (range 0 (.count n))] (fv-scan-node! s w (a/kid w n j) depth))
       (or (= k a/N-SET-LOCAL) (= k a/N-SET-GLOBAL) (= k a/N-DEFINE))
         (fv-scan-node! s w (.b n) depth)
       (= k a/N-LET)
-        (do (for j (range 0 (/ (.count n) 2))
+        (do (for [j (range 0 (/ (.count n) 2))]
               (fv-scan-node! s w (a/kid w n (+ (* j 2) 1)) depth))
             (fv-scan-node! s w (.b n) depth))
       (= k a/N-LETREC)
@@ -4142,13 +3955,13 @@
             (let [init-lam (.a (a/node w (a/kid w n 1)))
                   cl (a/clause w (get (.clauses (a/lam w init-lam)) 0))
                   call (a/node w (.b n))]
-              (for j (range 0 (.count call)) (fv-scan-node! s w (a/kid w call j) depth))
+              (for [j (range 0 (.count call))] (fv-scan-node! s w (a/kid w call j) depth))
               (fv-scan-node! s w (.body cl) depth))
-            (do (for j (range 0 (/ (.count n) 2))
+            (do (for [j (range 0 (/ (.count n) 2))]
                   (fv-scan-node! s w (a/kid w n (+ (* j 2) 1)) depth))
                 (fv-scan-node! s w (.b n) depth)))
       (= k a/N-DO)
-        (do (for j (range 0 (/ (.count n) 3))
+        (do (for [j (range 0 (/ (.count n) 3))]
               (fv-scan-node! s w (a/kid w n (+ (* j 3) 1)) depth)
               (fv-scan-node! s w (a/kid w n (+ (* j 3) 2)) depth))
             (fv-scan-node! s w (.a n) depth)
@@ -4169,7 +3982,7 @@
                                    :types (ArrayList::new [u8] (malloc-allocator)))
                 sp (primitive/cast (ptr FvScan) (mut scan))
                 (mut any-imm) false]
-            (for fi (range 0 nfree)
+            (for [fi (range 0 nfree)]
               (push! (mut (.types scan)) e/TY-NONE)
               (let [fv (get (.free lam) fi)
                     vr (a/var w fv)]
@@ -4180,13 +3993,13 @@
             (when any-imm
               (fv-scan-node! sp w (.body cl) 0)
               (let [(mut any-spec) false]
-                (for fi (range 0 nfree)
+                (for [fi (range 0 nfree)]
                   (let [ty (get (.types scan) fi)]
                     (if (or (= ty e/TY-CLOSURE) (= ty e/TY-VECTOR) (= ty e/TY-PAIR) (= ty e/TY-FIXNUM))
                         (set! any-spec true)
                         (set! (mut (.types scan)) fi e/TY-NONE))))
                 (when any-spec
-                  (for fi (range 0 nfree)
+                  (for [fi (range 0 nfree)]
                     (push! (mut out) (get (.types scan) fi))))))
             (free! (mut (.var-to-fi scan)))
             (free! (mut (.types scan)))))))
@@ -4199,7 +4012,7 @@
         (or (and (not tail) (= (.kind (a/node w (.a n))) a/N-LOCAL) (= (.a (a/node w (.a n))) fv))
             (fv-has-non-tail-call? w (.a n) fv false)
             (block :args
-              (for j (range 0 (.count n))
+              (for [j (range 0 (.count n))]
                 (when (fv-has-non-tail-call? w (a/kid w n j) fv false) (return-from :args true)))
               false))
       (= k a/N-IF)
@@ -4208,12 +4021,12 @@
             (fv-has-non-tail-call? w (.c n) fv tail))
       (= k a/N-SEQ)
         (block :seq
-          (for j (range 0 (- (.count n) 1))
+          (for [j (range 0 (- (.count n) 1))]
             (when (fv-has-non-tail-call? w (a/kid w n j) fv false) (return-from :seq true)))
           (fv-has-non-tail-call? w (a/kid w n (- (.count n) 1)) fv tail))
       (= k a/N-LET)
         (or (block :inits
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (fv-has-non-tail-call? w (a/kid w n (+ (* j 2) 1)) fv false) (return-from :inits true)))
               false)
             (fv-has-non-tail-call? w (.b n) fv tail))
@@ -4223,12 +4036,12 @@
                   cl (a/clause w (get (.clauses (a/lam w init-lam)) 0))
                   call (a/node w (.b n))]
               (or (block :inits
-                    (for j (range 0 (.count call))
+                    (for [j (range 0 (.count call))]
                       (when (fv-has-non-tail-call? w (a/kid w call j) fv false) (return-from :inits true)))
                     false)
                   (fv-has-non-tail-call? w (.body cl) fv tail)))
             (or (block :inits
-                  (for j (range 0 (/ (.count n) 2))
+                  (for [j (range 0 (/ (.count n) 2))]
                     (when (fv-has-non-tail-call? w (a/kid w n (+ (* j 2) 1)) fv false) (return-from :inits true)))
                   false)
                 (fv-has-non-tail-call? w (.b n) fv tail)))
@@ -4237,14 +4050,14 @@
             (fv-has-non-tail-call? w (.c n) fv false)
             (fv-has-non-tail-call? w (.b n) fv tail)
             (block :steps
-              (for j (range 0 (/ (.count n) 3))
+              (for [j (range 0 (/ (.count n) 3))]
                 (when (or (fv-has-non-tail-call? w (a/kid w n (+ (* j 3) 1)) fv false)
                           (fv-has-non-tail-call? w (a/kid w n (+ (* j 3) 2)) fv false))
                   (return-from :steps true)))
               false))
       (or (= k a/N-PRIM) (= k a/N-RECORD))
         (block :args
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (fv-has-non-tail-call? w (a/kid w n j) fv false) (return-from :args true)))
           false)
       (or (= k a/N-SET-LOCAL) (= k a/N-SET-GLOBAL) (= k a/N-DEFINE))
@@ -4256,7 +4069,7 @@
 ;;; The closure allocator receives the code address and each capture
 ;;; in a register. Pending recursive bindings are filled after allocation.
 (defn pending-capture? [(fv i64) (self-var i64) (pending (ArrayList i64))] (-> bool)
-  (or (= fv self-var) (block :is (for x pending (when (= x fv) (return-from :is true))) false)))
+  (or (= fv self-var) (block :is (for [x pending] (when (= x fv) (return-from :is true))) false)))
 
 (defn compact-closure! [(p (ptr Proc)) (l i64) (self-var i64) (pending (ArrayList i64))] (-> u32)
   (let [gg (g p) captures (.free (a/lam (world p) l)) n (len captures)
@@ -4264,7 +4077,7 @@
         entry (im/symbol! (get (.closure-helpers (im/current)) n))]
     (set! values 0 (.ctxv gg))
     (set! values 1 (e/ref! gg (get (.code-of (.c p)) l)))
-    (for i (range 0 n)
+    (for [i (range 0 n)]
       (let [fv (get captures i)]
         (set! values (+ i 2) (if (pending-capture? fv self-var pending)
                                 (e/ku gg o/UNSPECIFIED) (raw-var p fv)))))
@@ -4297,7 +4110,7 @@
               (e/br! gg fast)
               (e/at! gg fast)
               (let [(mut fvals) (ArrayList::new [u32] (malloc-allocator))]
-                (for f (range 0 nfree)
+                (for [f (range 0 nfree)]
                   (let [fv (get (.free lam) f)
                         val (if (pending-capture? fv self-var pending)
                                 (e/ku gg o/UNSPECIFIED)
@@ -4313,11 +4126,11 @@
                     (let [(mut fvt) (infer-fv-types! (.c p) l)]
                       (when (= (len fvt) nfree)
                         (let [can-check (block :ok
-                                          (for f (range 0 nfree)
+                                          (for [f (range 0 nfree)]
                                             (let [ty (get fvt f) fv (get (.free lam) f)]
                                               (when (!= ty e/TY-NONE)
                                                 (let [is-pend (or (= fv self-var)
-                                                                  (block :is (for x pending (when (= x fv) (return-from :is true))) false))]
+                                                                  (block :is (for [x pending] (when (= x fv) (return-from :is true))) false))]
                                                   (when (and is-pend (not (and (= ty e/TY-CLOSURE)
                                                                                (or (= fv self-var) (>= (.known (a/var w fv)) 0)))))
                                                     (return-from :ok false))))))
@@ -4328,7 +4141,7 @@
                                   use-slow (e/block! gg)
                                   picked (e/block! gg)
                                   (mut any-branch) false]
-                              (for f (range 0 nfree)
+                              (for [f (range 0 nfree)]
                                 (let [ty (get fvt f) fv (get (.free lam) f)]
                                   (when (!= ty e/TY-NONE)
                                     (let [known-t (var-known-type p fv)
@@ -4363,7 +4176,7 @@
                                   (let [use-fast (e/block! gg)
                                         cl0 (a/clause w (get (.clauses lam) 0))]
                                     (set! any-branch true)
-                                    (for f (range 0 nfree)
+                                    (for [f (range 0 nfree)]
                                       (let [ty (get fvt f) fv (get (.free lam) f)]
                                         (when (and (= ty e/TY-CLOSURE) (fv-has-non-tail-call? w (.body cl0) fv true))
                                           (let [val (get fvals f)
@@ -4407,7 +4220,7 @@
                         cl (e/add gg mem (e/ku gg o/OBJECT-TAG))]
                     (e/st! gg mem 0 chosen-hdr)
                     (e/st! gg mem 8 chosen-code)
-                    (for f (range 0 nfree)
+                    (for [f (range 0 nfree)]
                       (e/st! gg mem (* 8 (+ f 2)) (get fvals f)))
                     (free! (mut fvals))
                     (e/def! gg res cl)
@@ -4417,7 +4230,7 @@
               (if (!= (.bailout-block gg) 0xFFFFFFFF)
                   (e/br! gg (.bailout-block gg))
                   (let [cl (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-closure)) [(e/ref! gg code-address) (e/k gg nfree)])]
-                    (for f (range 0 nfree)
+                    (for [f (range 0 nfree)]
                       (let [fv (get (.free lam) f)]
                         (unless (pending-capture? fv self-var pending)
                           (e/st-wb! gg cl cl (+ o/CLOSURE-DATA (* 8 f)) (raw-var p fv)))))
@@ -4545,38 +4358,38 @@
                         (escape-only-use? w (.c n) v))
       (= k a/N-SEQ)
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (escape-only-use? w (a/kid w n j) v) (return-from :ok false)))
           true)
       (or (= k a/N-PRIM) (= k a/N-RECORD))
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (escape-only-use? w (a/kid w n j) v) (return-from :ok false)))
           true)
       (or (= k a/N-LET) (= k a/N-LETREC))
         (and (block :ok
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (escape-only-use? w (a/kid w n (+ (* j 2) 1)) v) (return-from :ok false)))
                true)
              (escape-only-use? w (.b n) v))
       (= k a/N-DO)
         (and (escape-only-use? w (.a n) v) (escape-only-use? w (.b n) v) (escape-only-use? w (.c n) v)
              (block :ok
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (unless (and (escape-only-use? w (a/kid w n (+ (* j 3) 1)) v)
                               (escape-only-use? w (a/kid w n (+ (* j 3) 2)) v))
                    (return-from :ok false)))
                true))
       (= k a/N-LAMBDA)
         (block :ok
-          (for f (.free (a/lam w (.a n))) (when (= f v) (return-from :ok false)))
+          (for [f (.free (a/lam w (.a n)))] (when (= f v) (return-from :ok false)))
           true)
       (= k a/N-CALL)
         (if (tc/variable? w (.a n) v)
             (and (= (.count n) 1) (no-var-ref? w (a/kid w n 0) v))
             (and (escape-only-use? w (.a n) v)
                  (block :ok
-                   (for j (range 0 (.count n))
+                   (for [j (range 0 (.count n))]
                      (unless (escape-only-use? w (a/kid w n j) v) (return-from :ok false)))
                    true)))
       :else true)))
@@ -4689,14 +4502,14 @@
 (defn loopable? [(w (ptr a/World)) (cl a/Clause)] (-> bool)
   (and (< (.rest cl) 0)
        (block :ok
-         (for j (range 0 (.count cl)) (when (boxed? w (get (.kids w) (+ (.first cl) j))) (return-from :ok false)))
+         (for [j (range 0 (.count cl))] (when (boxed? w (get (.kids w) (+ (.first cl) j))) (return-from :ok false)))
          true)))
 
 ;;; The clause of this loop/procedure a call with `nargs` arguments runs.
 (defn clause-for [(p (ptr Proc)) (nargs i64)] (-> i64)
   (let [w (world p)]
     (block :found
-      (for ci (.clauses (a/lam w (.loop-lam p)))
+      (for [ci (.clauses (a/lam w (.loop-lam p)))]
         (let [cl (a/clause w ci)]
           (when (or (= (.count cl) nargs) (and (>= (.rest cl) 0) (> nargs (.count cl))))
             (return-from :found ci))))
@@ -4708,7 +4521,7 @@
          (and (= (.kind n) a/N-LOCAL)
               (let [cl (a/clause w (.clause p))]
                 (block :param
-                  (for j (range 0 (.count cl))
+                  (for [j (range 0 (.count cl))]
                     (when (= (.a n) (get (.kids w) (+ (.first cl) j)))
                       (return-from :param (tc/accepts? (.tail-certificate p) (cast u64 (.count cl)) j))))
                   false))))))
@@ -4717,7 +4530,7 @@
 ;;; that has been certified to receive it.
 (defn tail-jump-safe? [(p (ptr Proc)) (n a/Node)] (-> bool)
   (block :check
-    (for j (range 0 (.count n))
+    (for [j (range 0 (.count n))]
       (when (and (tail-param? p (a/kid (world p) n j))
                  (not (tc/accepts? (.tail-certificate p) (cast u64 (.count n)) j)))
         (return-from :check false)))
@@ -4755,7 +4568,7 @@
 
 (defn jump-with-args! [(p (ptr Proc)) (args (slice u32))] (-> void)
   (let [w (world p) gg (g p) cl (a/clause w (.clause p))]
-    (for j (range 0 (len args))
+    (for [j (range 0 (len args))]
       (e/def! gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))) (get args j)))
     (e/check-interrupt! gg)
     (e/br! gg (.header p))))
@@ -4767,16 +4580,16 @@
         gg (g p)
         cl (a/clause w (.clause p))
         (mut any-fv) false]
-    (for j (range 0 (.count n))
+    (for [j (range 0 (.count n))]
       (when (>= (get-or (.fvars p) (get (.kids w) (+ (.first cl) j))) 0)
         (set! any-fv true)))
     (if (not any-fv)
         (let [(mut kids) (ArrayList::new [i64] (malloc-allocator))]
-          (for j (range 0 (.count n)) (push! (mut kids) (a/kid w n j)))
+          (for [j (range 0 (.count n))] (push! (mut kids) (a/kid w n j)))
           (let [mark (e/scope-mark gg)
                 held (evaluate-all p (slice kids) false)
                 (mut args) (ArrayList::new [u32] (malloc-allocator))]
-            (for h held (push! (mut args) (held-value p h)))
+            (for [h held] (push! (mut args) (held-value p h)))
             (e/scope-pop! gg mark)
             (jump-with-args! p (slice args))
             (free! (mut kids))
@@ -4786,7 +4599,7 @@
               (mut boxed-kids) (ArrayList::new [i64] (malloc-allocator))
               (mut fvals) (ArrayList::new [u32] (malloc-allocator))
               (mut fidxs) (ArrayList::new [i64] (malloc-allocator))]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (let [pv (get (.kids w) (+ (.first cl) j))
                   ak (a/kid w n j)]
               (if (>= (get-or (.fvars p) pv) 0)
@@ -4797,13 +4610,13 @@
           (let [mark (e/scope-mark gg)
                 held (evaluate-all p (slice boxed-kids) false)
                 (mut bvals) (ArrayList::new [u32] (malloc-allocator))]
-            (for h held (push! (mut bvals) (held-value p h)))
+            (for [h held] (push! (mut bvals) (held-value p h)))
             (e/scope-pop! gg mark)
-            (for i (range 0 (len boxed-idx))
+            (for [i (range 0 (len boxed-idx))]
               (let [j (get boxed-idx i)
                     pv (get (.kids w) (+ (.first cl) j))]
                 (e/def! gg (cast u32 (get-or (.vars p) pv)) (get bvals i))))
-            (for i (range 0 (len fidxs))
+            (for [i (range 0 (len fidxs))]
               (let [j (get fidxs i)
                     pv (get (.kids w) (+ (.first cl) j))]
                 (e/def! gg (cast u32 (get-or (.fvars p) pv)) (get fvals i))))
@@ -4850,7 +4663,7 @@
           (e/error-call! g (primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow)) [fp])
           (e/at! g fits)))
       (unless (.resident g) (e/st! g fp 0 (e/k g 0))))
-    (for j (range 4 count) (e/st! g callee (* 8 (+ j e/ARGS)) (get args j)))
+    (for [j (range 4 count)] (e/st! g callee (* 8 (+ j e/ARGS)) (get args j)))
     (let [r (cond
               (= count 0) (e/call! g sym target [(.ctxv g) callee f nargs] tail)
               (= count 1) (e/call! g sym target [(.ctxv g) callee f nargs (get args 0)] tail)
@@ -4867,7 +4680,7 @@
     (if (= count 0)
         (e/ku g o/NULL)
         (let [hp (e/reserve! g (e/k g (* 16 count)) slow)]
-          (for i (range 0 count)
+          (for [i (range 0 count)]
             (e/st! g hp (* 16 i) (get args i))
             (e/st! g hp (+ (* 16 i) 8)
                    (if (= (+ i 1) count)
@@ -4880,7 +4693,7 @@
         p (e/reserve! g (e/k g (* 8 (o/words-of o/KIND-VECTOR count))) slow)
         result (e/add g p (e/ku g o/OBJECT-TAG))]
     (e/st! g p 0 (e/ku g (o/header o/KIND-VECTOR count 0)))
-    (for i (range 0 count)
+    (for [i (range 0 count)]
       (e/st! g result (+ o/VECTOR-DATA (* 8 i)) (get args i)))
     (when (= count 0) (e/st! g p 8 (e/ku g o/UNSPECIFIED)))
     result))
@@ -4938,7 +4751,7 @@
                      (f u32) (args (slice u32))] (-> void)
   (let [g (g p) c (.c p) w (world p) count (.count n)
         certificate (if (>= known 0) (certificate-of c known) 0)]
-    (for j (range 0 count)
+    (for [j (range 0 count)]
       (when (and (tail-param? p (a/kid w n j))
                  (not (tc/accepts? certificate (cast u64 count) j)))
         (let [object (e/block! g) check (e/block! g)
@@ -4962,7 +4775,7 @@
 
 (defn forwards-tail? [(p (ptr Proc)) (n a/Node)] (-> bool)
   (block :check
-    (for j (range 0 (.count n))
+    (for [j (range 0 (.count n))]
       (when (tail-param? p (a/kid (world p) n j)) (return-from :check true)))
     false))
 
@@ -5035,7 +4848,7 @@
 
 (defn param-index [(w (ptr a/World)) (cl a/Clause) (v i64)] (-> i64)
   (block :param
-    (for j (range 0 (.count cl))
+    (for [j (range 0 (.count cl))]
       (when (= (get (.kids w) (+ (.first cl) j)) v) (return-from :param j)))
     -1))
 
@@ -5048,7 +4861,7 @@
                   (or (= name "%add") (= name "%sub") (= name "%mul")
                       (= name "car") (= name "cdr") (= name "vector-ref")))
                 (block :operands
-                  (for j (range 0 (.count body))
+                  (for [j (range 0 (.count body))]
                     (let [n (a/node w (a/kid w body j))]
                       (unless (or (and (= (.kind n) a/N-CONST) (o/fixnum? (.value n)))
                                   (and (= (.kind n) a/N-LOCAL) (>= (param-index w cl (.a n)) 0)))
@@ -5118,7 +4931,7 @@
                             (= (.count body) (.count cl))
                             (tc/variable? w (.a body) v)
                             (block :inits
-                              (for j (range 0 (.count body))
+                              (for [j (range 0 (.count body))]
                                 (unless (no-var-ref? w (a/kid w body j) v) (return-from :inits false)))
                               true)
                             (tail-only-use? w (.body cl) v (.count cl) true)))))))))
@@ -5143,13 +4956,13 @@
                 (when (< c limit) (set! c (+ c (node-count w (.c n) (- limit c))))))
           (= k a/N-CALL)
             (do (set! c (+ c (node-count w (.a n) (- limit c))))
-                (for j (range 0 (.count n))
+                (for [j (range 0 (.count n))]
                   (when (< c limit) (set! c (+ c (node-count w (a/kid w n j) (- limit c)))))))
           (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
-            (for j (range 0 (.count n))
+            (for [j (range 0 (.count n))]
               (when (< c limit) (set! c (+ c (node-count w (a/kid w n j) (- limit c))))))
           (= k a/N-LET)
-            (do (for j (range 0 (/ (.count n) 2))
+            (do (for [j (range 0 (/ (.count n) 2))]
                   (when (< c limit) (set! c (+ c (node-count w (a/kid w n (+ (* j 2) 1)) (- limit c))))))
                 (when (< c limit) (set! c (+ c (node-count w (.b n) (- limit c))))))
           (= k a/N-LETREC)
@@ -5157,14 +4970,14 @@
                 (let [init-lam (.a (a/node w (a/kid w n 1)))
                       cl (a/clause w (get (.clauses (a/lam w init-lam)) 0))
                       call (a/node w (.b n))]
-                  (for j (range 0 (.count call))
+                  (for [j (range 0 (.count call))]
                     (when (< c limit) (set! c (+ c (node-count w (a/kid w call j) (- limit c))))))
                   (when (< c limit) (set! c (+ c (node-count w (.body cl) (- limit c))))))
-                (do (for j (range 0 (/ (.count n) 2))
+                (do (for [j (range 0 (/ (.count n) 2))]
                       (when (< c limit) (set! c (+ c (node-count w (a/kid w n (+ (* j 2) 1)) (- limit c))))))
                     (when (< c limit) (set! c (+ c (node-count w (.b n) (- limit c)))))))
           (= k a/N-DO)
-            (do (for j (range 0 (/ (.count n) 3))
+            (do (for [j (range 0 (/ (.count n) 3))]
                   (when (< c limit) (set! c (+ c (node-count w (a/kid w n (+ (* j 3) 1)) (- limit c)))))
                   (when (< c limit) (set! c (+ c (node-count w (a/kid w n (+ (* j 3) 2)) (- limit c))))))
                 (when (< c limit) (set! c (+ c (node-count w (.a n) (- limit c)))))
@@ -5182,15 +4995,15 @@
       (= k a/N-CALL)
         (and (inline-safe-body? w (.a n))
              (block :args
-               (for j (range 0 (.count n)) (unless (inline-safe-body? w (a/kid w n j)) (return-from :args false)))
+               (for [j (range 0 (.count n))] (unless (inline-safe-body? w (a/kid w n j)) (return-from :args false)))
                true))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
         (block :args
-          (for j (range 0 (.count n)) (unless (inline-safe-body? w (a/kid w n j)) (return-from :args false)))
+          (for [j (range 0 (.count n))] (unless (inline-safe-body? w (a/kid w n j)) (return-from :args false)))
           true)
       (= k a/N-LET)
         (and (block :inits
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (inline-safe-body? w (a/kid w n (+ (* j 2) 1))) (return-from :inits false)))
                true)
              (inline-safe-body? w (.b n)))
@@ -5200,19 +5013,19 @@
                   cl (a/clause w (get (.clauses (a/lam w init-lam)) 0))
                   call (a/node w (.b n))]
               (and (block :inits
-                     (for j (range 0 (.count call))
+                     (for [j (range 0 (.count call))]
                        (unless (inline-safe-body? w (a/kid w call j)) (return-from :inits false)))
                      true)
                    (inline-safe-body? w (.body cl))))
             (and (block :inits
-                   (for j (range 0 (/ (.count n) 2))
+                   (for [j (range 0 (/ (.count n) 2))]
                      (unless (inline-safe-body? w (a/kid w n (+ (* j 2) 1))) (return-from :inits false)))
                    true)
                  (inline-safe-body? w (.b n))))
       (= k a/N-DO)
         (and (inline-safe-body? w (.a n)) (inline-safe-body? w (.b n)) (inline-safe-body? w (.c n))
              (block :steps
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (unless (and (inline-safe-body? w (a/kid w n (+ (* j 3) 1)))
                               (inline-safe-body? w (a/kid w n (+ (* j 3) 2))))
                    (return-from :steps false)))
@@ -5237,12 +5050,12 @@
           (max r0 (max r1 r2)))
       (= k a/N-SEQ)
         (let [(mut r) 0]
-          (for j (range 0 (- (.count n) 1))
+          (for [j (range 0 (- (.count n) 1))]
             (set! r (max r (self-recursion-kind w (a/kid w n j) l name arity false))))
           (max r (self-recursion-kind w (a/kid w n (- (.count n) 1)) l name arity tail)))
       (= k a/N-LET)
         (let [(mut r) 0]
-          (for j (range 0 (/ (.count n) 2))
+          (for [j (range 0 (/ (.count n) 2))]
             (set! r (max r (self-recursion-kind w (a/kid w n (+ (* j 2) 1)) l name arity false))))
           (max r (self-recursion-kind w (.b n) l name arity tail)))
       (= k a/N-LETREC)
@@ -5251,24 +5064,24 @@
                   cl (a/clause w (get (.clauses (a/lam w init-lam)) 0))
                   call (a/node w (.b n))
                   (mut r) 0]
-              (for j (range 0 (.count call))
+              (for [j (range 0 (.count call))]
                 (set! r (max r (self-recursion-kind w (a/kid w call j) l name arity false))))
               (max r (self-recursion-kind w (.body cl) l name arity false)))
             (let [(mut r) 0]
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (set! r (max r (self-recursion-kind w (a/kid w n (+ (* j 2) 1)) l name arity false))))
               (max r (self-recursion-kind w (.b n) l name arity false))))
       (= k a/N-DO)
         (let [(mut r) (max (self-recursion-kind w (.a n) l name arity false)
                            (max (self-recursion-kind w (.c n) l name arity false)
                                 (self-recursion-kind w (.b n) l name arity false)))]
-          (for j (range 0 (/ (.count n) 3))
+          (for [j (range 0 (/ (.count n) 3))]
             (set! r (max r (self-recursion-kind w (a/kid w n (+ (* j 3) 1)) l name arity false)))
             (set! r (max r (self-recursion-kind w (a/kid w n (+ (* j 3) 2)) l name arity false))))
           r)
       (or (= k a/N-PRIM) (= k a/N-RECORD))
         (let [(mut r) 0]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (set! r (max r (self-recursion-kind w (a/kid w n j) l name arity false))))
           r)
       (= k a/N-CALL)
@@ -5278,7 +5091,7 @@
                           (and (= (.kind op) a/N-GLOBAL) (o/symbol? name) (= (o/cell-name (.value op)) name)))
               (mut r) (if is-self (if (and tail (= (.count n) arity)) 1 2)
                           (self-recursion-kind w (.a n) l name arity false))]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (set! r (max r (self-recursion-kind w (a/kid w n j) l name arity false))))
           r)
       :else 0)))
@@ -5288,25 +5101,25 @@
     (cond
       (= k a/N-CALL)
         (let [(mut cargs) 0]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (body-has-non-tail-call? w (a/kid w n j) false)
               (set! cargs (+ cargs 1))))
           (or (>= cargs 3)
               (has-3way-call? w (.a n))
               (block :a
-                (for j (range 0 (.count n))
+                (for [j (range 0 (.count n))]
                   (when (has-3way-call? w (a/kid w n j)) (return-from :a true)))
                 false)))
       (= k a/N-IF) (or (has-3way-call? w (.a n)) (has-3way-call? w (.b n)) (has-3way-call? w (.c n)))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
         (block :any
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (has-3way-call? w (a/kid w n j)) (return-from :any true)))
           false)
       (or (= k a/N-LET) (= k a/N-LETREC))
         (or (has-3way-call? w (.b n))
             (block :inits
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (has-3way-call? w (a/kid w n (+ (* j 2) 1))) (return-from :inits true)))
               false))
       :else false)))
@@ -5321,19 +5134,19 @@
                 (if (>= c1 lim) c1 (+ c1 (count-non-tail-calls w (.c n) tail (- lim c1)))))))
       (= k a/N-SEQ)
         (let [(mut tot) 0]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (set! tot (+ tot (count-non-tail-calls w (a/kid w n j) (and tail (= j (- (.count n) 1))) (- lim tot))))
             (when (>= tot lim) (break)))
           tot)
       (= k a/N-LET)
         (let [(mut tot) 0]
-          (for j (range 0 (/ (.count n) 2))
+          (for [j (range 0 (/ (.count n) 2))]
             (set! tot (+ tot (count-non-tail-calls w (a/kid w n (+ (* j 2) 1)) false (- lim tot))))
             (when (>= tot lim) (break)))
           (if (>= tot lim) tot (+ tot (count-non-tail-calls w (.b n) tail (- lim tot)))))
       (= k a/N-PRIM)
         (let [(mut tot) 0]
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (set! tot (+ tot (count-non-tail-calls w (a/kid w n j) false (- lim tot))))
             (when (>= tot lim) (break)))
           tot)
@@ -5344,7 +5157,7 @@
               (mut tot) (if (or tail is-err) 0 1)]
           (when (< tot lim)
             (set! tot (+ tot (count-non-tail-calls w (.a n) false (- lim tot))))
-            (for j (range 0 (.count n))
+            (for [j (range 0 (.count n))]
               (when (>= tot lim) (break))
               (set! tot (+ tot (count-non-tail-calls w (a/kid w n j) false (- lim tot))))))
           tot)
@@ -5374,7 +5187,7 @@
 (defn has-inlinable-clause-any? [(w (ptr a/World)) (l i64)] (-> bool)
   (let [lam (a/lam w l)]
     (block :found
-      (for ci (.clauses lam)
+      (for [ci (.clauses lam)]
         (when (>= (inlinable-clause-kind w l ci true) 0) (return-from :found true)))
       false)))
 
@@ -5384,7 +5197,7 @@
 (defn find-inlinable-clause [(w (ptr a/World)) (l i64) (nargs i64) (allow-unroll bool)] (-> i64)
   (let [lam (a/lam w l)]
     (block :found
-      (for ci (.clauses lam)
+      (for [ci (.clauses lam)]
         (let [cl (a/clause w ci)]
           (when (and (< (.rest cl) 0) (= (.count cl) nargs) (>= (inlinable-clause-kind w l ci allow-unroll) 0))
             (return-from :found ci))))
@@ -5401,12 +5214,12 @@
                         (loop-no-global-mutation? w (.c n) name))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (loop-no-global-mutation? w (a/kid w n j) name) (return-from :ok false)))
           true)
       (= k a/N-LET)
         (and (block :ok
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (loop-no-global-mutation? w (a/kid w n (+ (* j 2) 1)) name) (return-from :ok false)))
                true)
              (loop-no-global-mutation? w (.b n) name))
@@ -5415,7 +5228,7 @@
              (loop-no-global-mutation? w (.b n) name)
              (loop-no-global-mutation? w (.c n) name)
              (block :ok
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (unless (and (loop-no-global-mutation? w (a/kid w n (+ (* j 3) 1)) name)
                               (loop-no-global-mutation? w (a/kid w n (+ (* j 3) 2)) name))
                    (return-from :ok false)))
@@ -5424,7 +5237,7 @@
         (let [op (a/node w (.a n))]
           (and (= (.kind op) a/N-GLOBAL) (o/symbol? name) (= (o/cell-name (.value op)) name)
                (block :ok
-                 (for j (range 0 (.count n))
+                 (for [j (range 0 (.count n))]
                    (unless (no-global-mutation? w (a/kid w n j)) (return-from :ok false)))
                  true)))
       :else (or (= k a/N-CONST) (= k a/N-LOCAL) (= k a/N-GLOBAL) (= k a/N-LAMBDA)))))
@@ -5460,7 +5273,7 @@
             true
             (or (body-has-non-tail-call-in? w (.a n) false loop-v)
                 (block :args
-                  (for j (range 0 (.count n))
+                  (for [j (range 0 (.count n))]
                     (when (body-has-non-tail-call-in? w (a/kid w n j) false loop-v) (return-from :args true)))
                   false)))
       (= k a/N-IF)
@@ -5469,12 +5282,12 @@
             (body-has-non-tail-call-in? w (.c n) tail loop-v))
       (= k a/N-SEQ)
         (block :seq
-          (for j (range 0 (- (.count n) 1))
+          (for [j (range 0 (- (.count n) 1))]
             (when (body-has-non-tail-call-in? w (a/kid w n j) false loop-v) (return-from :seq true)))
           (body-has-non-tail-call-in? w (a/kid w n (- (.count n) 1)) tail loop-v))
       (= k a/N-LET)
         (or (block :inits
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (body-has-non-tail-call-in? w (a/kid w n (+ (* j 2) 1)) false loop-v) (return-from :inits true)))
               false)
             (body-has-non-tail-call-in? w (.b n) tail loop-v))
@@ -5485,12 +5298,12 @@
                   cl (a/clause w (get (.clauses (a/lam w init-lam)) 0))
                   call (a/node w (.b n))]
               (or (block :inits
-                    (for j (range 0 (.count call))
+                    (for [j (range 0 (.count call))]
                       (when (body-has-non-tail-call-in? w (a/kid w call j) false loop-v) (return-from :inits true)))
                     false)
                   (body-has-non-tail-call-in? w (.body cl) tail lv)))
             (or (block :inits
-                  (for j (range 0 (/ (.count n) 2))
+                  (for [j (range 0 (/ (.count n) 2))]
                     (when (body-has-non-tail-call-in? w (a/kid w n (+ (* j 2) 1)) false loop-v) (return-from :inits true)))
                   false)
                 (body-has-non-tail-call-in? w (.b n) tail loop-v)))
@@ -5499,14 +5312,14 @@
             (body-has-non-tail-call-in? w (.c n) false loop-v)
             (body-has-non-tail-call-in? w (.b n) tail loop-v)
             (block :steps
-              (for j (range 0 (/ (.count n) 3))
+              (for [j (range 0 (/ (.count n) 3))]
                 (when (or (body-has-non-tail-call-in? w (a/kid w n (+ (* j 3) 1)) false loop-v)
                           (body-has-non-tail-call-in? w (a/kid w n (+ (* j 3) 2)) false loop-v))
                   (return-from :steps true)))
               false))
       (or (= k a/N-PRIM) (= k a/N-RECORD))
         (block :args
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (body-has-non-tail-call-in? w (a/kid w n j) false loop-v) (return-from :args true)))
           false)
       (or (= k a/N-SET-LOCAL) (= k a/N-SET-GLOBAL) (= k a/N-DEFINE))
@@ -5519,7 +5332,7 @@
 (defn has-ho-arg? [(p (ptr Proc)) (n a/Node)] (-> bool)
   (let [w (world p)]
     (block :found
-      (for j (range 0 (.count n))
+      (for [j (range 0 (.count n))]
         (let [ki (a/kid w n j)
               kn (a/node w ki)]
           (cond
@@ -5575,12 +5388,12 @@
                         (param-call-only? w (.c n) pv arity callee-lam callee-name param-idx))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (param-call-only? w (a/kid w n j) pv arity callee-lam callee-name param-idx) (return-from :ok false)))
           true)
       (= k a/N-LET)
         (and (block :ok
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (param-call-only? w (a/kid w n (+ (* j 2) 1)) pv arity callee-lam callee-name param-idx) (return-from :ok false)))
                true)
              (param-call-only? w (.b n) pv arity callee-lam callee-name param-idx))
@@ -5590,7 +5403,7 @@
                   cl (a/clause w (get (.clauses (a/lam w init-lam)) 0))
                   call (a/node w (.b n))]
               (and (block :ok
-                     (for j (range 0 (.count call))
+                     (for [j (range 0 (.count call))]
                        (unless (param-call-only? w (a/kid w call j) pv arity callee-lam callee-name param-idx) (return-from :ok false)))
                      true)
                    (param-call-only? w (.body cl) pv arity callee-lam callee-name param-idx)))
@@ -5600,7 +5413,7 @@
              (param-call-only? w (.b n) pv arity callee-lam callee-name param-idx)
              (param-call-only? w (.c n) pv arity callee-lam callee-name param-idx)
              (block :ok
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (unless (and (param-call-only? w (a/kid w n (+ (* j 3) 1)) pv arity callee-lam callee-name param-idx)
                               (param-call-only? w (a/kid w n (+ (* j 3) 2)) pv arity callee-lam callee-name param-idx))
                    (return-from :ok false)))
@@ -5612,14 +5425,14 @@
             (tc/variable? w (.a n) pv)
               (and (= (.count n) arity)
                    (block :ok
-                     (for j (range 0 (.count n))
+                     (for [j (range 0 (.count n))]
                        (unless (param-call-only? w (a/kid w n j) pv arity callee-lam callee-name param-idx) (return-from :ok false)))
                      true))
             (or (and (= (.kind op) a/N-LOCAL)
                      (let [v (a/var w (.a op))] (and (not (.mutated v)) (= (.known v) callee-lam))))
                 (and (= (.kind op) a/N-GLOBAL) (o/symbol? callee-name) (= (o/cell-name (.value op)) callee-name)))
               (block :ok
-                (for j (range 0 (.count n))
+                (for [j (range 0 (.count n))]
                   (let [kj (a/kid w n j)]
                     (unless (or (and (= j param-idx) (tc/variable? w kj pv))
                                 (param-call-only? w kj pv arity callee-lam callee-name param-idx))
@@ -5628,7 +5441,7 @@
             :else
               (and (param-call-only? w (.a n) pv arity callee-lam callee-name param-idx)
                    (block :ok
-                     (for j (range 0 (.count n))
+                     (for [j (range 0 (.count n))]
                        (unless (param-call-only? w (a/kid w n j) pv arity callee-lam callee-name param-idx) (return-from :ok false)))
                      true))))
       :else true)))
@@ -5666,7 +5479,7 @@
     ; they never collide with outer variables or e/SELF across enclosing loops.
     ; If `l` is an unboxed literal lambda arg, its free vars stay live in the caller.
     (unless (contains? (.unboxed-lams p) l)
-      (for fi (range 0 (len (.free lam)))
+      (for [fi (range 0 (len (.free lam)))]
         (let [fv (get (.free lam) fi)]
           (when (= (immortal-var-closure p fv) 0)
             (let [fv-var (a/var w fv)
@@ -5687,7 +5500,7 @@
                     (set! (mut (.param-const-cl p)) fv sv)
                     (push! (mut added-const-cl) fv)))))))))
     ; Bind clause parameters and propagate type & higher-order facts.
-    (for j (range 0 (.count cl))
+    (for [j (range 0 (.count cl))]
       (let [pv (get (.kids w) (+ (.first cl) j))
             pv-var (a/var w pv)
             invariant (or (!= kind 1) (loop-param-invariant? w (.body cl) l (.name lam) j pv))]
@@ -5739,7 +5552,7 @@
                 :else (do)))))))
     (let [pf-mark (len (.pair-cars p))]
       (when (and (.pair-pure p) (= kind 0))
-        (for j (range 0 (.count cl))
+        (for [j (range 0 (.count cl))]
           (when (< j (len arg-nodes))
             (let [pv (get (.kids w) (+ (.first cl) j))
                   an (get arg-nodes j)
@@ -5767,7 +5580,7 @@
                             pos (find-scope-pos gg pv-cv)]
                         (when (and (>= src-v 0) (> pos 0))
                           (push! (mut (.pair-cars p)) (PairField :v src-v :is-cdr is-cdr :cv pv-cv :scope-len pos))
-                          (for k (range 0 (.count cl))
+                          (for [k (range 0 (.count cl))]
                             (when (and (!= k j) (< k (len arg-nodes)) (= (immutable-local w (get arg-nodes k)) src-v))
                               (let [pvk (get (.kids w) (+ (.first cl) k))]
                                 (unless (.mutated (a/var w pvk))
@@ -5780,7 +5593,7 @@
                     join (if tail hdr (e/block! gg))
                     res (if tail 0 (e/var! gg))
                     unchecked (and same-global (o/symbol? (.name lam)) (loop-no-global-mutation? w (.body cl) (.name lam)))]
-                (for j (range 0 (.count cl))
+                (for [j (range 0 (.count cl))]
                   (push! (mut (.loop-vars p)) (get (.kids w) (+ (.first cl) j))))
                 (set! (.clause p) ci)
                 (set! (.header p) hdr)
@@ -5821,9 +5634,9 @@
       (set! (.inline-depth p) (- (.inline-depth p) 1))
       (set! (.inline-location p) old-location)
       (while (> (len (.loop-vars p)) lmark) (pop! (mut (.loop-vars p))))
-      (for pv added-known (remove! (mut (.param-known p)) pv))
-      (for pv added-const-cl (remove! (mut (.param-const-cl p)) pv))
-      (for pv added-self (remove! (mut (.param-self p)) pv))
+      (for [pv added-known] (remove! (mut (.param-known p)) pv))
+      (for [pv added-const-cl] (remove! (mut (.param-const-cl p)) pv))
+      (for [pv added-self] (remove! (mut (.param-self p)) pv))
       (while (> (len (.after-ids p)) aid-mark) (pop! (mut (.after-ids p))))
       ; Restore saved free-variable bindings (in reverse order).
       (let [(mut k) (- (len saved-fv-id) 1)]
@@ -5854,7 +5667,7 @@
             (mut prop-ml-v) (ArrayList::new [i64] (malloc-allocator))
             (mut prop-ml) (ArrayList::new [i64] (malloc-allocator))]
         (when (and (= kind 0) (not tail) (or local-direct (!= (.bailout-block gg) 0xFFFFFFFF)))
-          (for j (range 0 (.count cl))
+          (for [j (range 0 (.count cl))]
             (when (< j (len arg-nodes))
               (let [pv (get (.kids w) (+ (.first cl) j))
                     av (immutable-local w (get arg-nodes j))]
@@ -5871,18 +5684,18 @@
         ; body (add-record-of-fact!): one left here dominates its end.
         (let [(mut keep) (ArrayList::new [TypeFact] (malloc-allocator))]
           (when (and (= kind 0) (not tail))
-            (for idx (range tmark (len (.pair-locals p)))
+            (for [idx (range tmark (len (.pair-locals p)))]
               (let [f (get (.pair-locals p) idx)]
                 (when (and (>= (.v f) 0) (!= (.cell f) 0) (= (.ty f) e/TY-NONE)
                            (!= (.lam (a/var w (.v f))) l))
                   (push! (mut keep) f)))))
           (forget-pairs! p tmark)
-          (for f keep
+          (for [f keep]
             (push-fact! p (.v f) (.cell f) e/TY-NONE 0 e/WORD-MIN e/WORD-MAX))
           (free! (mut keep)))
-        (for j (range 0 (len prop-v))
+        (for [j (range 0 (len prop-v))]
           (add-type-fact! p (get prop-v j) (get prop-ty j)))
-        (for j (range 0 (len prop-ml-v))
+        (for [j (range 0 (len prop-ml-v))]
           (add-vec-min-len! p (get prop-ml-v j) (get prop-ml j)))
         (free! (mut prop-v))
         (free! (mut prop-ty))
@@ -5900,7 +5713,7 @@
       (= k a/N-CALL)
         (and (> depth 0) (> (.level c) 0)
              (block :args
-               (for j (range 0 (.count n))
+               (for [j (range 0 (.count n))]
                  (unless (no-global-mutation-c? c (a/kid w n j) depth) (return-from :args false)))
                true)
              (let [op (a/node w (.a n))]
@@ -5917,12 +5730,12 @@
       (= k a/N-IF) (and (no-global-mutation-c? c (.a n) depth) (no-global-mutation-c? c (.b n) depth) (no-global-mutation-c? c (.c n) depth))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (no-global-mutation-c? c (a/kid w n j) depth) (return-from :ok false)))
           true)
       (= k a/N-LET)
         (and (block :ok
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (no-global-mutation-c? c (a/kid w n (+ (* j 2) 1)) depth) (return-from :ok false)))
                true)
              (no-global-mutation-c? c (.b n) depth))
@@ -5936,12 +5749,12 @@
       (= k a/N-IF) (and (no-global-mutation? w (.a n)) (no-global-mutation? w (.b n)) (no-global-mutation? w (.c n)))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (no-global-mutation? w (a/kid w n j)) (return-from :ok false)))
           true)
       (= k a/N-LET)
         (and (block :ok
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (no-global-mutation? w (a/kid w n (+ (* j 2) 1))) (return-from :ok false)))
                true)
              (no-global-mutation? w (.b n)))
@@ -6169,7 +5982,7 @@
       (or (= k a/N-LOCAL) (= k a/N-GLOBAL) (= k a/N-CONST)) true
       (and (= k a/N-PRIM) (< depth 2))
         (block :all
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (tiny-body? w (a/kid w n j) (+ depth 1)) (return-from :all false)))
           true)
       :else false)))
@@ -6200,12 +6013,12 @@
       (= k a/N-IF) (and (call-free-body? w (.a n)) (call-free-body? w (.b n)) (call-free-body? w (.c n)))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
         (block :all
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (call-free-body? w (a/kid w n j)) (return-from :all false)))
           true)
       (= k a/N-LET)
         (and (block :all
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (call-free-body? w (a/kid w n (+ (* j 2) 1))) (return-from :all false)))
                true)
              (call-free-body? w (.b n)))
@@ -6341,7 +6154,7 @@
                     :else -1)
         (mut skip-lam) (ArrayList::new [bool] (malloc-allocator))
         (mut any-skip) false]
-    (for j (range 0 nargs)
+    (for [j (range 0 nargs)]
       (let [kj (a/kid w n j)
             kn (a/node w kj)
             skip (and (>= ho-ci 0) (= (.kind kn) a/N-LAMBDA)
@@ -6372,7 +6185,7 @@
                      (and (= (.kind op) a/N-LOCAL) (not (.mutated (a/var w (.a op))))) true
                      (= (.kind op) a/N-GLOBAL)
                        (block :pure
-                         (for j (range 0 nargs)
+                         (for [j (range 0 nargs)]
                            (unless (or (get skip-lam j) (no-global-mutation-c? (.c p) (a/kid w n j) 2))
                              (return-from :pure false)))
                          true)
@@ -6399,7 +6212,7 @@
           (mut arg-nodes) (ArrayList::new [i64] (malloc-allocator))
           (mut args) (ArrayList::new [u32] (malloc-allocator))]
       (unless defer-op (push! (mut kids) (.a n)))
-      (for j (range 0 nargs)
+      (for [j (range 0 nargs)]
         (let [kj (a/kid w n j)]
           (push! (mut arg-nodes) kj)
           (if (get skip-lam j)
@@ -6408,7 +6221,7 @@
       (when (and defer-op (= (.kind op) a/N-LOCAL)) (after-push! p (.a n)))
       (let [cache-args (and (not (.cached-heap gg)) (>= (len kids) 2)
                             (let [(mut nalloc) 0 (mut any-nt) false]
-                              (for k kids
+                              (for [k kids]
                                 (when (body-has-non-tail-call? w k false) (set! any-nt true))
                                 (when (inline-allocation? w k) (set! nalloc (+ nalloc 1))))
                               (and (not any-nt) (>= nalloc 2))))]
@@ -6419,7 +6232,7 @@
             (set! (.cached-heap gg) false))
           (let [f (if use-epoch 0 (if defer-op (operator-value p (.a n)) (held-value p (get held 0))))
                 (mut hidx) (if defer-op 0 1)]
-        (for j (range 0 nargs)
+        (for [j (range 0 nargs)]
           (if (get skip-lam j)
               (push! (mut args) (e/ku gg o/FALSE))
               (do (push! (mut args) (held-value p (get held hidx)))
@@ -6440,14 +6253,14 @@
             (>= local-ci 0)
               (let [uamark (after-mark p)]
                 (when any-skip
-                  (for j (range 0 nargs)
+                  (for [j (range 0 nargs)]
                     (when (get skip-lam j)
                       (let [kj (get arg-nodes j)]
                         (after-push! p kj)
                         (set! (mut (.unboxed-lams p)) (.a (a/node w kj)) true)))))
                 (let [r (emit-inlined-clause! p known local-ci (slice args) (slice arg-nodes) f 0 true false tail)]
                   (when any-skip
-                    (for j (range 0 nargs)
+                    (for [j (range 0 nargs)]
                       (when (get skip-lam j)
                         (remove! (mut (.unboxed-lams p)) (.a (a/node w (get arg-nodes j))))))
                     (after-pop! p uamark))
@@ -6492,14 +6305,14 @@
                     uamark (after-mark p)]
                 (watch! (.c p) (.value op))
                 (when any-skip
-                  (for j (range 0 nargs)
+                  (for [j (range 0 nargs)]
                     (when (get skip-lam j)
                       (let [kj (get arg-nodes j)]
                         (after-push! p kj)
                         (set! (mut (.unboxed-lams p)) (.a (a/node w kj)) true)))))
                 (let [v (emit-inlined-clause! p global-lam global-ci (slice args) (slice arg-nodes) expected 0 true same-g tail)]
                   (when any-skip
-                    (for j (range 0 nargs)
+                    (for [j (range 0 nargs)]
                       (when (get skip-lam j)
                         (remove! (mut (.unboxed-lams p)) (.a (a/node w (get arg-nodes j))))))
                     (after-pop! p uamark))
@@ -6524,14 +6337,14 @@
                 (when use-epoch (set! (.epoch-known p) true))
                 (let [uamark (after-mark p)]
                   (when any-skip
-                    (for j (range 0 nargs)
+                    (for [j (range 0 nargs)]
                       (when (get skip-lam j)
                         (let [kj (get arg-nodes j)]
                           (after-push! p kj)
                           (set! (mut (.unboxed-lams p)) (.a (a/node w kj)) true)))))
                   (let [v (emit-inlined-clause! p global-lam global-ci (slice args) (slice arg-nodes) expected 0 false same-g tail)]
                     (when any-skip
-                      (for j (range 0 nargs)
+                      (for [j (range 0 nargs)]
                         (when (get skip-lam j)
                           (remove! (mut (.unboxed-lams p)) (.a (a/node w (get arg-nodes j))))))
                       (after-pop! p uamark))
@@ -6554,17 +6367,17 @@
                             samark (after-mark p)
                             ft (e/temp! gg f-slow)
                             (mut atemps) (ArrayList::new [u32] (malloc-allocator))]
-                        (for j (range 0 nargs)
+                        (for [j (range 0 nargs)]
                           (if (get skip-lam j)
                               (do (push! (mut atemps) 0) (after-push! p (get arg-nodes j)))
                               (push! (mut atemps) (e/temp! gg (get args j)))))
-                        (for j (range 0 nargs)
+                        (for [j (range 0 nargs)]
                           (when (get skip-lam j)
                             (let [clv (closure p (.a (a/node w (get arg-nodes j))) (cast i64 -1) (ArrayList::new [i64] (malloc-allocator)))]
                               (set! (mut atemps) j (e/temp! gg clv)))))
                         (let [sf (e/use gg ft)
                               (mut sargs) (ArrayList::new [u32] (malloc-allocator))]
-                          (for j (range 0 nargs) (push! (mut sargs) (e/use gg (get atemps j))))
+                          (for [j (range 0 nargs)] (push! (mut sargs) (e/use gg (get atemps j))))
                           (after-pop! p samark)
                           (e/scope-pop! gg smark)
                           (free! (mut atemps))
@@ -6713,7 +6526,7 @@
                                 (when (and (= (.kind tn) a/N-PRIM) (= (.count tn) 1) (= (prims/name (.a tn)) "null?"))
                                   (let [arg-t (a/node w (a/kid w tn 0))]
                                     (when (= (.kind arg-t) a/N-LOCAL)
-                                      (for j (range 0 nargs)
+                                      (for [j (range 0 nargs)]
                                         (when (= (get (.kids w) (+ (.first kcl) j)) (.a arg-t))
                                           (set! null-arg-idx j)))
                                       (when (>= null-arg-idx 0)
@@ -6722,13 +6535,13 @@
                                             (= (.kind rn) a/N-CONST)
                                               (do (set! null-ret-kind 1) (set! null-ret-val (.value rn)))
                                             (= (.kind rn) a/N-LOCAL)
-                                              (for j (range 0 nargs)
+                                              (for [j (range 0 nargs)]
                                                 (when (= (get (.kids w) (+ (.first kcl) j)) (.a rn))
                                                   (set! null-ret-kind 2) (set! null-ret-arg j)))
                                             (and (= (.kind rn) a/N-PRIM) (= (.count rn) 1) (= (prims/name (.a rn)) "null?"))
                                               (let [rm (a/node w (a/kid w rn 0))]
                                                 (when (= (.kind rm) a/N-LOCAL)
-                                                  (for j (range 0 nargs)
+                                                  (for [j (range 0 nargs)]
                                                     (when (= (get (.kids w) (+ (.first kcl) j)) (.a rm))
                                                       (set! null-ret-kind 3) (set! null-ret-arg j)))))
                                             :else (do)))))))))))))))
@@ -6897,7 +6710,7 @@
           (do (push! (mut args) (e/frame g))
               (push! (mut args) (e/ld g (.ctxv g) h/CTX-STACK-LIMIT)))
           (push! (mut args) (e/k g num/DEPTH)))
-      (for i (range 0 count)
+      (for [i (range 0 count)]
         (let [arg (reg-arg g i)]
           (if (.floating entry)
               (let [typed (e/block! g)]
@@ -6964,13 +6777,13 @@
                     l (e/use gg last)]
                 (e/st-wb! gg l l o/CDR pair)
                 (e/def! gg last pair))))
-          (for j (range 0 (.count rec)) (push! (mut kids) (a/kid w rec j)))
+          (for [j (range 0 (.count rec))] (push! (mut kids) (a/kid w rec j)))
           (let [(mut held) (evaluate-all p (slice kids) false)]
-            (for h held (push! (mut args) (held-value p h)))
+            (for [h held] (push! (mut args) (held-value p h)))
             (free! (mut held)))
           (e/scope-pop! gg mark)
           (let [cl (a/clause w (.clause p))]
-            (for j (range 0 (len args))
+            (for [j (range 0 (len args))]
               (let [v (get (.kids w) (+ (.first cl) j))]
                 (e/def! gg (cast u32 (get-or (.vars p) v)) (get args j)))))
           (e/check-interrupt! gg)
@@ -7013,7 +6826,7 @@
                                       (body-has-non-tail-call? w (.body (a/clause w ci)) false))))))))
             (body-inlines-nt-callee? w (.a n) false)
             (block :args
-              (for j (range 0 (.count n))
+              (for [j (range 0 (.count n))]
                 (when (body-inlines-nt-callee? w (a/kid w n j) false) (return-from :args true)))
               false))
       (= k a/N-IF)
@@ -7022,18 +6835,18 @@
             (body-inlines-nt-callee? w (.c n) tail))
       (= k a/N-SEQ)
         (or (block :seq
-              (for j (range 0 (- (.count n) 1))
+              (for [j (range 0 (- (.count n) 1))]
                 (when (body-inlines-nt-callee? w (a/kid w n j) false) (return-from :seq true)))
               false)
             (body-inlines-nt-callee? w (a/kid w n (- (.count n) 1)) tail))
       (or (= k a/N-PRIM) (= k a/N-RECORD))
         (block :args
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (body-inlines-nt-callee? w (a/kid w n j) false) (return-from :args true)))
           false)
       (or (= k a/N-LET) (= k a/N-LETREC))
         (or (block :inits
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (body-inlines-nt-callee? w (a/kid w n (+ (* j 2) 1)) false) (return-from :inits true)))
               false)
             (body-inlines-nt-callee? w (.b n) tail))
@@ -7190,7 +7003,7 @@
     (e/c-call! g (e/plain-target g (primitive/cast (ptr i8) (fnptr-of rt/rt-rest)))
                [(.ctxv g) (e/frame g) (e/k g slot) (.nv g)] false)
     (e/def! g (.self p) (e/ld g (e/frame g) (* 8 e/SELF-SLOT)))
-    (for j (range 0 (len param-cvs))
+    (for [j (range 0 (len param-cvs))]
       (e/def! g (get param-cvs j) (e/ld g (e/frame g) (* 8 (+ e/ARGS j)))))
     (e/def! g rest-var (e/ld g (e/frame g) (* 8 slot)))
     (e/br! g done)
@@ -7257,7 +7070,7 @@
     (push! (mut (.prim-fail g)) fallback)
     (when (= (.kind op) a/N-GLOBAL)
       (e/guard! g (e/eq g (e/ld g (e/value! g (.value op)) o/CELL-VALUE) (e/use g (.self p)))))
-    (for j (range 0 (len steps))
+    (for [j (range 0 (len steps))]
       (let [step (get steps j)]
         (when (!= (.cell step) 0)
           (let [f (e/ld g (e/ref! g (.cell step)) o/CELL-VALUE)]
@@ -7275,14 +7088,14 @@
       (e/guard! g (e/ge g count (e/k g 0)))
       (unless (or (= delta -1) (= delta 1))
         (e/guard! g (e/eq g (e/srem g distance stride) (e/k g 0))))
-      (for j (range 0 (len steps))
+      (for [j (range 0 (len steps))]
         (let [v (get (.kids w) (+ (.first cl) j)) d (.delta (get steps j))]
           (push! (mut values)
                  (cond (= j counter) (e/ku g (o/fixnum 0))
                        (= d 0) (raw-var p v)
                        :else (e/addo g (raw-var p v) (e/mulo g count (e/ku g (o/fixnum d))))))))
       (pop! (mut (.prim-fail g)))
-      (for j (range 0 (len steps))
+      (for [j (range 0 (len steps))]
         (let [v (get (.kids w) (+ (.first cl) j))]
           (e/def! g (cast u32 (get-or (.vars p) v)) (get values j))))
       (free! (mut values)))
@@ -7297,7 +7110,7 @@
                    (or (jump-back? p rec) (guarded-jump-back? p rec)))
           (let [(mut steps) (ArrayList::new [AffineStep] (malloc-allocator))]
             (let [valid (block :check
-                          (for j (range 0 (.count cl))
+                          (for [j (range 0 (.count cl))]
                             (let [step (affine-step p (a/kid w rec j) (get (.kids w) (+ (.first cl) j)))]
                               (unless (.valid step) (return-from :check false))
                               (push! (mut steps) step)))
@@ -7313,7 +7126,7 @@
             true
             (or (expr-may-grow-frame? c (.a n) false depth)
                 (block :args
-                  (for j (range 0 (.count n))
+                  (for [j (range 0 (.count n))]
                     (when (expr-may-grow-frame? c (a/kid w n j) false depth) (return-from :args true)))
                   false)
                 (and (> depth 0) (> (.level c) 0)
@@ -7352,22 +7165,22 @@
             (expr-may-grow-frame? c (.c n) tail depth))
       (= k a/N-SEQ)
         (block :seq
-          (for j (range 0 (- (.count n) 1))
+          (for [j (range 0 (- (.count n) 1))]
             (when (expr-may-grow-frame? c (a/kid w n j) false depth) (return-from :seq true)))
           (expr-may-grow-frame? c (a/kid w n (- (.count n) 1)) tail depth))
       (= k a/N-LET)
         (or (block :inits
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (expr-may-grow-frame? c (a/kid w n (+ (* j 2) 1)) false depth) (return-from :inits true)))
               false)
             (expr-may-grow-frame? c (.b n) tail depth))
       (= k a/N-LETREC)
         (or (block :inits
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (let [init (a/node w (a/kid w n (+ (* j 2) 1)))]
                   (if (= (.kind init) a/N-LAMBDA)
                       (when (= (.count n) 2)
-                        (for ci (.clauses (a/lam w (.a init)))
+                        (for [ci (.clauses (a/lam w (.a init)))]
                           (when (expr-may-grow-frame? c (.body (a/clause w ci)) tail depth) (return-from :inits true))))
                       (when (expr-may-grow-frame? c (a/kid w n (+ (* j 2) 1)) false depth) (return-from :inits true)))))
               false)
@@ -7377,7 +7190,7 @@
             (expr-may-grow-frame? c (.c n) false depth)
             (expr-may-grow-frame? c (.b n) tail depth)
             (block :steps
-              (for j (range 0 (/ (.count n) 3))
+              (for [j (range 0 (/ (.count n) 3))]
                 (when (or (expr-may-grow-frame? c (a/kid w n (+ (* j 3) 1)) false depth)
                           (expr-may-grow-frame? c (a/kid w n (+ (* j 3) 2)) false depth))
                   (return-from :steps true)))
@@ -7385,7 +7198,7 @@
       (and (= k a/N-PRIM) (prims/invokes? (.a n))) true
       (or (= k a/N-PRIM) (= k a/N-RECORD))
         (block :args
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (expr-may-grow-frame? c (a/kid w n j) false depth) (return-from :args true)))
           false)
       (or (= k a/N-SET-LOCAL) (= k a/N-SET-GLOBAL) (= k a/N-DEFINE))
@@ -7395,7 +7208,7 @@
 (defn lam-may-grow-frame? [(c (ptr Compiler)) (l i64)] (-> bool)
   (let [w (.w c) lam (a/lam w l)]
     (block :check
-      (for ci (.clauses lam)
+      (for [ci (.clauses lam)]
         (when (expr-may-grow-frame? c (.body (a/clause w ci)) true 3)
           (return-from :check true)))
       false)))
@@ -7447,22 +7260,22 @@
         (let [nm (prims/name (.a n))]
           (if (or (= nm "vector-set!") (= nm "vector-ref") (= nm "vector-length"))
               (block :ok
-                (for j (range 1 (.count n))
+                (for [j (range 1 (.count n))]
                   (unless (vec-non-escaping? w (a/kid w n j) v) (return-from :ok false)))
                 true)
               (block :ok
-                (for j (range 0 (.count n))
+                (for [j (range 0 (.count n))]
                   (unless (vec-non-escaping? w (a/kid w n j) v) (return-from :ok false)))
                 true)))
       (= k a/N-SEQ)
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (vec-non-escaping? w (a/kid w n j) v) (return-from :ok false)))
           true)
       (= k a/N-DO)
         (and (vec-non-escaping? w (.a n) v) (vec-non-escaping? w (.b n) v) (vec-non-escaping? w (.c n) v)
              (block :ok
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (unless (and (vec-non-escaping? w (a/kid w n (+ (* j 3) 1)) v)
                               (vec-non-escaping? w (a/kid w n (+ (* j 3) 2)) v))
                    (return-from :ok false)))
@@ -7527,7 +7340,7 @@
     (and (= (.kind n) a/N-CALL) (not (fast-tail-callcc? c n))
          (= (.kind (a/node w (.a n))) a/N-LOCAL)
          (block :ok
-           (for j (range 0 (.count n))
+           (for [j (range 0 (.count n))]
              (unless (tail-arg-no-bailout? c (a/kid w n j) idx-v) (return-from :ok false)))
            true))))
 
@@ -7545,10 +7358,10 @@
                              (vector-set-idx-var c (a/kid w n (- (.count n) 2))) -1)
               allow-vset (and (>= penult-idx 0) (tail-call-no-bailout? c last-i penult-idx))]
           (and (block :ok
-                 (for j (range 0 (- (.count n) 1))
+                 (for [j (range 0 (- (.count n) 1))]
                    (if (and allow-vset (= j (- (.count n) 2)))
                        (let [vn (a/node w (a/kid w n j))]
-                         (for a (range 0 (.count vn))
+                         (for [a (range 0 (.count vn))]
                            (unless (fast-tail-safe-in? c self-lam (a/kid w vn a) false fresh-vec loop-v cur-cl depth)
                              (return-from :ok false))))
                        (unless (fast-tail-safe-in? c self-lam (a/kid w n j) false fresh-vec loop-v cur-cl depth)
@@ -7571,7 +7384,7 @@
                    (fast-tail-safe-in? c self-lam (.b e1) true fresh-vec loop-v cur-cl depth)
                    (fast-tail-safe-in? c self-lam e2 true fresh-vec loop-v cur-cl depth)))
             (and (block :ok
-                   (for j (range 0 (/ (.count n) 2))
+                   (for [j (range 0 (/ (.count n) 2))]
                      (unless (fast-tail-safe-in? c self-lam (a/kid w n (+ (* j 2) 1)) false fresh-vec loop-v cur-cl depth) (return-from :ok false)))
                    true)
                  (let [fv (if (and (= (.count n) 2)
@@ -7587,7 +7400,7 @@
                   call (a/node w (.b n))]
               (and (not (definite-allocation? w (.body cl)))
                    (block :inits
-                     (for j (range 0 (.count call))
+                     (for [j (range 0 (.count call))]
                        (unless (fast-tail-safe-in? c self-lam (a/kid w call j) false fresh-vec loop-v cur-cl depth) (return-from :inits false)))
                      true)
                    (fast-tail-safe-in? c self-lam (.body cl) tail fresh-vec lv cur-cl depth)))
@@ -7600,7 +7413,7 @@
                (fast-tail-safe-in? c self-lam (.c n) false fv loop-v cur-cl depth)
                (fast-tail-safe-in? c self-lam (.b n) tail fresh-vec loop-v cur-cl depth)
                (block :steps
-                 (for j (range 0 (/ (.count n) 3))
+                 (for [j (range 0 (/ (.count n) 3))]
                    (when (or (boxed? w (a/kid w n (* j 3)))
                              (definite-allocation? w (a/kid w n (+ (* j 3) 2)))
                              (not (fast-tail-safe-in? c self-lam (a/kid w n (+ (* j 3) 1)) false fv loop-v cur-cl depth))
@@ -7613,12 +7426,12 @@
                    (and (= nm "vector-set!") (>= fresh-vec 0) (= (.count n) 3)
                         (tc/variable? w (a/kid w n 0) fresh-vec)))
                (block :ok
-                 (for j (range 0 (.count n))
+                 (for [j (range 0 (.count n))]
                    (unless (fast-tail-safe-in? c self-lam (a/kid w n j) false fresh-vec loop-v cur-cl depth) (return-from :ok false)))
                  true)))
       (= k a/N-RECORD)
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (fast-tail-safe-in? c self-lam (a/kid w n j) false fresh-vec loop-v cur-cl depth) (return-from :ok false)))
           true)
       (= k a/N-CALL)
@@ -7652,7 +7465,7 @@
                           (and (= (.kind op) a/N-LOCAL) (!= cur-cl 0) (>= self-lam 0))
                             (let [slam (a/lam w self-lam)
                                   fv-cl (block :fv
-                                          (for fi (range 0 (len (.free slam)))
+                                          (for [fi (range 0 (len (.free slam)))]
                                             (when (= (get (.free slam) fi) (.a op))
                                               (return-from :fv (o/closure-ref cur-cl fi))))
                                           (: 0 u64))]
@@ -7667,7 +7480,7 @@
                           :else false))))
              (fast-tail-safe-in? c self-lam (.a n) false fresh-vec loop-v cur-cl depth)
              (block :ok
-               (for j (range 0 (.count n))
+               (for [j (range 0 (.count n))]
                  (unless (fast-tail-safe-in? c self-lam (a/kid w n j) false fresh-vec loop-v cur-cl depth) (return-from :ok false)))
                true))
       :else false)))
@@ -7698,7 +7511,7 @@
                               (= (inlinable-clause-kind w kl ci false) 0)
                               (if-has-pure-leaf? c kl (.body (a/clause w ci)) 4)
                               (block :args
-                                (for j (range 0 (.count n))
+                                (for [j (range 0 (.count n))]
                                   (unless (fast-tail-safe? c self-lam (a/kid w n j) false)
                                     (return-from :args false)))
                                 true))))))))))
@@ -7715,26 +7528,26 @@
                    (let [v (a/var w (.a op))] (and (not (.mutated v)) (= (.known v) l))))
               (and (= (.kind op) a/N-GLOBAL) (o/symbol? name) (= (o/cell-name (.value op)) name))
               (block :args
-                (for j (range 0 (.count n))
+                (for [j (range 0 (.count n))]
                   (when (body-has-self-call? w l (a/kid w n j)) (return-from :args true)))
                 false)))
       (= k a/N-IF)
         (or (body-has-self-call? w l (.a n)) (body-has-self-call? w l (.b n)) (body-has-self-call? w l (.c n)))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
         (block :any
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (body-has-self-call? w l (a/kid w n j)) (return-from :any true)))
           false)
       (or (= k a/N-LET) (= k a/N-LETREC))
         (or (body-has-self-call? w l (.b n))
             (block :inits
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (body-has-self-call? w l (a/kid w n (+ (* j 2) 1))) (return-from :inits true)))
               false))
       (= k a/N-DO)
         (or (body-has-self-call? w l (.a n)) (body-has-self-call? w l (.b n)) (body-has-self-call? w l (.c n))
             (block :steps
-              (for j (range 0 (/ (.count n) 3))
+              (for [j (range 0 (/ (.count n) 3))]
                 (when (or (body-has-self-call? w l (a/kid w n (+ (* j 3) 1)))
                           (body-has-self-call? w l (a/kid w n (+ (* j 3) 2))))
                   (return-from :steps true)))
@@ -7749,7 +7562,7 @@
 (defn reads-param? [(w (ptr a/World)) (l i64) (test i64)] (-> bool)
   (let [cl (a/clause w (get (.clauses (a/lam w l)) 0))]
     (block :reads
-      (for j (range 0 (.count cl))
+      (for [j (range 0 (.count cl))]
         (unless (no-var-ref? w test (get (.kids w) (+ (.first cl) j))) (return-from :reads true)))
       false)))
 
@@ -7779,14 +7592,14 @@
         (let [op (a/node w (.a n))
               op-nc (and (= (.kind op) a/N-LOCAL)
                          (block :f
-                           (for fi (range 0 (len (.free lam)))
+                           (for [fi (range 0 (len (.free lam)))]
                              (when (and (= (get (.free lam) fi) (.a op)) (< fi (len fv-types)) (= (get fv-types fi) e/TY-NC-CLOSURE))
                                (return-from :f true)))
                            false))]
           (and (or tail op-nc)
                (all-nt-calls-nc? w (.a n) lam fv-types false)
                (block :args
-                 (for j (range 0 (.count n))
+                 (for [j (range 0 (.count n))]
                    (unless (all-nt-calls-nc? w (a/kid w n j) lam fv-types false) (return-from :args false)))
                  true)))
       (= k a/N-IF)
@@ -7795,19 +7608,19 @@
              (all-nt-calls-nc? w (.c n) lam fv-types tail))
       (= k a/N-SEQ)
         (and (block :seq
-               (for j (range 0 (- (.count n) 1))
+               (for [j (range 0 (- (.count n) 1))]
                  (unless (all-nt-calls-nc? w (a/kid w n j) lam fv-types false) (return-from :seq false)))
                true)
              (all-nt-calls-nc? w (a/kid w n (- (.count n) 1)) lam fv-types tail))
       (= k a/N-LET)
         (and (block :inits
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (all-nt-calls-nc? w (a/kid w n (+ (* j 2) 1)) lam fv-types false) (return-from :inits false)))
                true)
              (all-nt-calls-nc? w (.b n) lam fv-types tail))
       (or (= k a/N-PRIM) (= k a/N-RECORD))
         (block :args
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (all-nt-calls-nc? w (a/kid w n j) lam fv-types false) (return-from :args false)))
           true)
       (or (= k a/N-CONST) (= k a/N-LOCAL) (= k a/N-GLOBAL) (= k a/N-LAMBDA)) true
@@ -7822,14 +7635,14 @@
         (let [op (a/node w (.a n))
               op-nc (and (= (.count n) 1) (= (.kind op) a/N-LOCAL)
                          (block :f
-                           (for fi (range 0 (len (.free lam)))
+                           (for [fi (range 0 (len (.free lam)))]
                              (when (and (= (get (.free lam) fi) (.a op)) (< fi (len fv-types)) (= (get fv-types fi) e/TY-NC-CLOSURE))
                                (return-from :f true)))
                            false))]
           (and (or (and tail (not (fast-tail-callcc? c n))) op-nc)
                (all-nt-calls-nc-1arg? c (.a n) lam fv-types false)
                (block :args
-                 (for j (range 0 (.count n))
+                 (for [j (range 0 (.count n))]
                    (unless (all-nt-calls-nc-1arg? c (a/kid w n j) lam fv-types false) (return-from :args false)))
                  true)))
       (= k a/N-IF)
@@ -7838,13 +7651,13 @@
              (all-nt-calls-nc-1arg? c (.c n) lam fv-types tail))
       (= k a/N-SEQ)
         (and (block :seq
-               (for j (range 0 (- (.count n) 1))
+               (for [j (range 0 (- (.count n) 1))]
                  (unless (all-nt-calls-nc-1arg? c (a/kid w n j) lam fv-types false) (return-from :seq false)))
                true)
              (all-nt-calls-nc-1arg? c (a/kid w n (- (.count n) 1)) lam fv-types tail))
       (= k a/N-LET)
         (and (block :inits
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (when (or (boxed? w (a/kid w n (* j 2)))
                            (not (all-nt-calls-nc-1arg? c (a/kid w n (+ (* j 2) 1)) lam fv-types false)))
                    (return-from :inits false)))
@@ -7853,7 +7666,7 @@
       (= k a/N-PRIM)
         (and (fast-tail-prim? (prims/name (.a n)))
              (block :args
-               (for j (range 0 (.count n))
+               (for [j (range 0 (.count n))]
                  (unless (all-nt-calls-nc-1arg? c (a/kid w n j) lam fv-types false) (return-from :args false)))
                true))
       (or (= k a/N-CONST) (= k a/N-LOCAL) (= k a/N-GLOBAL)) true
@@ -7968,12 +7781,12 @@
              (expr-no-collect? c self-lam (.c n) depth))
       (= k a/N-SEQ)
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (expr-no-collect? c self-lam (a/kid w n j) depth) (return-from :ok false)))
           true)
       (= k a/N-LET)
         (and (block :ok
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (when (or (boxed? w (a/kid w n (* j 2)))
                            (not (expr-no-collect? c self-lam (a/kid w n (+ (* j 2) 1)) depth)))
                    (return-from :ok false)))
@@ -7984,7 +7797,7 @@
              (expr-no-collect? c self-lam (.b n) depth)
              (expr-no-collect? c self-lam (.c n) depth)
              (block :ok
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (when (or (boxed? w (a/kid w n (* j 3)))
                            (not (expr-no-collect? c self-lam (a/kid w n (+ (* j 3) 1)) depth))
                            (not (expr-no-collect? c self-lam (a/kid w n (+ (* j 3) 2)) depth)))
@@ -7993,12 +7806,12 @@
       (= k a/N-PRIM)
         (and (no-collect-prim? (prims/name (.a n)))
              (block :ok
-               (for j (range 0 (.count n))
+               (for [j (range 0 (.count n))]
                  (unless (expr-no-collect? c self-lam (a/kid w n j) depth) (return-from :ok false)))
                true))
       (= k a/N-CALL)
         (and (block :ok
-               (for j (range 0 (.count n))
+               (for [j (range 0 (.count n))]
                  (unless (expr-no-collect? c self-lam (a/kid w n j) depth) (return-from :ok false)))
                true)
              (let [op (a/node w (.a n))
@@ -8043,33 +7856,33 @@
              (expr-pair-pure? c (.c n) s))
       (or (= k a/N-SEQ) (= k a/N-RECORD))
         (block :ok
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (unless (expr-pair-pure? c (a/kid w n j) s) (return-from :ok false)))
           true)
       (= k a/N-PRIM)
         (let [nm (prims/name (.a n))]
           (and (!= nm "set-car!") (!= nm "set-cdr!")
                (block :ok
-                 (for j (range 0 (.count n))
+                 (for [j (range 0 (.count n))]
                    (unless (expr-pair-pure? c (a/kid w n j) s) (return-from :ok false)))
                  true)))
       (or (= k a/N-LET) (= k a/N-LETREC))
         (and (block :ok
-               (for j (range 0 (/ (.count n) 2))
+               (for [j (range 0 (/ (.count n) 2))]
                  (unless (expr-pair-pure? c (a/kid w n (+ (* j 2) 1)) s) (return-from :ok false)))
                true)
              (expr-pair-pure? c (.b n) s))
       (= k a/N-DO)
         (and (expr-pair-pure? c (.a n) s) (expr-pair-pure? c (.b n) s) (expr-pair-pure? c (.c n) s)
              (block :ok
-               (for j (range 0 (/ (.count n) 3))
+               (for [j (range 0 (/ (.count n) 3))]
                  (unless (and (expr-pair-pure? c (a/kid w n (+ (* j 3) 1)) s)
                               (expr-pair-pure? c (a/kid w n (+ (* j 3) 2)) s))
                    (return-from :ok false)))
                true))
       (= k a/N-CALL)
         (and (block :ok
-               (for j (range 0 (.count n))
+               (for [j (range 0 (.count n))]
                  (unless (expr-pair-pure? c (a/kid w n j) s) (return-from :ok false)))
                true)
              (let [op (a/node w (.a n))]
@@ -8082,7 +7895,7 @@
                               (and (< (len (.vis s)) 32)
                                    (do (set! (mut (.vis s)) kl true)
                                        (block :cl
-                                         (for ci (.clauses (a/lam w kl))
+                                         (for [ci (.clauses (a/lam w kl))]
                                            (unless (expr-pair-pure? c (.body (a/clause w ci)) s)
                                              (return-from :cl false)))
                                          true))))))
@@ -8095,7 +7908,7 @@
                                      (and (< (len (.vis s)) 32)
                                           (do (set! (mut (.vis s)) gl true)
                                               (block :cl
-                                                (for ci (.clauses (a/lam w gl))
+                                                (for [ci (.clauses (a/lam w gl))]
                                                   (unless (expr-pair-pure? c (.body (a/clause w ci)) s)
                                                     (return-from :cl false)))
                                                 true))))
@@ -8115,7 +7928,7 @@
             vp (primitive/cast (ptr PairPureVis) (mut v))]
         (set! (mut (.vis v)) l true)
         (let [ok (block :cl
-                   (for ci (.clauses (a/lam (.w c) l))
+                   (for [ci (.clauses (a/lam (.w c) l))]
                      (unless (expr-pair-pure? c (.body (a/clause (.w c) ci)) vp)
                        (return-from :cl false)))
                    true)
@@ -8146,7 +7959,7 @@
         nt-cl-fvs (if (= (len (.clauses lam)) 1)
                       (let [cl0 (a/clause w (get (.clauses lam) 0))
                             (mut cnt) 0]
-                        (for fi (range 0 (len (.free lam)))
+                        (for [fi (range 0 (len (.free lam)))]
                           (when (and (< fi (len fv-types)) (= (get fv-types fi) e/TY-CLOSURE)
                                      (fv-has-non-tail-call? w (.body cl0) (get (.free lam) fi) true))
                             (set! cnt (+ cnt 1))))
@@ -8192,7 +8005,7 @@
         pp (primitive/cast (ptr Proc) (mut p))
         (mut did-list-build) false]
     (cir/reset! fp "scheme")
-    (for i (range 0 (len (.free lam)))
+    (for [i (range 0 (len (.free lam)))]
       (set! (mut (.free p)) (get (.free lam) i) i)
       (when (and (< i (len fv-types)) (!= (get fv-types i) e/TY-NONE))
         (add-type-fact! pp (get (.free lam) i) (get fv-types i))))
@@ -8256,7 +8069,7 @@
       (e/def! gg (.self p) (.xv gen))
       (e/scope-push! gg (.self p) e/SELF-SLOT e/SELF)
       (let [clause-limit (if (!= bailout-slow 0) 1 (len (.clauses lam)))]
-      (for cidx (range 0 clause-limit)
+      (for [cidx (range 0 clause-limit)]
         (let [ci (get (.clauses lam) cidx)
               cl (a/clause w ci)
               nreq (.count cl)
@@ -8272,7 +8085,7 @@
             ; Keep the original argument positions for arity, rest and
             ; retry. A parameter without a live read or assignment needs
             ; no GC home. The caller still evaluates every argument.
-            (for j (range 0 nreq)
+            (for [j (range 0 nreq)]
               (let [v (get (.kids w) (+ (.first cl) j))
                     cv (bind-param-raw! pp v (+ e/ARGS j) (reg-arg gg j))]
                 (push! (mut param-cvs) cv)))
@@ -8287,7 +8100,7 @@
             ; A boxed parameter's box is made here: what the body uses is needed after.
             (let [amark (after-mark pp)]
               (after-push! pp (.body cl))
-              (for j (range 0 nreq)
+              (for [j (range 0 nreq)]
                 (let [v (get (.kids w) (+ (.first cl) j))]
                   (when (boxed? w v)
                     (let [cv (get param-cvs j)]
@@ -8300,7 +8113,7 @@
             ; In fast-tail-entry (zero GC safepoints), preload immutable free variables once
             ; so loops containing vector-set!/set-car! never reload them from the closure.
             (when (and (!= bailout-slow 0) (< rec-node 0) (<= (len (.free lam)) 6))
-              (for fi (range 0 (len (.free lam)))
+              (for [fi (range 0 (len (.free lam)))]
                 (let [fv (get (.free lam) fi)]
                   (when (and (not (.mutated (a/var w fv))) (not (boxed? w fv))
                              (= (immortal-var-closure pp fv) 0) (< (get-or (.vars p) fv) 0))
@@ -8335,17 +8148,17 @@
                                                 (or (= pn "%lt") (= pn "%le") (= pn "%gt") (= pn "%ge") (= pn "%eq")))
                                            (and (= (.count cmp) 1) (= pn "zero?")))))
                             (let [(mut guard-pvs) (ArrayList::new [i64] (malloc-allocator))]
-                              (for k (range 0 (.count cmp))
+                              (for [k (range 0 (.count cmp))]
                                 (let [an (a/node w (a/kid w cmp k))]
                                   (when (= (.kind an) a/N-LOCAL)
                                     (let [av (.a an)]
-                                      (for j (range 0 nreq)
+                                      (for [j (range 0 nreq)]
                                         (let [pv (get (.kids w) (+ (.first cl) j))]
                                           (when (and (= av pv) (not (.mutated (a/var w pv))) (not (boxed? w pv))
                                                      (= (var-known-type pp pv) e/TY-NONE)
                                                      (loop-param-fixnum-steps-lam? w cbody l (.name lam) j pv))
                                             (let [(mut dup) false]
-                                              (for prev guard-pvs (when (= prev pv) (set! dup true)))
+                                              (for [prev guard-pvs] (when (= prev pv) (set! dup true)))
                                               (unless dup (push! (mut guard-pvs) pv))))))))))
                               (when (= (len guard-pvs) 1)
                                 (let [pv0 (get guard-pvs 0)
@@ -8368,7 +8181,7 @@
                   (unless (= (.header p) NO-LOOP)
                     (let [recheck (and loops (!= entry-guard 0) (not (no-global-mutation? w cbody))
                                        (block :plain
-                                         (for j (range 0 nreq)
+                                         (for [j (range 0 nreq)]
                                            (let [pv (get (.kids w) (+ (.first cl) j))]
                                              (when (or (boxed? w pv) (.mutated (a/var w pv))) (return-from :plain false))))
                                          true))]
@@ -8386,14 +8199,14 @@
                           (e/at! gg bad)
                           (cir/mark-cold! fp bad)
                           (e/publish-heap! gg)
-                          (for j (range 4 nreq)
+                          (for [j (range 4 nreq)]
                             (e/st! gg (e/frame gg) (* 8 (+ e/ARGS j))
                                    (e/use gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))))))
                           (push! (mut cargs) (.ctxv gen))
                           (push! (mut cargs) (e/frame gg))
                           (push! (mut cargs) (e/use gg (.self p)))
                           (push! (mut cargs) (e/k gg nreq))
-                          (for j (range 0 4)
+                          (for [j (range 0 4)]
                             (push! (mut cargs)
                                    (if (< j nreq)
                                        (e/use gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))))
@@ -8435,7 +8248,7 @@
                     (e/at! gg (.bailout-block gen))
                     (cir/mark-cold! fp (.bailout-block gen))
                     (e/publish-heap! gg)
-                    (for j (range 4 nreq)
+                    (for [j (range 4 nreq)]
                       (e/st! gg (e/frame gg) (* 8 (+ e/ARGS j))
                              (e/use gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))))))
                     (let [(mut bargs) (ArrayList::new [u32] (malloc-allocator))
@@ -8444,7 +8257,7 @@
                       (push! (mut bargs) (e/frame gg))
                       (push! (mut bargs) (e/use gg (.self p)))
                       (push! (mut bargs) (e/k gg nreq))
-                      (for j (range 0 nreg)
+                      (for [j (range 0 nreg)]
                         (push! (mut bargs) (e/use gg (cast u32 (get-or (.vars p) (get (.kids w) (+ (.first cl) j)))))))
                       (e/c-call! gg (e/ref! gg bailout-slow) (slice bargs) true)
                       (free! (mut bargs))))
@@ -8659,11 +8472,11 @@
     (let [code (cir/arg! fp cop/T-I64 false)
           (mut args) (zeroed (array u32 6)) (mut temps) (zeroed (array u32 6))
           slow (e/block! gg)]
-      (for i (range 0 n) (set! args i (cir/arg! fp cop/T-I64 false)))
+      (for [i (range 0 n)] (set! args i (cir/arg! fp cop/T-I64 false)))
       (let [mem (e/reserve! gg (e/k gg (* 8 (o/words-of o/KIND-CLOSURE n))) slow)]
         (e/st! gg mem 0 (e/ku gg (o/header o/KIND-CLOSURE n 0)))
         (e/st! gg mem 8 code)
-        (for i (range 0 n) (e/st! gg mem (* 8 (+ 2 i)) (get args i)))
+        (for [i (range 0 n)] (e/st! gg mem (* 8 (+ 2 i)) (get args i)))
         (cir/ret1! fp (e/add gg mem (e/ku gg o/OBJECT-TAG))))
       (e/at! gg slow)
       (cir/mark-cold! fp slow)
@@ -8672,9 +8485,9 @@
       ; There is no Scheme self slot in a native helper. Let spill! use
       ; the exact capture prefix, from slot zero through the last capture.
       (set! (.packed-roots gen) true)
-      (for i (range 0 n) (set! temps i (e/temp! gg (get args i))))
+      (for [i (range 0 n)] (set! temps i (e/temp! gg (get args i))))
       (let [cl (e/slow-call! gg (primitive/cast (ptr i8) (fnptr-of rt/rt-closure)) [code (e/k gg n)])]
-        (for i (range 0 n)
+        (for [i (range 0 n)]
           (e/st-wb! gg cl cl (+ o/CLOSURE-DATA (* 8 i)) (e/use gg (get temps i))))
         (cir/ret1! fp cl)))
     (when (.uses-raise gen)
@@ -8695,10 +8508,10 @@
     (set! (.box-helper im) (im/token!))
     (set! (.invoke-helper im) (im/token!))
     (set! (.arity-error im) (im/token!))
-    (for n (range 0 7) (push! (mut (.closure-helpers im)) (im/token!)))
-    (for fn [(primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow))
+    (for [n (range 0 7)] (push! (mut (.closure-helpers im)) (im/token!)))
+    (for [fn [(primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow))
              (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure))
-             (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound))]
+             (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound))]]
       (set! (mut (.errors im)) (primitive/cast u64 fn) (im/token!)))) 0)
 
 (defn emit-exit! [(c (ptr Compiler)) (name (slice u8)) (routine (ptr i8))] (-> void)
@@ -8713,7 +8526,7 @@
     (when (im/requested? (.store-slow im)) (emit-store! c))
     (when (im/requested? (.box-helper im)) (emit-box! c))
     (when (im/requested? (.invoke-helper im)) (emit-invoke! c))
-    (for n (range 0 7)
+    (for [n (range 0 7)]
       (when (or (>= n (len (.closure-helpers im))) (im/requested? (get (.closure-helpers im) n)))
         (emit-closure! c n)))
     (when (im/requested? (.arity-error im))
@@ -8721,7 +8534,7 @@
   (emit-exit! c "stack-overflow" (primitive/cast (ptr i8) (fnptr-of rt/rt-stack-overflow)))
   (emit-exit! c "not-procedure" (primitive/cast (ptr i8) (fnptr-of rt/rt-not-procedure)))
   (emit-exit! c "unbound" (primitive/cast (ptr i8) (fnptr-of rt/rt-unbound)))
-  (for i (range 0 prims/COUNT)
+  (for [i (range 0 prims/COUNT)]
     (when (and (prims/outline? i) (or (not (im/standalone?)) (!= (im/reserved-helper i) 0)))
       (let [fp (.func c)
             (mut gen) (e/gen-new (.ctx c) fp (.raise-cell c))
@@ -8730,7 +8543,7 @@
         (cir/reset! fp (prims/name i))
         (cir/set-block! fp (cir/new-block! fp))
         (set! (.ctxv gen) (cir/arg! fp cop/T-I64 false))
-        (for j (range 0 7) (push! (mut args) (cir/arg! fp cop/T-I64 false)))
+        (for [j (range 0 7)] (push! (mut args) (cir/arg! fp cop/T-I64 false)))
         (set! (.frame gen) (e/var! gg))
         (e/def! gg (.frame gen) (e/ld gg (.ctxv gen) h/CTX-TOP))
         (set! (.frame-bytes gen) (e/k gg 0))
@@ -8776,16 +8589,16 @@
     (if (mo/active?)
         (let [start (mo/offset mo/TEXT)]
           (mo/instructions! (slice (.code out)))
-          (for r (range 0 (len (.reloc-at out)))
+          (for [r (range 0 (len (.reloc-at out)))]
             (let [sym (cast u32 (get (.reloc-symbol out) r))]
               (mo/code-ref! (+ start (get (.reloc-at out) r))
                             (cast i64 (if (= sym self) id sym)) (get (.reloc-kind out) r)))))
         (let [(mut r) 0 nr (len (.reloc-at out)) (mut run) 0
               (mut lines) (str/StringBuilder::new (malloc-allocator))]
           (unless (= (% (len (.code out)) 4) 0) (fail "unaligned AArch64 procedure"))
-          (for j (range 0 (/ (len (.code out)) 4))
+          (for [j (range 0 (/ (len (.code out)) 4))]
             (let [(mut word) (: 0 u32)]
-              (for b (range 0 4)
+              (for [b (range 0 4)]
                 (set! word (| word (<< (cast u32 (get (.code out) (+ (* j 4) b))) (cast u32 (* 8 b))))))
               (if (and (< r nr) (= (get (.reloc-at out) r) (* j 4)))
                   (let [sym (cast u32 (get (.reloc-symbol out) r))]
@@ -8808,7 +8621,7 @@
         (if (mo/active?) (im/line-table! (cast i64 id) rows length prefix)
             (do
               (println ".section __DATA,__sc_frames,regular,no_dead_strip\n.p2align 3")
-              (for j (range 0 (/ (len rows) 2))
+              (for [j (range 0 (/ (len rows) 2))]
                 (let [i (* 2 j) at (get rows i) location (get rows (+ i 1)) end (im/row-end rows i length)]
                   (when (and (> end at) (!= location o/FALSE))
                     (println ".quad scs{}+{}, {}, scs{}" id (+ prefix at) (- end at) (mo/assembly-ref! (im/symbol! location))))))))))))
@@ -8844,11 +8657,11 @@
 (defn prepare-locations! [(fp (ptr cir/Func))] (-> bool)
   (block :found
     (when (im/active?)
-      (for v (.locs fp)
+      (for [v (.locs fp)]
         (unless (= v 0)
           ; The backend skips zero places, extending the previous row.
           ; Give unattributed operations an explicit boundary instead.
-          (for i (range 0 (len (.locs fp)))
+          (for [i (range 0 (len (.locs fp)))]
             (when (= (get (.locs fp) i) 0) (set! (mut (.locs fp)) i o/FALSE)))
           (return-from :found true))))
     false))
@@ -8912,14 +8725,14 @@
         (str/format! (mut line) "{} 0x{:x} {} {}\n" (load (tls-dumped)) at (len bytes) name)
         (let [text (finish! (mut line))]
           (let [(mut buf) (ArrayList::new [u8] (malloc-allocator))]
-            (for b text (push! (mut buf) b))
+            (for [b text] (push! (mut buf) b))
             (write (load (tls-dump-index)) (primitive/cast (ptr u8) (.data buf)) (cast u64 (len buf)))
             (free! (mut buf)))))
       (let [(mut path) (str/StringBuilder::new (malloc-allocator))]
         (str/format! (mut path) "{}/{}-" (str/from-cstr dir) (load (tls-dumped)))
         (store! (tls-dumped) (+ (load (tls-dumped)) 1))
         ; The name, with what a file name cannot hold made `_`.
-        (for b name
+        (for [b name]
           (push! (mut path) (if (or (= b #\/) (= b 0)) #\_ b)))
         (push-str! (mut path) ".bin")
         (let [p (finish! (mut path))]
@@ -8929,7 +8742,7 @@
 ;;; All relocations in a specialized body are direct calls or jumps to
 ;;; its own entry, so their displacements are independent of its load address.
 (defn link-self! [(out (ptr machine/Compiled)) (symbol u32)] (-> void)
-  (for i (range 0 (len (.reloc-at out)))
+  (for [i (range 0 (len (.reloc-at out)))]
     (let [at (get (.reloc-at out) i)
           kind (get (.reloc-kind out) i)
           op (target/machine-pick
@@ -8939,10 +8752,10 @@
         (fail "numeric entry has a relocation outside itself"))
       (when (= op 0) (fail "numeric entry has a relocation that is not a direct branch"))
       (let [(mut word) (: 0 u32)]
-        (for b (range 0 4)
+        (for [b (range 0 4)]
           (set! word (| word (<< (cast u32 (get (.code out) (+ at b))) (cast u32 (* 8 b))))))
         (let [patched (isa/patch op word 0 0 at)]
-          (for b (range 0 4)
+          (for [b (range 0 4)]
             (set! (mut (.code out)) (+ at b) (cast u8 (>> patched (cast u32 (* 8 b)))))))))))
 
 (defn numeric-entry! [(c (ptr Compiler)) (l i64)] (-> NumericEntry)
@@ -8997,13 +8810,13 @@
       (= k a/N-IF) (or (has-loop-node? w (.a n)) (has-loop-node? w (.b n)) (has-loop-node? w (.c n)))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-CALL) (= k a/N-RECORD))
         (block :any
-          (for j (range 0 (.count n))
+          (for [j (range 0 (.count n))]
             (when (has-loop-node? w (a/kid w n j)) (return-from :any true)))
           false)
       (= k a/N-LET)
         (or (has-loop-node? w (.b n))
             (block :inits
-              (for j (range 0 (/ (.count n) 2))
+              (for [j (range 0 (/ (.count n) 2))]
                 (when (has-loop-node? w (a/kid w n (+ (* j 2) 1))) (return-from :inits true)))
               false))
       :else false)))
@@ -9168,7 +8981,7 @@
                     (let [cl0 (a/clause (.w c) (get (.clauses lam) 0))
                           (mut nc-fvt) (ArrayList::new [u8] (malloc-allocator))
                           (mut any-nc) false]
-                      (for fi (range 0 (len fvt))
+                      (for [fi (range 0 (len fvt))]
                         (let [ty (get fvt fi)
                               fv (get (.free lam) fi)]
                           (if (and (= ty e/TY-CLOSURE) (fv-has-non-tail-call? (.w c) (.body cl0) fv true))
@@ -9207,7 +9020,7 @@
         nvars (len (.vars w))
         (mut cand) (HashMap::new [i64 i64] (malloc-allocator))
         (mut cand-list) (ArrayList::new [i64] (malloc-allocator))]
-    (for vi (range start-var nvars)
+    (for [vi (range start-var nvars)]
       (let [v (a/var w vi)]
         (when (and (not (.mutated v)) (>= (.known v) top) (< (.known v) nlams))
           (set! (mut cand) vi (.known v))
@@ -9216,34 +9029,34 @@
       (let [(mut changed) true]
         (while changed
           (set! changed false)
-          (for vi cand-list
+          (for [vi cand-list]
             (match (get cand vi)
               (Some [l]
                 (let [lam (a/lam w l)
                       ok (block :ok
-                           (for fv (.free lam)
+                           (for [fv (.free lam)]
                              (unless (contains? cand fv) (return-from :ok false)))
                            true)]
                   (unless ok
                     (remove! (mut cand) vi)
                     (set! changed true))))
               (None [] (do))))))
-      (for vi cand-list
+      (for [vi cand-list]
         (match (get cand vi)
           (Some [l]
             (clear! (mut (.free (a/lam w l))))
             (when (= (get (.immortal-closure c) l) 0)
               (set! (mut (.immortal-closure c)) l (h/immortal-object! (.ctx c) o/KIND-CLOSURE 0 o/FLAG-IMMUTABLE))))
           (None [] (do))))
-      (for l (range top nlams)
+      (for [l (range top nlams)]
         (let [lam (a/lam w l)]
           (when (> (len (.free lam)) 0)
             (let [(mut kept) (ArrayList::new [i64] (malloc-allocator))]
-              (for fv (.free lam)
+              (for [fv (.free lam)]
                 (unless (contains? cand fv) (push! (mut kept) fv)))
               (when (< (len kept) (len (.free lam)))
                 (clear! (mut (.free lam)))
-                (for fv kept (push! (mut (.free lam)) fv)))
+                (for [fv kept] (push! (mut (.free lam)) fv)))
               (free! (mut kept)))))))
     (free! (mut cand-list))
     (free! (mut cand))))
@@ -9274,33 +9087,33 @@
                     (do (push! (mut (.call-vars s)) vi)
                         (push! (mut (.call-nodes s)) i))
                     (set! (mut (.escaped s)) vi true))
-                (for j (range 0 (.count n))
+                (for [j (range 0 (.count n))]
                   (scan-closure-calls! w (a/kid w n j) s)))
               (do (scan-closure-calls! w (.a n) s)
-                  (for j (range 0 (.count n))
+                  (for [j (range 0 (.count n))]
                     (scan-closure-calls! w (a/kid w n j) s)))))
       (= k a/N-IF)
         (do (scan-closure-calls! w (.a n) s)
             (scan-closure-calls! w (.b n) s)
             (scan-closure-calls! w (.c n) s))
       (or (= k a/N-SEQ) (= k a/N-PRIM) (= k a/N-RECORD))
-        (for j (range 0 (.count n))
+        (for [j (range 0 (.count n))]
           (scan-closure-calls! w (a/kid w n j) s))
       (or (= k a/N-SET-LOCAL) (= k a/N-SET-GLOBAL) (= k a/N-DEFINE))
         (scan-closure-calls! w (.b n) s)
       (or (= k a/N-LET) (= k a/N-LETREC))
-        (do (for j (range 0 (/ (.count n) 2))
+        (do (for [j (range 0 (/ (.count n) 2))]
               (scan-closure-calls! w (a/kid w n (+ (* j 2) 1)) s))
             (scan-closure-calls! w (.b n) s))
       (= k a/N-DO)
-        (do (for j (range 0 (/ (.count n) 3))
+        (do (for [j (range 0 (/ (.count n) 3))]
               (scan-closure-calls! w (a/kid w n (+ (* j 3) 1)) s)
               (scan-closure-calls! w (a/kid w n (+ (* j 3) 2)) s))
             (scan-closure-calls! w (.a n) s)
             (scan-closure-calls! w (.c n) s)
             (scan-closure-calls! w (.b n) s))
       (= k a/N-LAMBDA)
-        (for ci (.clauses (a/lam w (.a n)))
+        (for [ci (.clauses (a/lam w (.a n)))]
           (scan-closure-calls! w (.body (a/clause w ci)) s))
       :else (do))))
 
@@ -9317,7 +9130,7 @@
         (mut cand-params) (HashMap::new [i64 bool] (malloc-allocator))
         (mut lam-vars) (ArrayList::new [i64] (malloc-allocator))
         (mut cand-list) (ArrayList::new [i64] (malloc-allocator))]
-    (for vi (range start-var nvars)
+    (for [vi (range start-var nvars)]
       (let [v (a/var w vi) l (.known v)]
         (when (and (not (.mutated v)) (>= l top) (< l nlams))
           (let [lam (a/lam w l)]
@@ -9326,32 +9139,32 @@
                 (when (< (.rest cl) 0)
                   (set! (mut (.var-to-lam scan)) vi l)
                   (push! (mut lam-vars) vi)
-                  (for j (range 0 (.count cl))
+                  (for [j (range 0 (.count cl))]
                     (let [pv (get (.kids w) (+ (.first cl) j))]
                       (unless (.mutated (a/var w pv))
                         (set! (mut cand-params) pv true)
                         (push! (mut cand-list) pv)))))))))))
     (when (> (len lam-vars) 0)
-      (for r roots
+      (for [r roots]
         (scan-closure-calls! w r sp))
-      (for vi lam-vars
+      (for [vi lam-vars]
         (when (contains? (.escaped scan) vi)
           (match (get (.var-to-lam scan) vi)
             (Some [l]
               (let [cl (a/clause w (get (.clauses (a/lam w l)) 0))]
-                (for j (range 0 (.count cl))
+                (for [j (range 0 (.count cl))]
                   (remove! (mut cand-params) (get (.kids w) (+ (.first cl) j))))))
             (None [] (do)))))
       (let [(mut changed) true]
         (while changed
           (set! changed false)
-          (for idx (range 0 (len (.call-vars scan)))
+          (for [idx (range 0 (len (.call-vars scan)))]
             (let [vi (get (.call-vars scan) idx)]
               (unless (contains? (.escaped scan) vi)
                 (let [l (match (get (.var-to-lam scan) vi) (Some [x] x) (None [] -1))
                       cl (a/clause w (get (.clauses (a/lam w l)) 0))
                       cn (a/node w (get (.call-nodes scan) idx))]
-                  (for j (range 0 (.count cl))
+                  (for [j (range 0 (.count cl))]
                     (let [pv (get (.kids w) (+ (.first cl) j))]
                       (when (contains? cand-params pv)
                         (let [an (a/node w (a/kid w cn j))
@@ -9365,7 +9178,7 @@
                           (unless ok
                             (remove! (mut cand-params) pv)
                             (set! changed true))))))))))))
-      (for pv cand-list
+      (for [pv cand-list]
         (when (contains? cand-params pv)
           (set! (mut (.param-is-closure c)) pv true))))
     (free! (mut lam-vars))
@@ -9385,7 +9198,7 @@
                              (lams (slice i64)) (tops (slice i64)) (ends (slice i64))] (-> void)
   (let [w (.w c)
         count (len lams)]
-    (for i (range 0 count)
+    (for [i (range 0 count)]
       (live/select! w (get lam-nodes i))
       (analyze! w (get lam-nodes i) (get tops i)))
     (while (< (len (.code-of c)) (len (.lams w)))
@@ -9403,7 +9216,7 @@
         (unless (get im/COMPACT) (analyze-letrec-closures! c lam-nodes (get tops 0) start-var)))
       (set! (.checked-vars c) (len (.vars w))))
     ; Pass 1: pre-allocate immortal closures, populate cells and inlinable table.
-    (for i (range 0 count)
+    (for [i (range 0 count)]
       (let [l (get lams i)
             cell (get cells i)
             lam (a/lam w l)]
@@ -9419,8 +9232,8 @@
               (set! (mut (.inlinable c)) cl l))))))
     ; Pass 2: compile inlinable/small definitions first, then the rest.
     (code/begin-batch! (.arena c))
-    (for pass (range 0 2)
-      (for i (range 0 count)
+    (for [pass (range 0 2)]
+      (for [i (range 0 count)]
         (let [l (get lams i)
               is-small (or (has-inlinable-clause? w l) (returns-rest? w l) (simple-primitive-wrapper? w l))]
           (when (= is-small (= pass 0))
@@ -9444,13 +9257,13 @@
         (or (= k a/N-CONST) (= k a/N-LOCAL)) true
         (= k a/N-IF) (and (leaf-action? w (.a n)) (leaf-action? w (.b n)) (leaf-action? w (.c n)))
         (and (= k a/N-LET) (!= (.a n) a/LET-ESCAPE))
-          (do (for j (range 0 (/ (.count n) 2))
+          (do (for [j (range 0 (/ (.count n) 2))]
                 (unless (leaf-action? w (a/kid w n (+ (* j 2) 1))) (return-from :done false)))
               (leaf-action? w (.b n)))
         (or (= k a/N-SEQ)
             (and (= k a/N-PRIM)
                  (or (prims/word-only? (.a n)) (and (im/direct-values?) (= (prims/name (.a n)) "%host")))))
-          (do (for j (range 0 (.count n))
+          (do (for [j (range 0 (.count n))]
                 (unless (leaf-action? w (a/kid w n j)) (return-from :done false)))
               true)
         :else false))))
