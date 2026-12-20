@@ -4,7 +4,7 @@ name = "scheme-core"
 source-roots = ["../src"]
 
 [dependencies]
-native-backend = { path = "../../coil/src/native-backend" }
+native-backend = { git = "https://github.com/jimmyhmiller/coil-stogir-declarative.git", sha = "ee17aaf7ef0e2568131f17f5e95678a8bd221d95" }
 
 [readers]
 ".scm" = "slang.readers/reader"
