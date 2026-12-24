@@ -68,7 +68,18 @@ The collector is precise and copying (Cheney), with two semispaces that it alter
 
 ## Performance
 
-`bench/r7rs.sh` runs the 57 programs of ecraven's r7rs-benchmarks here and on Chez Scheme 10 (`--optimize-level 2`), on an Apple M-series Mac. `COIL_FLAGS=-O2` selects this Scheme's highest optimization level. At that level all 57 workloads completed on the M2 Max. In the latest run Coil Scheme beat Chez on 21 workloads and took 1.27× as long by geometric mean. Recursive list construction brought `divrec` to 1.01 s versus 1.29 s for Chez. Bulk copying brought `string` to 0.37 s versus 0.84 s, and an explicit stack for pending numeric calls brought `ack` to 0.98 s versus 1.53 s. Rest-list optimizations brought `deriv` from 3.59 s to 2.08 s. Avoiding full continuation captures in tail calls brought `ctak` from 8.17 s to 0.41 s versus 0.45 s for Chez. That change and constant-step loop optimization brought `fibc` from 4.25 s to 0.32 s versus 0.33 s. Direct vector construction helped bring `scheme` from 6.05 s to 3.47 s, and `paraffins` finished at 1.41 s versus 3.31 s for Chez.
+In December 2026 benchmarks on an Apple M2 Max, Coil Scheme (`-O2`) was faster overall than Chez Scheme 10.3.0 (`--optimize-level 2`) on both suites.
+
+| Suite | Coil Scheme wins | Reduction in execution time |
+| --- | ---: | ---: |
+| R7RS | 51 of 57 | 28% |
+| Jolt runtime | 13 of 13 | 22% |
+
+The percentages compare execution time using the geometric mean of each suite’s Coil-to-Chez time ratios. The timings exclude compilation and startup.
+
+Both implementations completed all 57 programs in [ecraven's R7RS suite](https://github.com/ecraven/r7rs-benchmarks). The comparison pairs a follow-up Coil run with the December 6 Chez baseline. Run `COIL_FLAGS=-O2 bench/r7rs.sh` to time both implementations and write `out/bench/results.csv`.
+
+For Jolt, the December 17 comparison used three rounds of three timed runs per benchmark. We took the median within each round, then the median across rounds. The separate `compile-forms` benchmark failed on both hosts and is excluded. The drivers live in the sibling Jolt checkout under `../jolt/host/coil/`.
 
 Calls of known procedures (bound by `let`, `letrec`, named `let` or an internal `define`, and never assigned) skip the procedure check; eligible self tail calls are jumps, with an identity guard for global bindings. Pure recursive numeric procedures can also get an entry with register arguments and direct recursion. It checks argument tags and any global recursive binding at entry. For `fib`, the base case returns before opening a native frame. Flonum loops and recursive calls keep their values unboxed. The ordinary entry handles other numeric types, overflow, rebinding, and recursion beyond the specialized entry's native depth limit. Recursive calls in that fallback stay in the ordinary entry. When a recursive call supplies the last argument to a tail call, eligible fixnum procedures use a loop that stores pending arguments in spare Scheme stack slots.
 
